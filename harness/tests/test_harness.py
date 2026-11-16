@@ -1,11 +1,13 @@
 import json
+from io import BytesIO
 import tempfile
 import unittest
 from pathlib import Path
+from urllib.error import HTTPError
 from unittest.mock import patch
 
 from mcagent.api import MinecraftClient, MinecraftError, TransportError, validate_action
-from mcagent.planner import decode_decision
+from mcagent.planner import OpenAIPlanner, decode_decision
 from mcagent.runner import FakeAPI, Runner, ScriptedPlanner
 
 
@@ -22,6 +24,40 @@ class HarnessTest(unittest.TestCase):
             self.assertEqual(sum(x["type"] == "trace" for x in rows), 4)
             self.assertEqual(rows[-1]["type"], "complete")
             self.assertNotIn("token", log.read_text(encoding="utf-8").lower())
+
+    def test_observation_preserves_slots_counts_and_event_cursor(self):
+        class DetailedAPI(FakeAPI):
+            def __init__(self):
+                super().__init__()
+                self.event_queries = []
+
+            def observe(self, name, args=None):
+                if name == "inventory":
+                    return {"items": [{"name": "oak_log", "count": 2, "slot": 9},
+                                      {"name": "oak_log", "count": 3, "slot": 10}],
+                            "empty_slots": 34, "offhand": None}
+                if name == "events":
+                    self.event_queries.append(dict(args))
+                    return {"events": [{"seq": 7, "type": "spawn"}],
+                            "last_seq": 7, "total": 1}
+                if name == "advancements":
+                    return {"advancements": [{"id": "minecraft:story/root"}]}
+                return super().observe(name, args)
+
+        api = DetailedAPI()
+        agent = Runner(api, ScriptedPlanner())
+        snapshot = agent.observe(1)
+        world = snapshot["world"]
+        self.assertTrue(world["status"]["ready"])
+        self.assertEqual(world["inventory"]["counts"], {"oak_log": 5})
+        self.assertEqual([item["slot"] for item in world["inventory"]["items"]], [9, 10])
+        self.assertEqual(world["inventory"]["empty_slots"], 34)
+        self.assertIn("offhand", world["inventory"])
+        self.assertEqual(world["events"]["last_seq"], 7)
+        self.assertEqual(world["advancements"], ["minecraft:story/root"])
+        self.assertEqual(ScriptedPlanner().decide(snapshot)["action"], "craft")
+        agent.observe(4)
+        self.assertEqual([query["since"] for query in api.event_queries], [0, 7])
 
     def test_json_fence_and_explanatory_prefix(self):
         code = chr(96) * 3
@@ -78,6 +114,60 @@ class HarnessTest(unittest.TestCase):
             with self.assertRaises(MinecraftError) as ctx:
                 api.act("craft", {"item": "furnace"})
             self.assertEqual(ctx.exception.code, "missing_ingredients")
+
+    def test_login_identifies_the_harness(self):
+        api = MinecraftClient("https://example.test/api/v1")
+        class Response:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *_): pass
+            def read(self): return b'{"ok":true,"token":"test-token"}'
+        with patch("mcagent.api.urlopen", return_value=Response()) as request:
+            api.login("test-user", "test-password")
+        self.assertEqual(api.token, "test-token")
+        req = request.call_args.args[0]
+        self.assertEqual(req.get_header("User-agent"), "mcagent-harness/1.0")
+        self.assertEqual(json.loads(req.data),
+                         {"username": "test-user", "password": "test-password"})
+        self.assertEqual(request.call_count, 1)
+
+    def test_gateway_problem_details_preserve_http_error(self):
+        api = MinecraftClient("https://example.test/api/v1")
+        payload = {"title": "Error 1010: Access denied", "status": 403,
+                   "detail": "The site owner has blocked access based on your browser's signature.",
+                   "cloudflare_error": True}
+        response = HTTPError(api.base_url + "/auth/login", 403, "Forbidden", {},
+                             BytesIO(json.dumps(payload).encode()))
+        with patch("mcagent.api.urlopen", side_effect=response) as request:
+            with self.assertRaises(MinecraftError) as ctx:
+                api.login("test-user", "test-password")
+        self.assertEqual(ctx.exception.code, "http_403")
+        self.assertIn("Error 1010", str(ctx.exception))
+        self.assertIn("browser's signature", str(ctx.exception))
+        self.assertNotIn("test-password", str(ctx.exception))
+        self.assertEqual(request.call_count, 1)
+
+    def test_model_request_identifies_harness_and_decodes_action(self):
+        planner = OpenAIPlanner("https://model.example.test/v1", "test-key", "test-model")
+        decision = {"reason": "Look for wood", "action": "find_blocks",
+                    "args": {"types": ["oak_log"], "radius": 16, "limit": 5}}
+        class Response:
+            def __enter__(self): return self
+            def __exit__(self, *_): pass
+            def read(self):
+                return json.dumps({"choices": [{"message": {
+                    "content": json.dumps(decision)}}]}).encode()
+        observation = {"world": {"inventory": {"items": [], "counts": {}}}, "step": 1}
+        with patch("mcagent.planner.urlopen", return_value=Response()) as request:
+            result = planner.decide(observation)
+        self.assertEqual(result, decision)
+        req = request.call_args.args[0]
+        self.assertEqual(req.full_url, "https://model.example.test/v1/chat/completions")
+        self.assertEqual(req.get_header("User-agent"), "mcagent-harness/1.0")
+        self.assertEqual(req.get_header("Authorization"), "Bearer test-key")
+        self.assertEqual(json.loads(req.data)["model"], "test-model")
+        self.assertEqual(json.loads(json.loads(req.data)["messages"][1]["content"]), observation)
+        self.assertEqual(request.call_count, 1)
 
     def test_grounded_coordinate_guard(self):
         with tempfile.TemporaryDirectory() as d:

@@ -1,0 +1,54 @@
+# AI-Agent-for-Minecraft Undefined Block
+
+Minecraft Agent 的 Python Harness。游戏 API 负责进服、观察和动作，模型 API 根据观察逐步决定下一步操作。需要 Python 3.10+，运行时仅使用标准库。
+
+## Python 启动与配置
+
+真实模式需要在进程环境中设置 `MC_AGENT_USERNAME`、`MC_AGENT_PASSWORD`、`LLM_API_KEY` 和 `LLM_MODEL`。模型 ID 需要在自己的模型账号中可用。可选的 `MC_AGENT_API_URL`、`LLM_BASE_URL` 等配置见 `harness/.env.example`。当前代码不会自动读取或解密 `.env`。
+
+配置完成后，从 `harness` 目录运行模块：
+
+```powershell
+cd harness
+python -B -m mcagent.runner --goal "采集木头并制作工作台" --goal-item crafting_table --log ..\test\bot-run.jsonl
+```
+
+默认目标是采集原木、合成木板并获得工作台，最多 60 轮、900 秒。获得目标物品后退出；按 Ctrl+C 可以停止。真实模式退出时会尝试断开 Bot 并注销。一个角色同一时间只运行一个控制程序。
+
+游戏 API 默认是校内端点 `https://apiin.nmo.net.cn/api/v1`。校外运行前设置 `MC_AGENT_API_URL=https://mc-api.windywindie.top/api/v1`。模型 API 默认使用 `https://api.nju-aia.com/v1`，也可通过 `LLM_BASE_URL` 指定兼容 Chat Completions 的服务地址。
+
+`.env.example` 仅保留占位符。个人 `.env`、密钥、运行日志和本地备份均由 `.gitignore` 排除。
+
+本机 PowerShell 测试脚本、临时日志、缓存和整合备份集中放在根目录 `test/`，整个目录不进入版本控制。Python 模块未指定 `--log` 时默认写入 `test/trajectory.jsonl`；源码测试保留在 `harness/tests/`。PowerShell 启动脚本和下方 Python 示例通过 `-B` 避免在源码目录生成字节码缓存。
+
+## 观察结构
+
+观察数据保持仓库统一格式：`world.status`、`world.inventory`、`world.events` 和 `world.advancements`。背包同时提供 `items` 槽位明细和 `counts` 物品总数；`goal`、`step`、`recent`、`known_positions` 位于外层。模型提示词、离线规划器和完成判断使用同一结构。
+
+游戏 API 和模型 API 请求均发送 `mcagent-harness/1.0` 客户端标识。游戏 API 的网关错误会显示 HTTP 状态及错误信息。状态改变请求在超时后不会自动重放。
+
+## 离线验证
+
+离线演示不连接游戏或模型服务，在 `harness` 目录执行：
+
+```powershell
+python -B -m mcagent.runner --offline-demo --log ../test/offline-demo.jsonl
+```
+
+运行测试（工作目录为 `harness`）：
+
+```powershell
+python -B -m unittest discover -s tests -v
+```
+
+离线演示只验证观察、决策、动作和日志的串联；真实服完成情况以实际库存及轨迹为准。更多 Harness 说明见 `harness/README.md`。
+
+## 本机 PowerShell 测试脚本
+
+本机 `test/` 目录中的 `play-bot.ps1` 和 `connect-bot.ps1` 用于交互输入凭据、自动运行或仅验证进服。它们随整个 `test/` 目录被 Git 忽略，不随仓库分发。已有这些脚本的本机可在项目根目录运行：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\test\play-bot.ps1 -Model "qwen3.6-35b-a3b"
+```
+
+通过 `-ApiBaseUrl`、`-LlmBaseUrl` 和 `-PythonExe` 可指定游戏 API、模型 API 和 Python 解释器；使用 `-OfflineDemo` 可离线验证。默认日志为 `test/bot-run.jsonl`。仅进服脚本在提示处按回车后退出。

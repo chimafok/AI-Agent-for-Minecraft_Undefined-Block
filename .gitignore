@@ -23,6 +23,7 @@ id_ed25519
 id_ed25519.*
 
 # Agent logs, checkpoints, and local runtime state
+/test/
 runs/
 logs/
 checkpoints/

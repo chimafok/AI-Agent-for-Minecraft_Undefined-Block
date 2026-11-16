@@ -15,6 +15,7 @@ from .api import (MinecraftClient, MinecraftError, TransportError, OBSERVE,
 from .planner import OpenAIPlanner, decode_decision
 
 DEFAULT_GOAL = "从空背包开始，通过采集木头，合成并获得 crafting_table；保持存活。"
+DEFAULT_LOG_FILE = Path(__file__).resolve().parents[2] / "test" / "trajectory.jsonl"
 LOG_TYPES = {"trace": 1}
 
 def counts(inv):
@@ -31,7 +32,7 @@ def condensed(value, max_chars=3000):
 class Runner:
     def __init__(self, api, planner, *, goal=DEFAULT_GOAL,
                  goal_item="crafting_table", max_steps=60, max_seconds=900,
-                 log_file="trajectory.jsonl", sleep=time.sleep):
+                 log_file=DEFAULT_LOG_FILE, sleep=time.sleep):
         self.api, self.planner = api, planner
         self.goal, self.goal_item = goal, goal_item
         self.max_steps, self.max_seconds = max_steps, max_seconds
@@ -256,14 +257,14 @@ def main(argv=None):
                         help="Inventory item that determines success; empty disables completion check")
     parser.add_argument("--max-steps", type=int, default=60)
     parser.add_argument("--max-seconds", type=int, default=900)
-    parser.add_argument("--log", default="trajectory.jsonl")
+    parser.add_argument("--log", default=str(DEFAULT_LOG_FILE))
     opts = parser.parse_args(argv)
     if opts.max_steps < 1 or not 1 <= opts.max_seconds <= 28800:
         parser.error("invalid step/time budget")
     if opts.offline_demo:
         api, planner = FakeAPI(), ScriptedPlanner()
     else:
-        api = MinecraftClient(os.getenv("MC_AGENT_API_URL", "https://mc-api.windywindie.top/api/v1"))
+        api = MinecraftClient(os.getenv("MC_AGENT_API_URL", "https://apiin.nmo.net.cn/api/v1"))
         try:
             api.login(os.environ["MC_AGENT_USERNAME"], os.environ["MC_AGENT_PASSWORD"])
             api.ready()

@@ -58,17 +58,22 @@ class MinecraftClient:
         if path.startswith("/") or ".." in path:
             raise ValueError("invalid API path")
         url = self.base_url + "/" + path
-        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        # The public gateway rejects urllib's default Python-urllib signature.
+        headers = {"Content-Type": "application/json", "Accept": "application/json",
+                   "User-Agent": "mcagent-harness/1.0"}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         body = None if method == "GET" else json.dumps(data if data is not None else {}).encode()
         req = Request(url, body, headers, method=method)
         for attempt in range(retries + 1):
+            http_status = 200
             try:
                 with urlopen(req, timeout=self.timeout) as response:
+                    http_status = getattr(response, "status", 200)
                     payload = json.loads(response.read().decode("utf-8"))
                 break
             except HTTPError as exc:
+                http_status = exc.code
                 raw = exc.read().decode("utf-8", errors="replace")
                 try: payload = json.loads(raw)
                 except ValueError:
@@ -85,9 +90,16 @@ class MinecraftClient:
         if not isinstance(payload, dict):
             raise TransportError(f"{path}: response is not a JSON object")
         if payload.get("ok") is not True:
-            error = payload.get("error") or {}
-            raise MinecraftError(str(error.get("code", "unknown_error")),
-                                 str(error.get("message", "")), error)
+            error = payload.get("error")
+            if not isinstance(error, dict):
+                error = {}
+            code = error.get("code") or (f"http_{http_status}" if http_status != 200 else "invalid_response")
+            # Gateways can return problem-details JSON instead of the game's envelope.
+            message = error.get("message") or ": ".join(
+                str(payload[key]) for key in ("title", "detail") if payload.get(key))
+            if not message:
+                message = "API response did not include ok=true or an error message"
+            raise MinecraftError(str(code), str(message), error or {"http_status": http_status})
         return payload
 
     def login(self, username, password):

@@ -8,13 +8,19 @@
 2. 参考 .env.example 设置环境变量。不要把 .env 或个人凭据提交到 Git。
 3. 先执行离线冒烟测试（无账号，不会发送网络请求）：
 
-    python -m mcagent.runner --offline-demo --log /tmp/mcagent-demo.jsonl
+    python -B -m mcagent.runner --offline-demo --log ../test/offline-demo.jsonl
 
 4. 再使用实际端点和已授权账号：
 
-    python -m mcagent.runner --goal "先采集原木、制作工作台，再制作石制工具" --goal-item stone_pickaxe --max-steps 100 --max-seconds 1200 --log run.jsonl
+    python -B -m mcagent.runner --goal "先采集原木、制作工作台，再制作石制工具" --goal-item stone_pickaxe --max-steps 100 --max-seconds 1200 --log ../test/bot-run.jsonl
 
 项目根目录为 harness，运行前 cd 到 harness；或把 harness 添加到 PYTHONPATH。
+
+临时日志、缓存和备份统一存放在仓库根目录 `test/`，该目录已被 Git 忽略。未指定 `--log` 时默认日志为 `test/trajectory.jsonl`。示例使用 `-B` 避免在源码目录生成 Python 字节码缓存。
+
+游戏 API 默认使用校园网端点 `https://apiin.nmo.net.cn/api/v1`，需要在校内网络访问。
+校外运行 Python Harness 时，把 `MC_AGENT_API_URL` 设置为公网地址 `https://mc-api.windywindie.top/api/v1`。
+使用 PowerShell 启动脚本时，可通过 `-ApiBaseUrl https://mc-api.windywindie.top/api/v1` 切回公网。
 
 ## 为什么这个框架更安全
 

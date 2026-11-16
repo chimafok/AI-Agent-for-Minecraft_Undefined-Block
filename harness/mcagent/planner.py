@@ -73,7 +73,8 @@ class OpenAIPlanner:
             payload["chat_template_kwargs"] = {"enable_thinking": True}
         req = Request(self.endpoint, data=json.dumps(payload, ensure_ascii=False).encode(),
                       headers={"Authorization": "Bearer " + self.api_key,
-                               "Content-Type": "application/json"}, method="POST")
+                               "Content-Type": "application/json",
+                               "User-Agent": "mcagent-harness/1.0"}, method="POST")
         try:
             with urlopen(req, timeout=self.timeout) as response:
                 raw = json.loads(response.read().decode())
