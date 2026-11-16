@@ -6,7 +6,25 @@ Minecraft Agent 的 Python Harness。游戏 API 负责进服、观察和动作�
 
 真实模式启动时会自动加载 `harness/.env`。首次使用可复制 `harness/.env.example` 为 `harness/.env`，填写 `MC_AGENT_USERNAME`、`MC_AGENT_PASSWORD`、`LLM_API_KEY` 和 `LLM_MODEL`。模型 ID 需要在自己的模型账号中可用。可选的 `MC_AGENT_API_URL`、`LLM_BASE_URL` 等配置见示例文件。
 
-`.env` 使用 UTF-8 编码，每行写 `KEY=VALUE`，支持空行、整行 `#` 注释以及值外侧的单引号或双引号。值按原文读取，不展开 `$变量`、反斜杠或命令，也不解密密文。已设置的进程环境变量优先于 `.env`；修改文件后重新启动程序生效。离线模式不读取个人配置。
+明文 `.env` 使用 UTF-8 编码，每行写 `KEY=VALUE`，支持空行、整行 `#` 注释以及值外侧的单引号或双引号。值按原文读取，不展开 `$变量`、反斜杠或命令。已设置的进程环境变量优先于 `.env`；修改文件后重新启动程序生效。离线模式不读取个人配置。
+
+Windows 上填写完成后，可从 `harness` 目录执行以下命令，加密 `.env` 中 `LLM_API_KEY` 和 `MC_AGENT_PASSWORD` 的值：
+
+```powershell
+python -B -m mcagent.config encrypt
+```
+
+加密后的行形如 `LLM_API_KEY=dpapi:v1:...` 和 `MC_AGENT_PASSWORD=dpapi:v1:...`，其他设置、注释和文件格式保持不变，可以直接编辑。启动命令保持不变；程序自动识别这两个字段的密文并在内存中解密，不把解密后的值写回文件。同名进程环境变量优先，即使文件中的值无法解密，也可通过进程环境变量覆盖。加密采用 Windows 内置 DPAPI，无需额外依赖或密钥文件，通常只能由原 Windows 账户在原电脑解密。同一账户下的程序仍可解密。`.env` 仍由 Git 忽略；不要将它作为可跨机器恢复的备份。参见 [Microsoft DPAPI 说明](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata)。
+
+需要修改 API Key 或密码时，先显式恢复这两个字段的明文，编辑保存后再加密：
+
+```powershell
+python -B -m mcagent.config decrypt
+# 编辑 .env 并保存
+python -B -m mcagent.config encrypt
+```
+
+两个命令均只处理文件中存在的 `LLM_API_KEY` 和 `MC_AGENT_PASSWORD`，可通过 `--file 路径` 指定其他配置文件。已加密的值会在加密时跳过，已是明文的值会在解密时跳过，所以之前只加密了 API Key 的文件可直接再次执行 `encrypt` 来加密密码。明文凭据仍可正常使用；在 Linux 或 macOS 上运行时需使用明文凭据或进程环境变量。
 
 配置完成后，从 `harness` 目录运行模块：
 

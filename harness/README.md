@@ -5,7 +5,7 @@
 ## 运行
 
 1. 在 https://skin.nmo.net.cn/ 注册并选中角色；完成 AIA 模型网关账号配置。
-2. 复制 `.env.example` 为 `.env`，填写自己的皮肤站账号、模型 API Key 和模型 ID。真实模式会自动加载这个文件；同名进程环境变量优先。`.env` 使用 UTF-8 编码，每行 `KEY=VALUE`，值可用成对单引号或双引号包裹；仅支持整行注释，不执行变量替换或解密。修改后重启程序生效。不要把 `.env` 或个人凭据提交到 Git。
+2. 复制 `.env.example` 为 `.env`，填写自己的皮肤站账号、模型 API Key 和模型 ID。真实模式会自动加载这个文件；同名进程环境变量优先。明文 `.env` 使用 UTF-8 编码，每行 `KEY=VALUE`，值可用成对单引号或双引号包裹；仅支持整行注释，不执行变量替换。Windows 用户填写后可执行 `python -B -m mcagent.config encrypt`，加密 `LLM_API_KEY` 和 `MC_AGENT_PASSWORD` 的值，其他设置保持明文；程序启动时会自动在内存中解密。修改 Key 或密码前执行 `python -B -m mcagent.config decrypt` 恢复这两个字段的明文，保存后再加密；其他设置可直接编辑。之前只加密了 API Key 的文件可再次执行 `encrypt`，补上密码加密。采用 Windows DPAPI，通常需要原电脑和原 Windows 账户才能解密，不适合作为跨机器备份。详细说明见仓库根目录 README。修改后重启程序生效。不要把 `.env` 或个人凭据提交到 Git。
 3. 先执行离线冒烟测试（无账号，不会发送网络请求）：
 
     python -B -m mcagent.runner --offline-demo --log ../test/offline-demo.jsonl
