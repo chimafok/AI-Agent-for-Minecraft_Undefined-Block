@@ -1,0 +1,33 @@
+# Harness 参考实现
+
+仅使用 Python 3.10+ 标准库，无需安装依赖。它不是 Minecraft 完整攻略或自动通关模型，而是一个可运行、可审计、便于改造的 Agent 框架。
+
+## 运行
+
+1. 在 https://skin.nmo.net.cn/ 注册并选中角色；完成 AIA 模型网关账号配置。
+2. 参考 .env.example 设置环境变量。不要把 .env 或个人凭据提交到 Git。
+3. 先执行离线冒烟测试（无账号，不会发送网络请求）：
+
+    python -m mcagent.runner --offline-demo --log /tmp/mcagent-demo.jsonl
+
+4. 再使用实际端点和已授权账号：
+
+    python -m mcagent.runner --goal "先采集原木、制作工作台，再制作石制工具" --goal-item stone_pickaxe --max-steps 100 --max-seconds 1200 --log run.jsonl
+
+项目根目录为 harness，运行前 cd 到 harness；或把 harness 添加到 PYTHONPATH。
+
+## 为什么这个框架更安全
+
+- 统一处理业务层 ok/result/error；业务错误可能仍是 HTTP 200。
+- 观察请求可以有限重试，状态改变请求**绝不自动重放**；否则网络超时可能造成重复操作。
+- 实现动作白名单、坐标观察证据、拒绝聊天命令、等待 ready、忙碌态退避。
+- 每轮记录 observation/decision/result/error 的 JSONL，可用于调试、复现分析、后续收集 Model 赛道训练数据。
+- 自带步数、时间预算和连续失败保护；未达到 goal_item 不宣称完成。
+- 同一角色重复登录可能挤掉旧 token，不要同时启动两个实例。
+- 提示词不保证百分百正确；最终 advancement 成绩以服务器裁判记录为准。
+
+## 高级改造
+
+真正比赛更高效的版本应采用规划器（任务/依赖图）+ 低层执行器（路径、合成、战斗、窗口）+ 状态机（进度跟踪）+ 错误恢复；把规划从逐动作 LLM 改为任务级 LLM、动作级确定性执行通常更经济。建议先覆盖获取木材、制作工作台、石器、熔炉、食物等短任务，再扩展高价值进度。
+
+本项目中的 FakeAPI 仅检验程序串联，不模拟 Minecraft 真实世界、寻路或物品规则。未使用本人账号运行赛事服操作。
