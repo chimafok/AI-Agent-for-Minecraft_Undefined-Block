@@ -5,7 +5,7 @@
 ## 运行
 
 1. 在 https://skin.nmo.net.cn/ 注册并选中角色；完成 AIA 模型网关账号配置。
-2. 参考 .env.example 设置环境变量。不要把 .env 或个人凭据提交到 Git。
+2. 复制 `.env.example` 为 `.env`，填写自己的皮肤站账号、模型 API Key 和模型 ID。真实模式会自动加载这个文件；同名进程环境变量优先。`.env` 使用 UTF-8 编码，每行 `KEY=VALUE`，值可用成对单引号或双引号包裹；仅支持整行注释，不执行变量替换或解密。修改后重启程序生效。不要把 `.env` 或个人凭据提交到 Git。
 3. 先执行离线冒烟测试（无账号，不会发送网络请求）：
 
     python -B -m mcagent.runner --offline-demo --log ../test/offline-demo.jsonl

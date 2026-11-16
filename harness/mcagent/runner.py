@@ -13,6 +13,7 @@ from pathlib import Path
 from .api import (MinecraftClient, MinecraftError, TransportError, OBSERVE,
                   QUERY_POST, ACTIONS, validate_action)
 from .planner import OpenAIPlanner, decode_decision
+from .config import DEFAULT_ENV_FILE, load_env_file
 
 DEFAULT_GOAL = "从空背包开始，通过采集木头，合成并获得 crafting_table；保持存活。"
 DEFAULT_LOG_FILE = Path(__file__).resolve().parents[2] / "test" / "trajectory.jsonl"
@@ -264,6 +265,12 @@ def main(argv=None):
     if opts.offline_demo:
         api, planner = FakeAPI(), ScriptedPlanner()
     else:
+        load_env_file(DEFAULT_ENV_FILE)
+        missing = [key for key in ("MC_AGENT_USERNAME", "MC_AGENT_PASSWORD", "LLM_API_KEY", "LLM_MODEL")
+                   if not os.environ.get(key)]
+        if missing:
+            raise ValueError("Missing settings: " + ", ".join(missing)
+                             + f"; edit {DEFAULT_ENV_FILE} or set process environment variables")
         api = MinecraftClient(os.getenv("MC_AGENT_API_URL", "https://apiin.nmo.net.cn/api/v1"))
         try:
             api.login(os.environ["MC_AGENT_USERNAME"], os.environ["MC_AGENT_PASSWORD"])

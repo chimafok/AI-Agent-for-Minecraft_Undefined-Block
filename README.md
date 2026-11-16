@@ -4,7 +4,9 @@ Minecraft Agent 的 Python Harness。游戏 API 负责进服、观察和动作�
 
 ## Python 启动与配置
 
-真实模式需要在进程环境中设置 `MC_AGENT_USERNAME`、`MC_AGENT_PASSWORD`、`LLM_API_KEY` 和 `LLM_MODEL`。模型 ID 需要在自己的模型账号中可用。可选的 `MC_AGENT_API_URL`、`LLM_BASE_URL` 等配置见 `harness/.env.example`。当前代码不会自动读取或解密 `.env`。
+真实模式启动时会自动加载 `harness/.env`。首次使用可复制 `harness/.env.example` 为 `harness/.env`，填写 `MC_AGENT_USERNAME`、`MC_AGENT_PASSWORD`、`LLM_API_KEY` 和 `LLM_MODEL`。模型 ID 需要在自己的模型账号中可用。可选的 `MC_AGENT_API_URL`、`LLM_BASE_URL` 等配置见示例文件。
+
+`.env` 使用 UTF-8 编码，每行写 `KEY=VALUE`，支持空行、整行 `#` 注释以及值外侧的单引号或双引号。值按原文读取，不展开 `$变量`、反斜杠或命令，也不解密密文。已设置的进程环境变量优先于 `.env`；修改文件后重新启动程序生效。离线模式不读取个人配置。
 
 配置完成后，从 `harness` 目录运行模块：
 
