@@ -16,7 +16,7 @@
 
 项目根目录为 harness，运行前 cd 到 harness；或把 harness 添加到 PYTHONPATH。
 
-临时日志、缓存和备份统一存放在仓库根目录 `test/`，该目录已被 Git 忽略。未指定 `--log` 时默认日志为 `test/trajectory.jsonl`。示例使用 `-B` 避免在源码目录生成 Python 字节码缓存。
+测试脚本、临时日志、缓存和备份统一存放在仓库根目录 `test/`。其中测试脚本随仓库分发，运行日志、缓存和整合备份已被 Git 忽略。未指定 `--log` 时默认日志为 `test/trajectory.jsonl`。示例使用 `-B` 避免在源码目录生成 Python 字节码缓存。
 
 游戏 API 默认使用校园网端点 `https://apiin.nmo.net.cn/api/v1`，需要在校内网络访问。
 校外运行 Python Harness 时，把 `MC_AGENT_API_URL` 设置为公网地址 `https://mc-api.windywindie.top/api/v1`。

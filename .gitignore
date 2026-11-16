@@ -23,7 +23,9 @@ id_ed25519
 id_ed25519.*
 
 # Agent logs, checkpoints, and local runtime state
-/test/
+/test/cache/
+/test/integration-local-backup/
+/test/integration-upstream/
 runs/
 logs/
 checkpoints/

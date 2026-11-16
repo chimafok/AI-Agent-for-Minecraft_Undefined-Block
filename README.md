@@ -19,7 +19,7 @@ python -B -m mcagent.runner --goal "采集木头并制作工作台" --goal-item 
 
 `.env.example` 仅保留占位符。个人 `.env`、密钥、运行日志和本地备份均由 `.gitignore` 排除。
 
-本机 PowerShell 测试脚本、临时日志、缓存和整合备份集中放在根目录 `test/`，整个目录不进入版本控制。Python 模块未指定 `--log` 时默认写入 `test/trajectory.jsonl`；源码测试保留在 `harness/tests/`。PowerShell 启动脚本和下方 Python 示例通过 `-B` 避免在源码目录生成字节码缓存。
+PowerShell 测试脚本、临时日志、缓存和整合备份集中放在根目录 `test/`。测试脚本随仓库分发，运行日志、缓存和整合备份由 `.gitignore` 排除。Python 模块未指定 `--log` 时默认写入 `test/trajectory.jsonl`；源码测试保留在 `harness/tests/`。PowerShell 启动脚本和下方 Python 示例通过 `-B` 避免在源码目录生成字节码缓存。
 
 ## 观察结构
 
@@ -43,9 +43,9 @@ python -B -m unittest discover -s tests -v
 
 离线演示只验证观察、决策、动作和日志的串联；真实服完成情况以实际库存及轨迹为准。更多 Harness 说明见 `harness/README.md`。
 
-## 本机 PowerShell 测试脚本
+## PowerShell 测试脚本
 
-本机 `test/` 目录中的 `play-bot.ps1` 和 `connect-bot.ps1` 用于交互输入凭据、自动运行或仅验证进服。它们随整个 `test/` 目录被 Git 忽略，不随仓库分发。已有这些脚本的本机可在项目根目录运行：
+`test/` 目录中的 `play-bot.ps1` 和 `connect-bot.ps1` 用于交互输入凭据、自动运行或仅验证进服。克隆仓库后，可在项目根目录运行：
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\test\play-bot.ps1 -Model "qwen3.6-35b-a3b"
