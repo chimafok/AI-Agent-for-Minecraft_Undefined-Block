@@ -14,6 +14,8 @@ from .api import (MinecraftClient, MinecraftError, TransportError, OBSERVE,
                   QUERY_POST, ACTIONS, validate_action)
 from .planner import OpenAIPlanner, decode_decision
 from .config import DEFAULT_ENV_FILE, load_env_file
+from .perception import observe_world
+from .exploration import rank_targets
 
 DEFAULT_GOAL = "从空背包开始，通过采集木头，合成并获得 crafting_table；保持存活。"
 DEFAULT_LOG_FILE = Path(__file__).resolve().parents[2] / "test" / "trajectory.jsonl"
@@ -47,6 +49,7 @@ class Runner:
         self.errors, self.advancements = Counter(), []
         self.consecutive_failures = 0
         self.live = live
+        self.world = None
 
     def record(self, row):
         row = {"at": datetime.now(timezone.utc).isoformat(), **row}
@@ -75,48 +78,29 @@ class Runner:
                 self.known_positions.add(tuple(round(v) for v in ent["pos"]))
 
     def observe(self, step):
-        status = self.api.observe("status")
-        inv = self.api.observe("inventory")
-        if not status.get("ready"):
+        world = observe_world(self.api, since=self.events_seq,
+                              include_events=step % 3 == 1,
+                              include_advancements=step % 5 == 1)
+        status = world["status"]
+        if status.get("ready") is not True:
             raise MinecraftError("not_ready", "bot is not in the survival server")
-        if not status.get("alive", True):
+        if status.get("alive") is not True:
             raise MinecraftError("dead", "agent died; inspect logs before restarting")
-        snapshot = {
+        self.events_seq = world["events"]["last_seq"]
+        if step % 5 == 1 and "advancements" not in world["errors"]:
+            self.advancements = world["advancements"]
+        world["advancements"] = self.advancements[-60:]
+        world["candidates"] = rank_targets(world)
+        # Keep A's raw evidence locally; pass normalized data and candidates on.
+        self.world = world
+        self._remember(status)
+        self._remember({"blocks": [t for t in world["candidates"] if t["kind"] == "block"],
+                        "entities": [t for t in world["candidates"] if t["kind"] == "entity"]})
+        return {
             "goal": self.goal, "step": step,
-            "world": {
-                "status": status,
-                "inventory": {
-                    **inv,
-                    "items": inv.get("items", []),
-                    "counts": counts(inv),
-                    "empty_slots": inv.get("empty_slots"),
-                },
-                "events": {"events": [], "last_seq": self.events_seq},
-            },
+            "world": {key: value for key, value in world.items() if key != "observations"},
             "recent": self.recent[-6:], "known_positions": [list(p) for p in sorted(self.known_positions)[-30:]],
         }
-        # Events use monotonic seq, not timestamps; do not retry from zero.
-        if step % 3 == 1:
-            try:
-                events = self.api.observe("events", {"since": self.events_seq, "limit": 30})
-                self.events_seq = max(self.events_seq, int(events.get("last_seq", self.events_seq)))
-                snapshot["world"]["events"] = {
-                    **events,
-                    "events": events.get("events", [])[-15:],
-                    "last_seq": self.events_seq,
-                }
-            except (MinecraftError, TransportError):
-                pass  # events are supplementary to status/inventory
-        if step % 5 == 1:
-            try:
-                v = self.api.observe("advancements", {"status": "completed", "include_recipes": False})
-                self.advancements = [a.get("id") for a in v.get("advancements", [])
-                                     if isinstance(a, dict) and a.get("id")]
-            except (MinecraftError, TransportError):
-                pass
-        snapshot["world"]["advancements"] = self.advancements[-60:]
-        self._remember(status)
-        return snapshot
 
     def _call(self, name, args):
         if name == "wait":
@@ -217,12 +201,13 @@ class FakeAPI:
     def observe(self, name, args=None):
         if name == "status":
             return {"pos": [0, 64, 0], "health": 20, "food": 20, "alive": True,
-                    "ready": True, "busy": None}
+                    "ready": True, "busy": None, "dimension": "overworld"}
         if name == "inventory":
             return {"items": [{"name": k, "count": v} for k, v in self.items.items() if v],
                     "empty_slots": 35}
         if name == "events": return {"events": [], "last_seq": 0}
         if name == "advancements": return {"advancements": []}
+        if name == "get_entities": return {"entities": []}
         if name == "find_blocks":
             return {"blocks": [{"name": "oak_log", "pos": self.wood_pos, "dist": 2.0}]
                     if self.has_wood else []}
