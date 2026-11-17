@@ -124,16 +124,26 @@ class MinecraftClient:
         # Never replay side effects: timed-out actions may already have succeeded.
         return self._raw(path, args or {})["result"]
 
-    def ready(self, timeout_seconds=45, poll=1.0):
+    def ready(self, timeout_seconds=45, poll=1.0, on_status=None):
         deadline = time.monotonic() + timeout_seconds
+        last_status = {"error": "no_status_received"}
         while time.monotonic() < deadline:
             try:
                 state = self.observe("status")
-                if state.get("ready") and state.get("alive", True): return state
+                last_status = {key: state[key] for key in ("ready", "alive", "health", "busy")
+                               if key in state}
+                if on_status is not None:
+                    on_status(last_status)
+                if state.get("ready") and state.get("alive", True):
+                    return state
             except MinecraftError as exc:
                 if exc.code not in {"not_connected", "wrong_server", "not_ready"}: raise
+                last_status = {"error": exc.code, "message": str(exc)[:300]}
+                if on_status is not None:
+                    on_status(last_status)
             time.sleep(poll)
-        raise TimeoutError("Minecraft bot not ready; check skin credentials and game server")
+        raise TimeoutError(f"Minecraft bot not ready after {timeout_seconds:g}s; last status: "
+                           + json.dumps(last_status, ensure_ascii=False))
 
     def close(self):
         try:

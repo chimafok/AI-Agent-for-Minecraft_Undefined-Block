@@ -1,5 +1,6 @@
 import json
-from io import BytesIO
+from contextlib import redirect_stdout
+from io import BytesIO, StringIO
 import tempfile
 import unittest
 from pathlib import Path
@@ -176,6 +177,65 @@ class HarnessTest(unittest.TestCase):
                 agent._grounded("dig", {"pos": [999, 10, 3]})
             agent._remember({"blocks": [{"pos": [3, 65, 5]}]})
             agent._grounded("dig", {"pos": [3, 65, 5]})
+
+    def test_ready_timeout_reports_last_state_without_unrelated_fields(self):
+        api = MinecraftClient("https://example.test/api/v1")
+        reports = []
+        with patch.object(api, "observe", return_value={
+                "ready": False, "alive": True, "health": 20, "token": "fake-token"}), \
+                patch("mcagent.api.time.monotonic", side_effect=[0, 0, 2]), \
+                patch("mcagent.api.time.sleep"):
+            with self.assertRaises(TimeoutError) as error:
+                api.ready(timeout_seconds=1, on_status=reports.append)
+        self.assertIn('"ready": false', str(error.exception))
+        self.assertIn('"alive": true', str(error.exception))
+        self.assertNotIn("fake-token", str(error.exception))
+        self.assertEqual(reports, [{"ready": False, "alive": True, "health": 20}])
+
+    def test_ready_reports_join_progress_and_returns_full_ready_state(self):
+        api = MinecraftClient("https://example.test/api/v1")
+        reports = []
+        ready_state = {"ready": True, "alive": True, "pos": [0, 64, 0]}
+        with patch.object(api, "observe", side_effect=[
+                MinecraftError("not_connected", "bot not connected"),
+                {"ready": False, "alive": True}, ready_state]), \
+                patch("mcagent.api.time.monotonic", return_value=0), \
+                patch("mcagent.api.time.sleep"):
+            self.assertIs(api.ready(on_status=reports.append), ready_state)
+        self.assertEqual(reports[0]["error"], "not_connected")
+        self.assertFalse(reports[1]["ready"])
+        self.assertTrue(reports[2]["ready"])
+
+    def test_ready_propagates_invalid_token_without_waiting(self):
+        api = MinecraftClient("https://example.test/api/v1")
+        with patch.object(api, "observe", side_effect=MinecraftError("invalid_token")) as observe, \
+                patch("mcagent.api.time.monotonic", return_value=0):
+            with self.assertRaises(MinecraftError) as error:
+                api.ready()
+        self.assertEqual(error.exception.code, "invalid_token")
+        self.assertEqual(observe.call_count, 1)
+
+    def test_live_decisions_are_visible_before_actions(self):
+        output = StringIO()
+        testcase = self
+
+        class VisibleAPI(FakeAPI):
+            def act(self, name, args):
+                latest = json.loads(output.getvalue().splitlines()[-1])
+                testcase.assertEqual(latest["type"], "decision")
+                testcase.assertEqual(latest["action"], name)
+                testcase.assertEqual(latest["args"], args)
+                return super().act(name, args)
+
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(output):
+            result = Runner(VisibleAPI(), ScriptedPlanner(), live=True,
+                            log_file=Path(directory) / "trace.jsonl").run()
+        self.assertEqual(result, "complete")
+        rows = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual(sum(row["type"] == "decision" for row in rows), 4)
+        self.assertEqual(sum(row["type"] == "trace" for row in rows), 4)
+        self.assertTrue(all(row["reason"] for row in rows if row["type"] == "decision"))
+        self.assertEqual(rows[-1]["type"], "complete")
 
 
 if __name__ == "__main__":

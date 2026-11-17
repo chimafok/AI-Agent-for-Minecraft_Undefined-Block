@@ -30,10 +30,14 @@ def condensed(value, max_chars=3000):
     raw = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
     return raw if len(raw) <= max_chars else raw[:max_chars] + "…(truncated)"
 
+
+def show_progress(kind, **fields):
+    print(json.dumps({"type": kind, **fields}, ensure_ascii=False), flush=True)
+
 class Runner:
     def __init__(self, api, planner, *, goal=DEFAULT_GOAL,
                  goal_item="crafting_table", max_steps=60, max_seconds=900,
-                 log_file=DEFAULT_LOG_FILE, sleep=time.sleep):
+                 log_file=DEFAULT_LOG_FILE, sleep=time.sleep, live=False):
         self.api, self.planner = api, planner
         self.goal, self.goal_item = goal, goal_item
         self.max_steps, self.max_seconds = max_steps, max_seconds
@@ -42,12 +46,16 @@ class Runner:
         self.events_seq = 0
         self.errors, self.advancements = Counter(), []
         self.consecutive_failures = 0
+        self.live = live
 
     def record(self, row):
         row = {"at": datetime.now(timezone.utc).isoformat(), **row}
         self.log_file.parent.mkdir(parents=True, exist_ok=True)
         with self.log_file.open("a", encoding="utf-8") as file:
             file.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+        if self.live:
+            show_progress(row["type"], **{key: row[key] for key in
+                          ("step", "why", "goal_item", "result", "error") if key in row})
 
     def _remember(self, result):
         if not isinstance(result, dict): return
@@ -151,6 +159,8 @@ class Runner:
                 self.record({"type": "stop", "why": "failure_guard", "step": step})
                 return "failure_guard"
             try:
+                if self.live:
+                    show_progress("planning", step=step)
                 decision = self.planner.decide(snapshot)
                 decision = decode_decision(json.dumps(decision, ensure_ascii=False))
                 name, args = decision["action"], decision["args"]
@@ -162,6 +172,8 @@ class Runner:
                 self.record({"type": "decision_error", "step": step, "observation": snapshot,
                              "error": error})
                 continue
+            if self.live:
+                show_progress("decision", step=step, **decision)
             try:
                 result = self._call(name, args)
                 self._remember(result)
@@ -258,10 +270,16 @@ def main(argv=None):
                         help="Inventory item that determines success; empty disables completion check")
     parser.add_argument("--max-steps", type=int, default=60)
     parser.add_argument("--max-seconds", type=int, default=900)
+    parser.add_argument("--ready-timeout", type=int, default=45,
+                        help="Seconds to wait for the bot to join the survival server")
+    parser.add_argument("--live", action="store_true",
+                        help="Print join status, decisions before actions, and action results")
     parser.add_argument("--log", default=str(DEFAULT_LOG_FILE))
     opts = parser.parse_args(argv)
     if opts.max_steps < 1 or not 1 <= opts.max_seconds <= 28800:
         parser.error("invalid step/time budget")
+    if opts.ready_timeout < 1:
+        parser.error("--ready-timeout must be positive")
     if opts.offline_demo:
         api, planner = FakeAPI(), ScriptedPlanner()
     else:
@@ -273,8 +291,13 @@ def main(argv=None):
                              + f"; edit {DEFAULT_ENV_FILE} or set process environment variables")
         api = MinecraftClient(os.getenv("MC_AGENT_API_URL", "https://apiin.nmo.net.cn/api/v1"))
         try:
+            if opts.live:
+                show_progress("logging_in", api_url=api.base_url)
             api.login(os.environ["MC_AGENT_USERNAME"], os.environ["MC_AGENT_PASSWORD"])
-            api.ready()
+            if opts.live:
+                show_progress("logged_in", ready_timeout=opts.ready_timeout)
+            api.ready(timeout_seconds=opts.ready_timeout,
+                      on_status=(lambda state: show_progress("waiting_ready", **state)) if opts.live else None)
             planner = OpenAIPlanner.from_env()
         except Exception:
             api.close()
@@ -282,7 +305,7 @@ def main(argv=None):
     try:
         result = Runner(api, planner, goal=opts.goal, goal_item=opts.goal_item,
                         max_steps=opts.max_steps, max_seconds=opts.max_seconds,
-                        log_file=opts.log).run()
+                        log_file=opts.log, live=opts.live).run()
         print(json.dumps({"outcome": result, "trace": opts.log}, ensure_ascii=False))
         return 0 if result == "complete" else 2
     finally:

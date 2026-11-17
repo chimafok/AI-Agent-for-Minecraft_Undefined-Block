@@ -22,6 +22,8 @@
 校外运行 Python Harness 时，把 `MC_AGENT_API_URL` 设置为公网地址 `https://mc-api.windywindie.top/api/v1`。
 使用 PowerShell 启动脚本时，可通过 `-ApiBaseUrl https://mc-api.windywindie.top/api/v1` 切回公网。
 
+直接运行 Python 时，可添加 `--live` 实时显示进服状态、动作执行前的决策理由与参数、动作结果。进服默认等待 45 秒，切服较慢时可使用 `--ready-timeout 120`；超时信息会保留最后的就绪状态或连接错误。
+
 ## 为什么这个框架更安全
 
 - 统一处理业务层 ok/result/error；业务错误可能仍是 HTTP 200。
