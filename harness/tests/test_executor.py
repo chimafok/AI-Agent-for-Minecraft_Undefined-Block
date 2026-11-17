@@ -70,8 +70,23 @@ class ExecutorTest(TestCase):
         result = executor.execute(decision(item="crafting_table"), world)
         self.assertEqual(result["status"], "success")
         self.assertTrue(result["verification"]["resolved_after_uncertainty"])
+        self.assertEqual(result["verification"]["uncertainty"]["code"], "transport_error")
         self.assertEqual(api.actions, ["craft"])
         self.assertEqual(api.items["crafting_table"], 1)
+
+    def test_interrupted_action_preserves_original_error_during_reconciliation(self):
+        class InterruptedAPI(FakeAPI):
+            def act(self, name, args):
+                self.actions.append(name)
+                raise MinecraftError("interrupted", "角色动作被打断", {"cause": "damage", "health": 18})
+        api, world, executor = self.make_executor(InterruptedAPI())
+        api.items["oak_planks"] = 4
+        result = executor.execute(decision(item="crafting_table"), world)
+        self.assertEqual(result["status"], "unknown")
+        self.assertEqual(result["verification"]["uncertainty"]["code"], "interrupted")
+        checked = executor.reconcile(world)
+        self.assertEqual(checked["verification"]["uncertainty"]["details"]["cause"], "damage")
+        self.assertEqual(api.actions, ["craft"])
 
     def test_unknown_result_blocks_new_actions_across_executors(self):
         class UnknownAPI(FakeAPI):

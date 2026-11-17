@@ -56,12 +56,15 @@ class MemberCDemoTest(TestCase):
                     "world": {"status": {"ready": True, "username": "private-name"},
                               "inventory": {"counts": {}, "items": []},
                               "events": {"events": [{"type": "chat", "message": "private-chat"}]},
-                              "observations": {"private-evidence": {}}, "candidates": []},
+                              "observations": {"private-evidence": {}},
+                              "advancements": ["private-advancement"],
+                              "candidates": [{"kind": "block", "name": "birch_log", "pos": [1, 64, 0], "risk": 0.9}]},
                     "recent": [{"action": "status", "result": "private-result"}]}
         wrapper.decide(snapshot)
         payload = json.dumps(inner.received)
-        for secret in ("private-name", "private-chat", "private-evidence", "private-result"):
+        for secret in ("private-name", "private-chat", "private-evidence", "private-result", "private-advancement"):
             self.assertNotIn(secret, payload)
+        self.assertNotIn("risk", payload)
 
     def test_model_acceptance_refuses_unrelated_game_actions(self):
         class UnexpectedPlanner:

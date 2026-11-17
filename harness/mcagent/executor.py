@@ -198,6 +198,8 @@ class Executor:
         until = min(deadline if deadline is not None else float("inf"), self.clock() + self.seconds)
         verification = {"kind": context["spec"]["kind"], "before": deepcopy(context["before"]),
                         "attempts": 0, "verified": False}
+        if context.get("uncertainty"):
+            verification["uncertainty"] = deepcopy(context["uncertainty"])
         for attempt in range(self.attempts):
             if self.clock() >= until:
                 break
@@ -283,12 +285,14 @@ class Executor:
                     raise TransportError("动作响应缺少结果对象")
                 if name == "place":
                     record_observation(world, "place", context["result"], args=args)
-            except TransportError:
+            except TransportError as exc:
                 context["uncertain"] = True
+                context["uncertainty"] = self._error(exc)
             except MinecraftError as exc:
                 http_status = exc.details.get("http_status", 0)
                 if exc.code in {"timeout", "interrupted"} or (isinstance(http_status, int) and http_status >= 500):
                     context["uncertain"] = True
+                    context["uncertainty"] = self._error(exc)
                 else:
                     if target and exc.code in {"path_not_found", "no_such_entity", "not_loaded"}:
                         invalidate_target(world, target, exc.code)

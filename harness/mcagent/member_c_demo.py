@@ -28,18 +28,18 @@ class WorkbenchModelPlanner:
     def decide(self, observation):
         source = observation["world"]
         world = {"status": {key: deepcopy(source["status"][key]) for key in
-                            ("ready", "alive", "busy", "pos", "dimension", "health", "food")
+                            ("pos", "health", "food")
                             if key in source["status"]},
                  "inventory": {"counts": deepcopy(source["inventory"]["counts"]),
                                "empty_slots": source["inventory"].get("empty_slots"),
                                "items": [{key: item[key] for key in ("name", "count", "slot") if key in item}
                                          for item in source["inventory"].get("items", [])]},
-                 "events": {"events": [], "last_seq": source.get("events", {}).get("last_seq", 0)},
-                 "advancements": deepcopy(source.get("advancements", [])),
+                 "events": {"events": [], "last_seq": 0},
+                 "advancements": [],
                  "blocks": [], "entities": [], "candidates": []}
         for target in source.get("candidates", []):
             if target["name"] in LOGS and target["kind"] == "block":
-                safe = {key: deepcopy(target[key]) for key in ("kind", "name", "pos", "distance", "risk", "dig", "move_to") if key in target}
+                safe = {key: deepcopy(target[key]) for key in ("kind", "name", "pos", "dig", "move_to") if key in target}
                 world["candidates"].append(safe)
                 world["blocks"].append({"name": target["name"], "pos": deepcopy(target["pos"])})
         view = {"goal": observation["goal"], "step": observation["step"], "world": world,
