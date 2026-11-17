@@ -123,8 +123,13 @@ def rank_targets(world, target_types=None, *, radius=64, limit=20,
         target.update(kind=kind, distance=distance, risk=risk,
                       risk_basis='fresh_observed_hostiles_lava_fire', path_verified=False,
                       score=distance + risk_weight * risk - priorities.get(name, 0))
-        target['move_to'] = ({'entity_id': record['id'], 'range': 2} if kind == 'entity'
-                             else {'x': pos[0], 'z': pos[2], 'range': 2})
+        if kind == 'entity' and (record.get('type') == 'item' or name == 'item'):
+            # The upstream entity_id movement clamps range to >=2. Use the
+            # observed drop position to reach pickup distance instead.
+            target['move_to'] = {'x': pos[0], 'y': pos[1], 'z': pos[2], 'range': 0.5}
+        else:
+            target['move_to'] = ({'entity_id': record['id'], 'range': 2} if kind == 'entity'
+                                 else {'x': pos[0], 'z': pos[2], 'range': 2})
         if kind == 'block' and record.get('diggable') is not False and name not in {'lava', 'water', 'fire', 'soul_fire'}:
             target['dig'] = {'pos': deepcopy(pos), 'collect': True}
         candidates.append(target)

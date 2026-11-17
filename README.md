@@ -45,6 +45,11 @@ PowerShell 测试脚本、临时日志、缓存和整合备份集中放在根目
 
 观察数据保持仓库统一格式：`world.status`、`world.inventory`、`world.events` 和 `world.advancements`。背包同时提供 `items` 槽位明细和 `counts` 物品总数；`goal`、`step`、`recent`、`known_positions` 位于外层。模型提示词、离线规划器和完成判断使用同一结构。
 
+主程序默认通过成员 A 的 `observe_world` 获取观察，并用 `rank_targets` 提供
+`world.blocks/entities/candidates`、来源时间及 `issues/errors`。原始观察账本保存在
+当前 `runner.world`，不会整份发送给模型。现有启动命令、决策格式和执行流程保持不变；
+接入详情见 [成员 A 说明](docs/MEMBER_A_README.md)。
+
 游戏 API 和模型 API 请求均发送 `mcagent-harness/1.0` 客户端标识。游戏 API 的网关错误会显示 HTTP 状态及错误信息。状态改变请求在超时后不会自动重放。
 
 ## 实时决策与进服等待

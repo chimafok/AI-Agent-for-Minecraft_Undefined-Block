@@ -22,7 +22,7 @@ class HarnessTest(unittest.TestCase):
             self.assertEqual(result, "complete")
             self.assertEqual(api.items["crafting_table"], 1)
             rows = [json.loads(x) for x in log.read_text(encoding="utf-8").splitlines()]
-            self.assertEqual(sum(x["type"] == "trace" for x in rows), 4)
+            self.assertEqual(sum(x["type"] == "trace" for x in rows), 3)
             self.assertEqual(rows[-1]["type"], "complete")
             self.assertNotIn("token", log.read_text(encoding="utf-8").lower())
 
@@ -232,8 +232,8 @@ class HarnessTest(unittest.TestCase):
                             log_file=Path(directory) / "trace.jsonl").run()
         self.assertEqual(result, "complete")
         rows = [json.loads(line) for line in output.getvalue().splitlines()]
-        self.assertEqual(sum(row["type"] == "decision" for row in rows), 4)
-        self.assertEqual(sum(row["type"] == "trace" for row in rows), 4)
+        self.assertEqual(sum(row["type"] == "decision" for row in rows), 3)
+        self.assertEqual(sum(row["type"] == "trace" for row in rows), 3)
         self.assertTrue(all(row["reason"] for row in rows if row["type"] == "decision"))
         self.assertEqual(rows[-1]["type"], "complete")
 

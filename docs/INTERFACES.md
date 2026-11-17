@@ -1,7 +1,8 @@
 # 成员 A 接口交接（2026-11-17）
 
 状态：A 已实现并通过测试的增量接口；尚未代替三人会议完成 M0 签字确认。
-现有 Client 方法、Planner 的 `reason/action/args` 格式以及 Runner 文件均保持兼容。
+现有 Client 方法、Planner 的 `reason/action/args` 格式及 Observation 外层保持兼容。
+主程序的 `Runner.observe()` 已调用 A 的观察和排序接口；仅接入数据，不改决策及执行逻辑。
 
 ## 1. Client
 
@@ -81,7 +82,8 @@ decision = next_exploration_action(world, ["oak_log"])
 - source：observation_id、endpoint、observed_at、dimension。
 - score = distance + risk_weight × risk − priority，越小越优先。
 - risk：依据新鲜已观察敌对实体（8 格）和火/岩浆（4 格）的接近程度。
-- move_to：方块只提供 x/z/range，实体提供已观察 entity_id/range。
+- move_to：方块提供 x/z/range，普通实体提供已观察 entity_id/range；掉落物提供
+  已观察的 x/y/z/range=0.5，参数可直接传给 Client。
 - dig：可挖方块的原样整数坐标 + collect=True；液体、火、不可挖方块不生成此项。
 - path_verified=False：危险分只描述已观察危险，不证明路径可达或没有隐藏危险。
 
@@ -90,6 +92,10 @@ decision = next_exploration_action(world, ["oak_log"])
 摘要模式只采用每种方块的 nearest，不用 count 推演其它坐标。
 方块默认 30 秒过期，实体最多 5 秒；未来时间、缺失维度、跨维度和非法坐标拒绝。
 不使用 round 把浮点位置变成方块格。距离与风险均为本轮观察的启发式估计。
+
+掉落物采用坐标候选，是因为已核对的上游实现将 entity_id 移动距离下限设为 2，
+可能停在拾取范围外。参见 [上游 move_to 实现](https://github.com/Zyzzyva0381/mc-agent-api/blob/main/src/session.js#L2039-L2067)。
+C 执行前应按实体 id 重新观察当前位置，不能把旧候选坐标当成固定目标。A 不执行拾取。
 
 `next_exploration_action` 保留三字段决策格式：4 格内可挖方块给 dig；已经在目标水平
 范围内时，也交给 dig 的自动走近机制处理高度差，避免反复移动到同一 x/z。其它较远
@@ -115,12 +121,20 @@ invalidate_target(world, selected_target, "path_not_found")
 C 应持久化设施和目标状态，并在登录、重生、维度切换后使旧实体/坐标证据失效。
 本模块不负责 checkpoint、角色动作互斥、任务图或自动补捡。
 
-## 5. B/C 的接入工作
+## 5. 主程序接入现状与 B/C 后续工作
 
-- B 继续消费既有 world.status/inventory/events/advancements；可增加候选简表。
-  模型输入只保留相关字段，勿把整个 observations 原始账本或聊天全文送入模型。
-- C 用 observe_world 替换自己的观察拼装，提供/保存 since，按需要调整查询频率。
-  known_positions 的坐标集合不能代替新的来源与新鲜度检查。
+- 默认启动 `python -B -m mcagent.runner` 即使用 observe_world 和 rank_targets，
+  无需测试适配器。world 新增 blocks/entities/candidates、schema_version、observed_at、
+  issues/errors；旧字段和 Observation 外层继续可用。
+- 每轮查询 status/inventory/find_blocks/get_entities；events 仍每 3 轮、advancements
+  仍每 5 轮查询，沿用 Runner 的游标和进度缓存。可选接口错误在 world.errors 中保留。
+- 完整 A 观察账本保存在当前 `runner.world["observations"]`；传给 Planner 和常规
+  轨迹的 world 省略该原始账本，保留候选 source。需要重新调用 rank_targets 时使用
+  完整 runner.world，而不是省略账本后的视图。
+- 主程序将本轮有效候选交给既有 _remember，供既有坐标检查使用。该坐标集合
+  仍不能代替执行前的来源、新鲜度及实体位置复核；此部分由 C 完善。
+- B 可直接消费 world.candidates，任务策略与提示词由 B 维护。
 - C 在放置、失败、重生和切维度后回报事件，执行前重新验证，执行后检查库存。
-- A 未修改 planner.py、runner.py 或它们的测试；这份文档提供可审阅的接入方式，
-  不声称 B/C 已接入或三人已批准新字段。
+- 本次仅替换 Runner 的 A 观察拼装，保存最近一轮 A 账本，并补齐 FakeAPI 的维度和
+  实体观察数据。Planner、Runner.run/_call/_grounded、合成/生存策略、恢复及启动脚本
+  均保持原样。未代替 B/C 完成各自模块，也未代替三人确认 M0。

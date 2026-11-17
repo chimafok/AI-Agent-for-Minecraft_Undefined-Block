@@ -2,8 +2,9 @@
 
 实现日期：2026-11-17。Python 3.10+，仅使用标准库。
 
-交付结果、83 项测试及真实只读验收证据见 MEMBER_A_RESULTS.md。
-后续测试发现的问题、优化与真实模型采集/合成验收见 MEMBER_A_EVALUATION.md。
+初次交付的 83 项测试及真实只读验收证据见 MEMBER_A_RESULTS.md。
+独立测试适配器的优化与真实模型采集/合成验收见 MEMBER_A_EVALUATION.md。
+当前主程序已接入 A 的观察和目标排序；接线后的验收方式见下文。
 
 ```mermaid
 flowchart LR
@@ -24,10 +25,16 @@ flowchart LR
   水平移动参数和精确采集坐标、确定性下一步建议。
 - harness/mcagent/member_a_demo.py：独立离线功能演示及显式 --live 只读验收。
 - harness/tests/test_api.py、test_perception.py、test_exploration.py：A 的专项测试。
-- harness/tests/test_member_a_integration.py：以测试内适配器验证 A 观察/候选与既有
-  Runner/离线规划器完成工作台流程，不改动 C 的生产模块。
+- harness/tests/test_member_a_integration.py：直接使用正式 Runner 验证 A 观察/候选、
+  原始证据交接、可选接口失败和工作台流程，无需覆盖 observe() 的测试适配器。
 
-现有模型、Runner、凭据加载和启动脚本均保持原样。C 接入方式见 INTERFACES.md。
+Runner.observe() 已调用 A 的 observe_world 和 rank_targets。主程序现在提供规范化的
+world.blocks/entities/candidates、库存合计、来源时间及错误信息；完整原始账本仅保存在
+当前 runner.world 中。事件/进度查询频率沿用既有设置。接口详情见 INTERFACES.md。
+模型、运行循环、动作执行/验证/恢复、凭据加载及启动脚本保持原样。
+
+掉落物候选提供实际观察的 x/y/z 和 range=0.5，可直接传给现有 Client。
+执行前由 C 按实体 id 刷新位置；来源、维度及实体最多 5 秒的新鲜度检查继续保留。
 
 ## 快速使用
 
@@ -38,6 +45,16 @@ python -B -m unittest discover -s tests -v
 python -B -m mcagent.member_a_demo
 python -B -m mcagent.runner --offline-demo --max-steps 10 --log ../test/cache/member-a-regression.jsonl
 ```
+
+正常启动命令保持不变，A 已默认接入：
+
+```powershell
+python -B -m mcagent.runner --goal "采集木头并制作工作台" --goal-item crafting_table --live
+```
+
+接线验证：完整回归 101 项测试通过；正式入口的离线流程以 dig → craft → craft
+获得工作台并退出。测试日志：test/cache/member-a-main-observation-tests.txt；
+离线轨迹：test/cache/member-a-main-observation.jsonl。本次未调用真实模型或登录测试服。
 
 离线演示不读取 .env、不登录、不消耗模型额度，输出 test/cache/member-a-offline.json。
 它演示原木候选、背包跨槽汇总、观察危险排序、坐标证据、过期重查、失败排除、
@@ -72,12 +89,12 @@ API/环境无可见原木时结果为 partial，不捏造候选也不宣称完�
 2. 危险排序只参考已观察内容；不模拟寻路，不猜测隐藏矿物和地图边界。
 3. 世界快照分次获取；来源中有每次响应时间。C 应在执行前刷新过期信息。
 4. 任务依赖、避免重复合成工作台、材料不足补齐、拾取和动作后置检查仍由 B/C
-   完成。A 提供设施和库存证据，未擅自修改其模块。
+   完成。本次仅接入 A 的观察和候选，不实现这些策略或执行技能。
 5. 窗口查看可能触发寻路/开关窗，保留旧查询接口但禁止自动重放；真实验收不调用
    window/view。窗口锁语义应由技术组确认，见 API_COMPATIBILITY.md。
-6. 真实采集/移动的端到端验收与三人 Review 仍属于后续共同集成，不能把只读验收
-   或离线 Demo 当成真实 Minecraft 短任务完成证据。新增测试适配器已在用户明确
-   授权后完成真实模型的采集→合成工作台任务，但没有替代 C 的生产 Runner 接入。
+6. 当前主程序的 A 接线使用 FakeAPI 验证；只读验收和离线 Demo 不能当成真实世界
+   寻路或采集完成证据。此前用户授权的独立测试适配器完成过真实模型的采集→合成
+   工作台任务，其报告不代表本次主程序接线已通过真实服复测。
 
 ## 真实模型任务复测（会改变测试世界）
 
@@ -92,4 +109,4 @@ python -B -m mcagent.member_a_task_test --live --max-steps 10 --max-seconds 240
 背包工作台相对初始值增加 1，初始已有工作台不会被当成成功。模型/观察/动作/验证
 分别计时；连续 3 次错误停止，传输超时不重放动作，最后再查库存解决不确定结果。
 测试后自动下线，报告默认 test/cache/member-a-task.json。该工具是验收适配器，不是
-新通用 Executor，不修改 B/C 的生产模块。
+新通用 Executor，不替代主程序的运行循环。

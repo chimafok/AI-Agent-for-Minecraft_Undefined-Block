@@ -1,6 +1,9 @@
+import json
 import unittest
 from copy import deepcopy
+from unittest.mock import patch
 
+from mcagent.api import MinecraftClient
 from mcagent.exploration import invalidate_target, next_exploration_action, rank_targets, search_targets
 from mcagent.perception import normalize_world, record_observation
 
@@ -89,6 +92,30 @@ class ExplorationTest(unittest.TestCase):
         self.assertEqual(target['move_to'],{'entity_id':7,'range':2})
         self.assertNotIn('dig',target)
         self.assertEqual(rank_targets(w,['animal'],now='2026-11-17T04:00:06+00:00'),[])
+
+    def test_item_candidate_uses_observed_position_for_pickup_distance(self):
+        w=world()
+        record_observation(w,'get_entities',{'entities':[{'id':7,'name':'item','type':'item','pos':[-3.5,64.25,-0.5]}]},observed_at=STAMP)
+        target=rank_targets(w,['item'],now=STAMP)[0]
+        self.assertEqual(target['move_to'],{'x':-3.5,'y':64.25,'z':-0.5,'range':0.5})
+        self.assertEqual(target['source'],w['entities'][0]['source'])
+        self.assertEqual(rank_targets(w,['item'],now='2026-11-17T04:00:06+00:00'),[])
+
+    def test_item_exploration_action_can_be_sent_through_existing_client(self):
+        w=world()
+        record_observation(w,'get_entities',{'entities':[{'id':7,'name':'item','type':'item','pos':[3.5,64,0]}]},observed_at=STAMP)
+        original=deepcopy(w)
+        decision=next_exploration_action(w,['item'],now=STAMP)
+        with patch('mcagent.api.urlopen') as send:
+            response=send.return_value.__enter__.return_value
+            response.status=200
+            response.read.return_value=b'{"ok":true,"result":{"pos":[3.5,64,0]}}'
+            client=MinecraftClient('https://example.test/api/v1')
+            client.act(decision['action'],decision['args'])
+        request=send.call_args.args[0]
+        self.assertEqual(request.full_url,'https://example.test/api/v1/move_to')
+        self.assertEqual(json.loads(request.data),{'x':3.5,'y':64,'z':0,'range':0.5})
+        self.assertEqual(w,original)
 
     def test_summary_only_grounds_its_nearest_position(self):
         w=world(); w['blocks']=[]
