@@ -43,12 +43,13 @@ class RecoveryPolicy:
         key = self.key(error, decision)
         self.attempts[key] += 1
         self.started.setdefault(key, now)
-        if code in {"dead", "invalid_token", "http_401", "http_403", "wrong_server"}:
+        if code in {"dead", "death_detected", "respawn_detected", "hurt_emergency", "low_health",
+                    "nearby_hostile", "safety_history_incomplete", "invalid_token", "http_401", "http_403", "wrong_server"}:
             return {"action": "stop", "reason": code, "delay": 0}
         if self.attempts[key] >= self.max_attempts or now - self.started[key] >= self.max_seconds:
             return {"action": "stop", "reason": "recovery_exhausted", "delay": 0}
         delay = 0
-        if code in {"busy", "not_ready", "not_connected", "not_loaded"}:
+        if code in {"busy", "not_ready", "not_connected", "not_loaded", "safety_unavailable"}:
             delay = 1
         elif code in {"transport_error", "uncertain_transport", "http_429", "http_500", "http_502", "http_503", "http_504", "planner_error"}:
             delay = min(2 ** (self.attempts[key] - 1), 4)
@@ -67,7 +68,7 @@ class RecoveryPolicy:
 
     def observed(self, *, idle):
         """必要观察已恢复后重置该恢复周期，模型错误另行计数。"""
-        codes = {"not_ready", "not_connected", "transport_error", "not_loaded"}
+        codes = {"not_ready", "not_connected", "transport_error", "not_loaded", "safety_unavailable"}
         if idle:
             codes.add("busy")
         for key in list(self.attempts):

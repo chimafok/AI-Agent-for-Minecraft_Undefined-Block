@@ -1,13 +1,88 @@
-"""执行前的生存检查；不猜测安全路线或自动使用未知食物。"""
+"""生命阶段与生存紧急检查；不猜测安全路线或自动使用未知食物。"""
 from __future__ import annotations
 
+from copy import deepcopy
+
 from ..api import MinecraftError, _number
+from ..exploration import rank_targets
 
 PICKAXE_BLOCKS = {"stone", "cobblestone", "deepslate", "cobbled_deepslate", "coal_ore"}
 PICKAXES = {f"{material}_pickaxe" for material in ("wooden", "stone", "iron", "golden", "diamond", "netherite")}
 FOODS = {"bread", "apple", "baked_potato", "carrot", "cooked_beef", "cooked_porkchop",
          "cooked_chicken", "cooked_mutton", "cooked_rabbit", "cooked_cod", "cooked_salmon",
          "golden_carrot", "melon_slice", "sweet_berries", "dried_kelp"}
+
+
+class SurvivalMonitor:
+    """同一 Client 的生命阶段与紧急状态；紧急状态只在新会话中重建。"""
+
+    def __init__(self):
+        self.last_health = None
+        self.last_seq = 0
+        self.spawn_seen = False
+        self.emergency = None
+
+    def inspect(self, world, *, interruption=None):
+        status = world.get("status", {})
+        events = world.get("events", {})
+        fresh = sorted((event for event in events.get("events", [])
+                        if isinstance(event, dict) and isinstance(event.get("seq"), int)
+                        and not isinstance(event["seq"], bool) and event["seq"] > self.last_seq),
+                       key=lambda event: event["seq"])
+        death, respawn, hurt = [], [], []
+        for event in fresh:
+            if event["seq"] <= self.last_seq:
+                continue
+            self.last_seq = max(self.last_seq, event["seq"])
+            kind = event.get("type")
+            summary = {key: deepcopy(event[key]) for key in
+                       ("seq", "type", "pos", "health", "damage", "cause") if key in event}
+            if kind == "death":
+                death.append(summary)
+            elif kind in ("spawn", "respawn"):
+                if self.spawn_seen or kind == "respawn":
+                    respawn.append(summary)
+                self.spawn_seen = True
+            elif kind == "hurt":
+                hurt.append(summary)
+        health = status.get("health")
+        previous_health = self.last_health
+        if _number(health):
+            self.last_health = health
+        # 即使本轮 alive=true，death→spawn 事件也证明旧生命阶段已经结束。
+        hint = interruption or {}
+        details = hint.get("details")
+        cause = details.get("cause") if isinstance(details, dict) else None
+        reported_dead = hint.get("code") == "dead" or cause in ("dead", "death")
+        if status.get("alive") is False or reported_dead or death or respawn:
+            code = "dead" if status.get("alive") is False or reported_dead else "death_detected" if death else "respawn_detected"
+            self.emergency = {"code": code, "message": "检测到死亡或重生，停止本轮并废弃旧任务上下文",
+                              "life_changed": True, "details": {"events": death + respawn}}
+        elif self.emergency is None:
+            reason = None
+            details = {}
+            if events.get("has_more"):
+                reason = "safety_history_incomplete"
+            elif hurt or (_number(health) and _number(previous_health) and health < previous_health - 0.01):
+                reason = "hurt_emergency"
+                details = {"events": hurt, "health_before": previous_health, "health": health}
+            elif hint.get("interrupted_by") == "hurt" or cause == "hurt":
+                reason = "hurt_emergency"
+                details = {"cause": "hurt", "source": "action_result", "health": health}
+            elif _number(health) and health <= 6:
+                reason = "low_health"
+                details = {"health": health}
+            else:
+                threats = rank_targets(world, ["hostile"], radius=3, max_age_seconds=5,
+                                       limit=max(1, len(world.get("entities", []))))
+                if threats:
+                    nearest = min(threats, key=lambda target: target["distance"])
+                    reason = "nearby_hostile"
+                    details = {"id": nearest["id"], "name": nearest["name"], "distance": nearest["distance"]}
+            if reason:
+                self.emergency = {"code": reason, "message": "生存紧急分支已触发，停止普通任务并退出本轮",
+                                  "life_changed": False, "details": details}
+        return deepcopy(self.emergency)
 
 
 def check_status(status):

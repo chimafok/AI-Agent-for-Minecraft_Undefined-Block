@@ -12,7 +12,8 @@ from .exploration import invalidate_target, rank_targets
 from .perception import normalize_inventory, record_observation
 from .recovery import sanitize
 from .skills.crafting import prepare_craft
-from .skills.survival import check_status, check_survival, prepare_item_action
+from .skills.survival import SurvivalMonitor, check_status, check_survival, prepare_item_action
+from .state import normalize_event_window
 
 _CONTEXT_LOCK = Lock()
 _SUPPORTED = {"dig", "craft", "move_to", "place", "equip", "use_item", "window/view"}
@@ -33,6 +34,7 @@ class _ClientExecution:
     def __init__(self):
         self.lock = Lock()
         self.pending = None
+        self.survival = SurvivalMonitor()
 
 
 class Executor:
@@ -61,17 +63,32 @@ class Executor:
     def pending_decision(self):
         return deepcopy(self.context.pending["decision"]) if self.has_pending else None
 
+    def inspect_safety(self, world, *, interruption=None):
+        return self.context.survival.inspect(world, interruption=interruption)
+
+    @property
+    def emergency(self):
+        return deepcopy(self.context.survival.emergency)
+
+    def invalidate_life_context(self):
+        """已确认生命阶段改变；终止状态仍阻止同 Client 的后续写入。"""
+        if not (self.emergency or {}).get("life_changed"):
+            raise ValueError("只有确认死亡或重生后才可废弃旧动作")
+        self.context.pending = None
+
     def _error(self, exc):
         return sanitize({"code": getattr(exc, "code", "transport_error" if isinstance(exc, TransportError)
                                          else "invalid_decision"),
                          "message": str(exc)[:500], "details": deepcopy(getattr(exc, "details", {}))},
                         (getattr(self.api, "token", None),))
 
-    def _outcome(self, status, *, result=None, error=None, verification=None, started=None):
-        return sanitize({"status": status, "result": result, "error": error,
+    def _outcome(self, status, *, result=None, error=None, verification=None, started=None, emergency=None):
+        row = {"status": status, "result": result, "error": error,
                          "verification": verification or {},
-                         "elapsed_ms": round((self.clock() - started) * 1000, 3) if started is not None else 0},
-                        (getattr(self.api, "token", None),))
+                         "elapsed_ms": round((self.clock() - started) * 1000, 3) if started is not None else 0}
+        if emergency:
+            row["emergency"] = emergency
+        return sanitize(row, (getattr(self.api, "token", None),))
 
     def _observe(self, world, endpoint, args=None):
         result = self.api.observe(endpoint, args)
@@ -88,8 +105,31 @@ class Executor:
             if issues:
                 raise TransportError("inventory: 背包数据缺失或畸形，不能验证动作")
             world["inventory"] = inventory
+        elif endpoint == "events":
+            world["events"] = normalize_event_window(result, (args or {}).get("since", 0))
         record_observation(world, endpoint, result, args=args)
         return result
+
+    def _refresh_safety(self, world):
+        self._observe(world, "events", {"since": world.get("events", {}).get("last_seq", 0), "limit": 50})
+        emergency = self.inspect_safety(world)
+        if emergency:
+            return emergency
+        self._observe(world, "get_entities", {"radius": 8, "types": ["hostile"]})
+        return self.inspect_safety(world)
+
+    def poll_safety(self, world):
+        """等待模型时只读轮询状态、事件和威胁，不执行模型决策或原未知动作。"""
+        if not self.context.lock.acquire(blocking=False):
+            raise MinecraftError("safety_unavailable", "执行器正忙，无法取得安全状态")
+        try:
+            self._observe(world, "status")
+            emergency = self.inspect_safety(world)
+            if emergency:
+                return emergency
+            return self._refresh_safety(world)
+        finally:
+            self.context.lock.release()
 
     def _targets(self, world):
         return rank_targets(world, limit=max(1, len(world.get("blocks", [])) + len(world.get("entities", []))))
@@ -209,6 +249,22 @@ class Executor:
                 self._observe(world, "inventory")
                 verification["after"] = deepcopy(world["inventory"]["counts"])
                 status = world["status"]
+                hint = context["result"] or context.get("uncertainty")
+                emergency = self.inspect_safety(world, interruption=hint)
+                if not (emergency or {}).get("life_changed"):
+                    emergency = self._refresh_safety(world)
+                if emergency:
+                    # 获得物品与受伤可以同时发生；保留效果证据，但立即结束任务。
+                    verified = (not emergency["life_changed"] and status.get("ready") is True
+                                and status.get("alive") is True and not status.get("busy")
+                                and status.get("dimension") == context["dimension"]
+                                and self._matches(world, context))
+                    verification["verified"] = verified
+                    verification["emergency_code"] = emergency["code"]
+                    return self._outcome("success" if verified else "unknown" if context["uncertain"]
+                                         or emergency["life_changed"] else "failed",
+                                         result=context["result"], error=None if verified else emergency,
+                                         verification=verification, emergency=emergency)
                 if status.get("ready") is not True or status.get("alive") is not True:
                     verification["error"] = {"code": "not_ready" if status.get("ready") is not True else "dead"}
                 elif status.get("dimension") != context["dimension"]:
@@ -222,6 +278,10 @@ class Executor:
                     verification["error"] = {"code": "postcondition_failed"}
             except (MinecraftError, TransportError, ValueError) as exc:
                 verification["error"] = self._error(exc)
+                emergency = self.inspect_safety(world, interruption=context["result"] or context.get("uncertainty"))
+                if emergency:
+                    return self._outcome("unknown", result=context["result"], error=emergency,
+                                         verification=verification, emergency=emergency)
             if attempt + 1 < self.attempts and self.clock() + self.interval < until:
                 self.sleep(self.interval)
         code = verification.get("error", {}).get("code", "verification_timeout")
@@ -265,14 +325,24 @@ class Executor:
                     self._target(world, name, args)
                 result = self._observe(world, name, args or None)
                 return self._outcome("success", result=result, verification={"kind": "observation", "verified": True}, started=started)
+            emergency = self.inspect_safety(world)
+            if emergency:
+                return self._outcome("failed", error=emergency, emergency=emergency, started=started)
             if self.has_pending:
                 return self._outcome("unknown", error={"code": "pending_action", "message": "先核验上一个未知动作"})
             if name not in _SUPPORTED:
                 raise MinecraftError("unsupported_skill", "当前执行技能尚未覆盖该动作", {"action": name})
             self._observe(world, "status")
+            emergency = self.inspect_safety(world)
+            if emergency:
+                return self._outcome("failed", error=emergency, emergency=emergency, started=started)
             check_status(world["status"])
             self._observe(world, "inventory")
+            # 先按已有证据绑定动态目标身份，再刷新威胁，避免移动坐标更新后丢失原实体。
             spec, target = self._prepare(world, name, args)
+            emergency = self._refresh_safety(world)
+            if emergency:
+                return self._outcome("failed", error=emergency, emergency=emergency, started=started)
             context = {"decision": {**deepcopy(decision), "args": args}, "spec": spec,
                        "before": deepcopy(world["inventory"]["counts"]), "target": target,
                        "dimension": world["status"].get("dimension"), "result": None, "uncertain": False}
@@ -290,7 +360,7 @@ class Executor:
                 context["uncertainty"] = self._error(exc)
             except MinecraftError as exc:
                 http_status = exc.details.get("http_status", 0)
-                if exc.code in {"timeout", "interrupted"} or (isinstance(http_status, int) and http_status >= 500):
+                if exc.code in {"timeout", "interrupted", "dead"} or (isinstance(http_status, int) and http_status >= 500):
                     context["uncertain"] = True
                     context["uncertainty"] = self._error(exc)
                 else:
@@ -300,7 +370,10 @@ class Executor:
             outcome = self._verify(world, context, deadline)
             outcome["elapsed_ms"] = round((self.clock() - started) * 1000, 3)
             outcome["executed_args"] = args
-            if outcome["status"] == "unknown":
+            if (outcome.get("emergency") or {}).get("life_changed"):
+                self.context.pending = None
+            elif outcome["status"] == "unknown":
+                context["last_verification"] = deepcopy(outcome["verification"])
                 self.context.pending = context
             elif target and (name == "dig" or outcome["status"] == "failed"):
                 invalidate_target(world, target, "consumed" if outcome["status"] == "success" else "verification_failed")
@@ -318,7 +391,17 @@ class Executor:
             context = self.context.pending
             if context is None:
                 raise ValueError("没有待核验动作")
+            emergency = self.inspect_safety(world)
+            if emergency:
+                if emergency["life_changed"]:
+                    self.context.pending = None
+                return self._outcome("unknown", result=context["result"], error=emergency,
+                                     verification=context.get("last_verification"), emergency=emergency)
+            started = self.clock()
             outcome = self._verify(world, context, deadline)
+            outcome["elapsed_ms"] = round((self.clock() - started) * 1000, 3)
+            if (outcome.get("emergency") or {}).get("life_changed"):
+                self.context.pending = None
             if outcome["status"] == "success":
                 self.context.pending = None
                 if context["target"] and context["decision"]["action"] == "dig":

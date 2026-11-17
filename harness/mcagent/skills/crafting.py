@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 from math import ceil
+import time
 
 from ..api import MinecraftError
 
 WOOD_TYPES = ("oak", "spruce", "birch", "jungle", "acacia", "dark_oak",
               "mangrove", "cherry", "pale_oak")
 PLANKS = tuple(f"{wood}_planks" for wood in (*WOOD_TYPES, "crimson", "warped", "bamboo"))
+LOGS = [f"{wood}_{suffix}" for wood in WOOD_TYPES for suffix in ("log", "wood")]
 RECIPES = {
     "crafting_table": (1, {"planks": 4}, False),
     "stick": (4, {"planks": 2}, False),
@@ -50,3 +52,47 @@ def prepare_craft(args, inventory):
         raise MinecraftError("inventory_full", "合成前需要预留背包空间")
     return {"kind": "inventory_gain", "item": item, "count": count,
             "expected_output": batches * output, "needs_table": table}
+
+
+class WorkbenchSkill:
+    """连续木材加工技能；每次依据最新背包与候选选择下一步，不调用模型。"""
+
+    def __init__(self, *, clock=time.monotonic, target_cooldown=30):
+        self.clock, self.target_cooldown = clock, target_cooldown
+        self.failed_targets = {}
+
+    def decide(self, observation):
+        world = observation["world"]
+        counts = world["inventory"]["counts"]
+        if sum(counts.get(item, 0) for item in PLANKS) >= 4:
+            return {"reason": "确定性技能：已有四块木板，直接合成工作台", "action": "craft",
+                    "args": {"item": "crafting_table", "count": 1}}
+        for wood in WOOD_TYPES:
+            if any(counts.get(f"{prefix}{wood}_{suffix}", 0)
+                   for prefix in ("", "stripped_") for suffix in ("log", "wood")):
+                return {"reason": "确定性技能：将已有原木加工为对应木板", "action": "craft",
+                        "args": {"item": f"{wood}_planks", "count": 4}}
+        dimension = world.get("status", {}).get("dimension")
+        for row in observation.get("recent", []):
+            if (row.get("error") or {}).get("code") not in {
+                    "stalled", "path_not_found", "out_of_reach", "dig_unconfirmed", "protected_region"}:
+                continue
+            args = row.get("args") or {}
+            pos = args.get("pos")
+            if not isinstance(pos, list) or len(pos) != 3:
+                continue
+            key = (dimension, *pos)
+            previous = self.failed_targets.get(key)
+            step = row.get("step")
+            if previous is None or (isinstance(step, int) and step != previous[1]):
+                self.failed_targets[key] = (self.clock() + self.target_cooldown, step)
+                if len(self.failed_targets) > 512:
+                    self.failed_targets.pop(next(iter(self.failed_targets)))
+        for target in world.get("candidates", []):
+            key = (dimension, *target.get("pos", []))
+            if (target.get("name") in LOGS and "dig" in target
+                    and self.failed_targets.get(key, (0, None))[0] <= self.clock()):
+                return {"reason": "确定性技能：采集已观察且不在失败冷却中的原木", "action": "dig",
+                        "args": dict(target["dig"])}
+        return {"reason": "确定性技能：重新查找可用原木目标", "action": "find_blocks",
+                "args": {"types": LOGS, "radius": 24, "limit": 20}}

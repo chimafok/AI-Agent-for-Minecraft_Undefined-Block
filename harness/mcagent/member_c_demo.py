@@ -12,11 +12,9 @@ from .config import load_env_file
 from .perception import normalize_inventory
 from .recovery import sanitize
 from .runner import DEFAULT_LOG_FILE, FakeAPI, Runner, configure_output
-from .skills.crafting import WOOD_TYPES
+from .runtime_planner import RuntimePlanner
+from .skills.crafting import LOGS, WOOD_TYPES, WorkbenchSkill
 from .state import RunnerLease
-
-LOGS = [f"{wood}_{suffix}" for wood in WOOD_TYPES for suffix in ("log", "wood")]
-
 
 class WorkbenchModelPlanner:
     """线上模型验收仅发送任务所需摘要，并把动作范围限制在木材与工作台。"""
@@ -24,6 +22,18 @@ class WorkbenchModelPlanner:
     def __init__(self, planner):
         self.planner = planner
         self.api_key = getattr(planner, "api_key", None)
+
+    @property
+    def model(self):
+        return self.planner.model
+
+    @property
+    def timeout(self):
+        return self.planner.timeout
+
+    @timeout.setter
+    def timeout(self, value):
+        self.planner.timeout = value
 
     def decide(self, observation):
         source = observation["world"]
@@ -69,26 +79,8 @@ class WorkbenchModelPlanner:
         return request
 
 
-class WorkbenchPlanner:
+class WorkbenchPlanner(WorkbenchSkill):
     """固定验收路线，消费统一 Observation；不替代 B 的通用策略。"""
-
-    def decide(self, observation):
-        world = observation["world"]
-        counts = world["inventory"]["counts"]
-        planks = sum(count for item, count in counts.items() if item.endswith("_planks"))
-        if planks >= 4:
-            return {"reason": "已有四块木板，合成工作台", "action": "craft",
-                    "args": {"item": "crafting_table", "count": 1}}
-        for wood in WOOD_TYPES:
-            if any(counts.get(f"{prefix}{wood}_{suffix}", 0)
-                   for prefix in ("", "stripped_") for suffix in ("log", "wood")):
-                return {"reason": "将已有原木加工为对应木板", "action": "craft",
-                        "args": {"item": f"{wood}_planks", "count": 4}}
-        for target in world.get("candidates", []):
-            if target["name"] in LOGS and "dig" in target:
-                return {"reason": "采集 A 实际观察到的原木并验证背包", "action": "dig", "args": target["dig"]}
-        return {"reason": "没有可验证的原木目标，重新查询", "action": "find_blocks",
-                "args": {"types": LOGS, "radius": 24, "limit": 20}}
 
 
 def main(argv=None):
@@ -96,11 +88,15 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--llm", action="store_true", help="在线验收时使用既有 B Planner")
+    parser.add_argument("--planning-mode", choices=("hybrid", "llm"), default="hybrid",
+                        help="hybrid 首次模型后连续执行技能；llm 每步调用模型用于诊断")
+    parser.add_argument("--model-timeout", type=float, default=None, help="可选的模型请求超时，默认沿用模型客户端设置")
     parser.add_argument("--max-steps", type=int, default=12)
     parser.add_argument("--max-seconds", type=int, default=120)
     parser.add_argument("--log", type=Path, default=DEFAULT_LOG_FILE.parent / "cache" / "member-c-demo.jsonl")
     opts = parser.parse_args(argv)
-    if opts.max_steps < 1 or not 1 <= opts.max_seconds <= 28800:
+    if (opts.max_steps < 1 or not 1 <= opts.max_seconds <= 28800
+            or (opts.model_timeout is not None and not 0 < opts.model_timeout < float("inf"))):
         parser.error("步数和时间预算无效")
     if opts.llm and not opts.live:
         parser.error("--llm 需要显式启用 --live")
@@ -119,14 +115,20 @@ def main(argv=None):
             api.ready(timeout_seconds=30)
             if opts.llm:
                 from .planner import OpenAIPlanner
-                planner = WorkbenchModelPlanner(OpenAIPlanner.from_env())
+                planner = RuntimePlanner(WorkbenchModelPlanner(OpenAIPlanner.from_env()),
+                                         skill=WorkbenchSkill() if opts.planning_mode == "hybrid" else None,
+                                         model_timeout=opts.model_timeout)
         initial = normalize_inventory(api.observe("inventory"))["counts"].get("crafting_table", 0)
         runner = Runner(api, planner, goal=f"本次制作一个新工作台，使背包数量达到 {initial + 1}",
                         goal_count=initial + 1, max_steps=opts.max_steps, max_seconds=opts.max_seconds,
                         log_file=opts.log, block_types=LOGS, live=opts.live)
         result = runner.run()
         final = (runner.world or {}).get("inventory", {}).get("counts", {}).get("crafting_table", initial)
+        if "inventory" in (runner.world or {}).get("errors", {}):
+            final = None
         print(json.dumps({"outcome": result, "live": opts.live, "planner": "llm" if opts.llm else "scripted",
+                          "planning_mode": opts.planning_mode if opts.llm else "scripted",
+                          "model_calls": getattr(planner, "model_calls", 0),
                           "initial_workbenches": initial, "final_workbenches": final,
                           "goal_count": initial + 1, "trace": str(opts.log)}, ensure_ascii=False))
         return 0 if result == "complete" else 2

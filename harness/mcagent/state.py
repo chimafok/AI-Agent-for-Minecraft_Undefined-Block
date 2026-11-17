@@ -1,4 +1,4 @@
-"""成员 C 的角色运行锁；锁由操作系统在进程退出时释放。"""
+"""成员 C 的角色锁与安全事件游标；进程退出时由操作系统释放锁。"""
 from __future__ import annotations
 
 import hashlib
@@ -6,7 +6,25 @@ import os
 import tempfile
 from pathlib import Path
 
-from .api import MinecraftError
+from .api import MinecraftError, TransportError
+
+
+def normalize_event_window(raw, since):
+    """严格消费本次安全检查的事件窗口，不重置会话游标。"""
+    items = raw.get("events")
+    cursor = raw.get("last_seq", since)
+    if (not isinstance(items, list) or not isinstance(cursor, int) or isinstance(cursor, bool)
+            or cursor < since):
+        raise TransportError("events: 无法取得有效安全事件窗口")
+    events, seen = [], set()
+    for event in items:
+        seq = event.get("seq") if isinstance(event, dict) else None
+        if not isinstance(seq, int) or isinstance(seq, bool) or seq < 0:
+            raise TransportError("events: 事件序号无效")
+        if seq > since and seq not in seen:
+            events.append(event)
+            seen.add(seq)
+    return {**raw, "events": events, "last_seq": max([cursor, since, *seen])}
 
 
 class RunnerLease:

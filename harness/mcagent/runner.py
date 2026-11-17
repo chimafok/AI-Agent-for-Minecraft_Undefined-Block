@@ -16,11 +16,13 @@ from .api import (MinecraftClient, MinecraftError, TransportError, OBSERVE,
                   QUERY_POST, valid_position)
 from .planner import OpenAIPlanner, decode_decision
 from .config import DEFAULT_ENV_FILE, load_env_file
-from .perception import observe_world
+from .perception import normalize_inventory, observe_world, record_observation
 from .exploration import rank_targets
 from .executor import Executor
 from .recovery import RecoveryPolicy, sanitize
 from .state import RunnerLease
+from .runtime_planner import PlanningInterrupted, RuntimePlanner, decide_with_safety
+from .skills.crafting import LOGS, WorkbenchSkill
 
 DEFAULT_GOAL = "从空背包开始，通过采集木头，合成并获得 crafting_table；保持存活。"
 DEFAULT_LOG_FILE = Path(__file__).resolve().parents[2] / "test" / "trajectory.jsonl"
@@ -82,6 +84,7 @@ class Runner:
                                        max_seconds=recovery_max_seconds)
         self.goal_count, self.block_types = goal_count, block_types
         self.run_id = uuid4().hex
+        self._running = False
 
     def record(self, row):
         row = sanitize({"at": datetime.now(timezone.utc).isoformat(), "run_id": self.run_id, **row},
@@ -92,7 +95,7 @@ class Runner:
             file.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
         if self.live:
             show_progress(row["type"], **{key: row[key] for key in
-                          ("step", "why", "goal_item", "result", "error") if key in row})
+                          ("step", "why", "goal_item", "result", "error", "planning") if key in row})
 
     def _remember(self, result):
         if not isinstance(result, dict): return
@@ -115,14 +118,16 @@ class Runner:
     def observe(self, step):
         world = observe_world(self.api, since=self.events_seq,
                               block_types=self.block_types,
-                              include_events=step % 3 == 1,
+                              include_events=self._running or step % 3 == 1,
                               include_advancements=step % 5 == 1)
         status = world["status"]
+        # 即使 ready/alive 检查失败，也保留本轮事实供紧急分支处理。
+        self.world = world
+        self.events_seq = world["events"]["last_seq"]
         if status.get("ready") is not True:
             raise MinecraftError("not_ready", "bot is not in the survival server")
         if status.get("alive") is not True:
             raise MinecraftError("dead", "agent died; inspect logs before restarting")
-        self.events_seq = world["events"]["last_seq"]
         if step % 5 == 1 and "advancements" not in world["errors"]:
             self.advancements = world["advancements"]
         world["advancements"] = self.advancements[-60:]
@@ -173,11 +178,72 @@ class Runner:
         return None
 
     def run(self):
+        self._running = True
         try:
             return self._run()
         except KeyboardInterrupt:
             self.record({"type": "stop", "why": "interrupted"})
             raise
+        finally:
+            self._running = False
+
+    def _stop_for_safety(self, emergency, step, deadline, *, snapshot=None, execution=None):
+        """紧急分支优先于目标完成和未知动作核验，不自动重新开始任务。"""
+        pending = self.executor.pending_decision
+        self.errors[emergency["code"]] += 1
+        self.record({"type": "emergency", "step": step, "error": emergency,
+                     "observation": snapshot, "execution": execution,
+                     "pending_decision": pending})
+        if emergency["life_changed"]:
+            self.known_positions.clear()
+            self.recent.clear()
+            self.advancements.clear()
+            self.consecutive_failures = 0
+            self.executor.invalidate_life_context()
+            self.world = self.world or {}
+            self.world.update(blocks=[], entities=[], candidates=[], observations={})
+            self.world["inventory"] = {"items": [], "counts": {}, "empty_slots": None}
+            self.world["advancements"] = []
+            self.world.setdefault("errors", {}).update({endpoint: {"code": "needs_resync"}
+                                                        for endpoint in ("status", "inventory", "advancements")})
+            sync = {"errors": {}}
+            for endpoint, args in (("status", None), ("inventory", None),
+                                   ("advancements", {"status": "completed", "include_recipes": False})):
+                if self.clock() >= deadline:
+                    sync["errors"][endpoint] = {"code": "time_budget"}
+                    self.world["errors"][endpoint] = {"code": "time_budget"}
+                    continue
+                try:
+                    result = self.api.observe(endpoint, args)
+                    if not isinstance(result, dict):
+                        raise TransportError(f"{endpoint}: 同步响应必须是对象")
+                    record_observation(self.world, endpoint, result, args=args)
+                    if endpoint == "inventory":
+                        issues = []
+                        self.world[endpoint] = normalize_inventory(result, issues)
+                        if issues:
+                            raise TransportError("inventory: 生命阶段切换后的背包数据无效")
+                    elif endpoint == "advancements":
+                        entries = result.get("advancements")
+                        if not isinstance(entries, list):
+                            raise TransportError("advancements: 生命阶段切换后的进度数据无效")
+                        self.advancements = [entry["id"] for entry in entries
+                                             if isinstance(entry, dict) and isinstance(entry.get("id"), str)]
+                        self.world[endpoint] = list(self.advancements)
+                    else:
+                        self.world[endpoint] = deepcopy(result)
+                    sync[endpoint] = deepcopy(self.world[endpoint])
+                    self.world["errors"].pop(endpoint, None)
+                except (MinecraftError, TransportError, ValueError) as exc:
+                    sync["errors"][endpoint] = {"code": getattr(exc, "code", "transport_error"),
+                                               "message": str(exc)[:400]}
+                    self.world["errors"][endpoint] = deepcopy(sync["errors"][endpoint])
+            self.record({"type": "lifecycle", "step": step, "reason": emergency["code"],
+                         "context_invalidated": True, "goal_count": self.goal_count,
+                         "events_seq": self.events_seq, "synchronized": sync})
+        self.record({"type": "stop", "step": step, "why": emergency["code"],
+                     "life_changed": emergency["life_changed"], "pending_action": self.executor.has_pending})
+        return emergency["code"]
 
     def _run(self):
         deadline = self.clock() + self.max_seconds
@@ -190,7 +256,17 @@ class Runner:
                 return "failure_guard"
             try:
                 snapshot = self.observe(step)
+                emergency = self.executor.inspect_safety(self.world)
+                if emergency:
+                    return self._stop_for_safety(emergency, step, deadline, snapshot=snapshot)
+                if "events" in self.world.get("errors", {}):
+                    raise MinecraftError("safety_unavailable", "无法取得安全事件，暂停任务并重新观察")
             except (MinecraftError, TransportError) as exc:
+                if self.world is not None or getattr(exc, "code", None) == "dead":
+                    hint = {"code": "dead"} if getattr(exc, "code", None) == "dead" else None
+                    emergency = self.executor.inspect_safety(self.world or {}, interruption=hint)
+                    if emergency:
+                        return self._stop_for_safety(emergency, step, deadline)
                 self.consecutive_failures += 1
                 error = {"code": getattr(exc, "code", "transport_error"),
                          "message": str(exc)[:500], "details": getattr(exc, "details", {})}
@@ -208,9 +284,13 @@ class Runner:
             if self.executor.has_pending:
                 decision = self.executor.pending_decision
                 execution = self.executor.reconcile(self.world, deadline=deadline)
+                self.events_seq = max(self.events_seq, self.world.get("events", {}).get("last_seq", 0))
                 self.record({"type": "reconciliation", "step": step, "observation": snapshot,
                              "decision": decision, "result": execution["result"],
                              "error": execution["error"], "execution": execution})
+                if execution.get("emergency"):
+                    return self._stop_for_safety(execution["emergency"], step, deadline,
+                                                 snapshot=snapshot, execution=execution)
                 if execution["status"] == "success":
                     self.consecutive_failures = 0
                     self.recovery.resolved(decision)
@@ -235,15 +315,30 @@ class Runner:
             try:
                 if self.live:
                     show_progress("planning", step=step)
-                decision = self.planner.decide(snapshot)
+                if hasattr(self.planner, "set_deadline"):
+                    self.planner.set_deadline(deadline)
+                def check_planning_safety():
+                    emergency = self.executor.poll_safety(self.world)
+                    self.events_seq = max(self.events_seq, self.world.get("events", {}).get("last_seq", 0))
+                    return emergency
+                decision = decide_with_safety(self.planner, snapshot, deadline=deadline,
+                                              clock=self.clock, check_safety=check_planning_safety)
                 decision = decode_decision(json.dumps(decision, ensure_ascii=False))
                 name, args = decision["action"], decision["args"]
+            except PlanningInterrupted as exc:
+                self.record({"type": "planning_interrupted", "step": step, "why": exc.reason,
+                             "error": exc.details, "observation": snapshot, "decision_discarded": True})
+                if exc.emergency:
+                    return self._stop_for_safety(exc.emergency, step, deadline, snapshot=snapshot)
+                self.record({"type": "stop", "step": step, "why": exc.reason})
+                return exc.reason
             except (RuntimeError, ValueError, KeyError) as exc:
                 self.consecutive_failures += 1
                 error = {"code": "planner_error", "message": str(exc)[:450]}
                 self.recent.append({"error": error})
                 self.record({"type": "decision_error", "step": step, "observation": snapshot,
-                             "decision": None, "result": None, "error": error})
+                             "decision": None, "result": None, "error": error,
+                             "planning": deepcopy(getattr(self.planner, "last_info", {}))})
                 self.recent = self.recent[-8:]
                 stop = self._recover(error, None, step, deadline)
                 if stop:
@@ -252,6 +347,7 @@ class Runner:
             if self.live:
                 show_progress("decision", step=step, **decision)
             execution = self.executor.execute(decision, self.world, deadline=deadline)
+            self.events_seq = max(self.events_seq, self.world.get("events", {}).get("last_seq", 0))
             result, error = execution["result"], execution["error"]
             if execution["status"] == "success":
                 self.consecutive_failures = 0
@@ -261,13 +357,18 @@ class Runner:
             row = {"type": "trace", "step": step, "goal": self.goal,
                    "observation": snapshot, "decision": decision,
                    "result": result, "error": error, "execution": execution}
+            if hasattr(self.planner, "last_info"):
+                row["planning"] = deepcopy(self.planner.last_info)
             self.record(row)
             self.recent.append({
-                "action": name, "args": args,
+                "step": step, "action": name, "args": args,
                 "result": condensed(result) if result is not None else None,
                 "error": error
             })
             self.recent = self.recent[-8:]
+            if execution.get("emergency"):
+                return self._stop_for_safety(execution["emergency"], step, deadline,
+                                             snapshot=snapshot, execution=execution)
             if error:
                 stop = self._recover(error, decision, step, deadline)
                 if stop:
@@ -344,6 +445,10 @@ def main(argv=None):
     parser.add_argument("--goal-item", default="crafting_table",
                         help="Inventory item that determines success; empty disables completion check")
     parser.add_argument("--max-steps", type=int, default=60)
+    parser.add_argument("--planning-mode", choices=("hybrid", "llm"), default="hybrid",
+                        help="Use continuous workbench skills after the first model decision")
+    parser.add_argument("--model-timeout", type=float, default=None,
+                        help="Optional model request timeout; defaults to the model client's setting")
     parser.add_argument("--goal-count", type=int, default=1,
                         help="Required target item count; use initial count + 1 to verify a new item")
     parser.add_argument("--max-seconds", type=int, default=900)
@@ -353,13 +458,15 @@ def main(argv=None):
                         help="Print join status, decisions before actions, and action results")
     parser.add_argument("--log", default=str(DEFAULT_LOG_FILE))
     opts = parser.parse_args(argv)
-    if opts.max_steps < 1 or opts.goal_count < 1 or not 1 <= opts.max_seconds <= 28800:
+    if (opts.max_steps < 1 or opts.goal_count < 1 or not 1 <= opts.max_seconds <= 28800
+            or (opts.model_timeout is not None and not 0 < opts.model_timeout < float("inf"))):
         parser.error("invalid step/time budget")
     if opts.ready_timeout < 1:
         parser.error("--ready-timeout must be positive")
     if opts.offline_demo:
         api, planner = FakeAPI(), ScriptedPlanner()
         lease = None
+        skill = None
     else:
         load_env_file(DEFAULT_ENV_FILE)
         missing = [key for key in ("MC_AGENT_USERNAME", "MC_AGENT_PASSWORD", "LLM_API_KEY", "LLM_MODEL")
@@ -378,7 +485,8 @@ def main(argv=None):
                 show_progress("logged_in", ready_timeout=opts.ready_timeout)
             api.ready(timeout_seconds=opts.ready_timeout,
                       on_status=(lambda state: show_progress("waiting_ready", **state)) if opts.live else None)
-            planner = OpenAIPlanner.from_env()
+            skill = WorkbenchSkill() if opts.planning_mode == "hybrid" and opts.goal_item == "crafting_table" else None
+            planner = RuntimePlanner(OpenAIPlanner.from_env(), skill=skill, model_timeout=opts.model_timeout)
         except BaseException:
             try:
                 api.close()
@@ -388,7 +496,9 @@ def main(argv=None):
     try:
         result = Runner(api, planner, goal=opts.goal, goal_item=opts.goal_item,
                         max_steps=opts.max_steps, max_seconds=opts.max_seconds,
-                        log_file=opts.log, live=opts.live, goal_count=opts.goal_count).run()
+                        log_file=opts.log, live=opts.live, goal_count=opts.goal_count,
+                        block_types=(LOGS + ["fire", "soul_fire", "lava", "water"])
+                        if not opts.offline_demo and skill is not None else None).run()
         print(json.dumps({"outcome": result, "trace": opts.log}, ensure_ascii=False))
         return 0 if result == "complete" else 2
     finally:
