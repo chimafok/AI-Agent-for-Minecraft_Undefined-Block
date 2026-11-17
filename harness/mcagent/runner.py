@@ -23,6 +23,7 @@ from .recovery import RecoveryPolicy, sanitize
 from .state import RunnerLease
 from .runtime_planner import PlanningInterrupted, RuntimePlanner, decide_with_safety
 from .skills.crafting import LOGS, WorkbenchSkill
+from .skills.survival import SurvivalRecovery
 
 DEFAULT_GOAL = "从空背包开始，通过采集木头，合成并获得 crafting_table；保持存活。"
 DEFAULT_LOG_FILE = Path(__file__).resolve().parents[2] / "test" / "trajectory.jsonl"
@@ -61,7 +62,7 @@ class Runner:
                  log_file=DEFAULT_LOG_FILE, sleep=time.sleep, live=False,
                  clock=time.monotonic, executor=None, max_failures=8,
                  recovery_max_attempts=3, recovery_max_seconds=30,
-                 goal_count=1, block_types=None):
+                 goal_count=1, block_types=None, survival_recovery=True):
         if (not isinstance(max_steps, int) or isinstance(max_steps, bool) or max_steps < 1
                 or not isinstance(max_seconds, (int, float)) or isinstance(max_seconds, bool)
                 or not 0 < max_seconds < float("inf")
@@ -85,6 +86,9 @@ class Runner:
         self.goal_count, self.block_types = goal_count, block_types
         self.run_id = uuid4().hex
         self._running = False
+        self.survival_recovery = survival_recovery
+        self._survival_actions = 0
+        self._planning_inflight = None
 
     def record(self, row):
         row = sanitize({"at": datetime.now(timezone.utc).isoformat(), "run_id": self.run_id, **row},
@@ -187,13 +191,54 @@ class Runner:
         finally:
             self._running = False
 
-    def _stop_for_safety(self, emergency, step, deadline, *, snapshot=None, execution=None):
+    def _handle_safety(self, emergency, step, deadline, *, snapshot=None, execution=None):
+        if (not self.survival_recovery or emergency["life_changed"] or emergency["code"] not in
+                {"hurt_emergency", "low_health", "nearby_hostile"}):
+            return self._stop_for_safety(emergency, step, deadline, snapshot=snapshot, execution=execution)
+        self.record({"type": "emergency", "step": step, "error": emergency, "strategy": "survival_recovery",
+                     "observation": snapshot, "execution": execution})
+        recovery = SurvivalRecovery(self.executor, clock=self.clock, sleep=self.sleep)
+        result = recovery.run(self.world, deadline=deadline,
+                              max_actions=max(0, min(6, self.max_steps - step - self._survival_actions)),
+                              record=lambda row: self.record({"step": step, **row}))
+        self._survival_actions += result["actions"]
+        self.events_seq = max(self.events_seq, (self.world or {}).get("events", {}).get("last_seq", 0))
+        self.record({"type": "survival_recovery", "step": step, "result": result})
+        current = self.executor.emergency or emergency
+        if result["status"] == "life_changed" or current["life_changed"]:
+            return self._stop_for_safety(current, step, deadline, snapshot=snapshot, execution=execution)
+        if result["status"] != "recovered":
+            return self._stop_for_safety(current, step, deadline, snapshot=snapshot, execution=execution,
+                                         record_emergency=False, survival_reason=result["reason"])
+        reason = None
+        if self.executor.has_pending:
+            reason = "survival_recovered_pending"
+        elif self._planning_inflight is not None and not self._planning_inflight.is_set():
+            reason = "survival_recovered_waiting_model"
+        if reason:
+            self.record({"type": "stop", "step": step, "why": reason})
+            return reason
+        try:
+            self.executor.complete_survival_recovery(self.world, quiet_since=result["quiet_since"])
+        except MinecraftError as exc:
+            return self._stop_for_safety(current, step, deadline, record_emergency=False,
+                                         survival_reason=exc.code)
+        self._planning_inflight = None
+        self.consecutive_failures = 0
+        self.recent.append({"step": step, "action": "survival_recovery", "result": result, "error": None})
+        self.recent = self.recent[-8:]
+        self.record({"type": "survival_resumed", "step": step, "result": {"health": self.world["status"]["health"]}})
+        return None
+
+    def _stop_for_safety(self, emergency, step, deadline, *, snapshot=None, execution=None,
+                         record_emergency=True, survival_reason=None):
         """紧急分支优先于目标完成和未知动作核验，不自动重新开始任务。"""
         pending = self.executor.pending_decision
         self.errors[emergency["code"]] += 1
-        self.record({"type": "emergency", "step": step, "error": emergency,
-                     "observation": snapshot, "execution": execution,
-                     "pending_decision": pending})
+        if record_emergency:
+            self.record({"type": "emergency", "step": step, "error": emergency,
+                         "observation": snapshot, "execution": execution,
+                         "pending_decision": pending})
         if emergency["life_changed"]:
             self.known_positions.clear()
             self.recent.clear()
@@ -242,12 +287,16 @@ class Runner:
                          "context_invalidated": True, "goal_count": self.goal_count,
                          "events_seq": self.events_seq, "synchronized": sync})
         self.record({"type": "stop", "step": step, "why": emergency["code"],
-                     "life_changed": emergency["life_changed"], "pending_action": self.executor.has_pending})
+                     "life_changed": emergency["life_changed"], "pending_action": self.executor.has_pending,
+                     "survival_reason": survival_reason})
         return emergency["code"]
 
     def _run(self):
         deadline = self.clock() + self.max_seconds
         for step in range(1, self.max_steps + 1):
+            if step + self._survival_actions > self.max_steps:
+                self.record({"type": "stop", "why": "step_budget", "step": step})
+                return "step_budget"
             if self.clock() >= deadline:
                 self.record({"type": "stop", "why": "time_budget", "step": step})
                 return "time_budget"
@@ -258,7 +307,10 @@ class Runner:
                 snapshot = self.observe(step)
                 emergency = self.executor.inspect_safety(self.world)
                 if emergency:
-                    return self._stop_for_safety(emergency, step, deadline, snapshot=snapshot)
+                    stop = self._handle_safety(emergency, step, deadline, snapshot=snapshot)
+                    if stop:
+                        return stop
+                    continue
                 if "events" in self.world.get("errors", {}):
                     raise MinecraftError("safety_unavailable", "无法取得安全事件，暂停任务并重新观察")
             except (MinecraftError, TransportError) as exc:
@@ -266,7 +318,10 @@ class Runner:
                     hint = {"code": "dead"} if getattr(exc, "code", None) == "dead" else None
                     emergency = self.executor.inspect_safety(self.world or {}, interruption=hint)
                     if emergency:
-                        return self._stop_for_safety(emergency, step, deadline)
+                        stop = self._handle_safety(emergency, step, deadline)
+                        if stop:
+                            return stop
+                        continue
                 self.consecutive_failures += 1
                 error = {"code": getattr(exc, "code", "transport_error"),
                          "message": str(exc)[:500], "details": getattr(exc, "details", {})}
@@ -289,8 +344,11 @@ class Runner:
                              "decision": decision, "result": execution["result"],
                              "error": execution["error"], "execution": execution})
                 if execution.get("emergency"):
-                    return self._stop_for_safety(execution["emergency"], step, deadline,
-                                                 snapshot=snapshot, execution=execution)
+                    stop = self._handle_safety(execution["emergency"], step, deadline,
+                                               snapshot=snapshot, execution=execution)
+                    if stop:
+                        return stop
+                    continue
                 if execution["status"] == "success":
                     self.consecutive_failures = 0
                     self.recovery.resolved(decision)
@@ -326,10 +384,14 @@ class Runner:
                 decision = decode_decision(json.dumps(decision, ensure_ascii=False))
                 name, args = decision["action"], decision["args"]
             except PlanningInterrupted as exc:
+                self._planning_inflight = exc.inflight
                 self.record({"type": "planning_interrupted", "step": step, "why": exc.reason,
                              "error": exc.details, "observation": snapshot, "decision_discarded": True})
                 if exc.emergency:
-                    return self._stop_for_safety(exc.emergency, step, deadline, snapshot=snapshot)
+                    stop = self._handle_safety(exc.emergency, step, deadline, snapshot=snapshot)
+                    if stop:
+                        return stop
+                    continue
                 self.record({"type": "stop", "step": step, "why": exc.reason})
                 return exc.reason
             except (RuntimeError, ValueError, KeyError) as exc:
@@ -367,8 +429,11 @@ class Runner:
             })
             self.recent = self.recent[-8:]
             if execution.get("emergency"):
-                return self._stop_for_safety(execution["emergency"], step, deadline,
-                                             snapshot=snapshot, execution=execution)
+                stop = self._handle_safety(execution["emergency"], step, deadline,
+                                           snapshot=snapshot, execution=execution)
+                if stop:
+                    return stop
+                continue
             if error:
                 stop = self._recover(error, decision, step, deadline)
                 if stop:

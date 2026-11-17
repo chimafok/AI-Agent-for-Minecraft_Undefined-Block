@@ -3,7 +3,7 @@
 日期：2026-11-17。开发分支：`feat/member-c-runtime`。
 
 本次按成员 C 分工完成工作台流程的执行、后置验证、有界恢复，并补充死亡/重生、
-受伤紧急分支与连续技能调度。
+受伤紧急分支、补血/撤退恢复与连续技能调度。
 沿用 A 的 Client、完整 world 观察账本和 B 的 `reason/action/args` 决策格式。
 
 ## 模块与调用方式
@@ -12,7 +12,7 @@
 | --- | --- |
 | `harness/mcagent/executor.py` | 参数复核、同 Client 动作锁、前置检查、后置验证、未知结果屏障 |
 | `harness/mcagent/skills/crafting.py` | 木板、木棍、工作台、木镐、石镐、熔炉的配方与材料检查 |
-| `harness/mcagent/skills/survival.py` | 生命、饥饿、已观察危险、采集工具、食物和装备检查 |
+| `harness/mcagent/skills/survival.py` | 生命阶段监测、撤退/进食/回血恢复，以及工具、食物和装备检查 |
 | `harness/mcagent/recovery.py` | 错误分类、等待、重查、重规划建议、次数及时间限制、日志脱敏 |
 | `harness/mcagent/state.py` | 跨进程角色锁与安全事件游标；当前尚不提供 checkpoint |
 | `harness/mcagent/runtime_planner.py` | 模型请求预算、连续技能调度、超时回退与规划耗时记录 |
@@ -49,7 +49,7 @@ food <= 4 或目标附近已观察风险过高时，暂停采集和移动并回�
 未知库存不会伪装成确定数量。会话 events_seq 保持单调，不因重生重置为零。
 本轮原目标数量不会偷偷改写，也不会在重生后自动继续制作；重新启动演示时才建立新基线。
 
-以下情况触发紧急停止，并由正式入口的 finally 尝试下线和注销：
+以下情况暂停普通任务，先进入本地紧急处理：
 
 - 新的 hurt 事件、连续状态中生命值下降，或动作返回 interrupted_by=hurt / cause=hurt：
   `hurt_emergency`。
@@ -61,12 +61,41 @@ food <= 4 或目标附近已观察风险过高时，暂停采集和移动并回�
 事件接口暂时不可用时有限等待，期间不调用模型、不发送普通游戏动作。
 紧急分支优先于未知动作核验和目标完成，避免核验期间继续掉血。
 如果采集确实增加物品，同时被伤害打断，仍保留 status=success 与 verified=true 的效果证据，
-另附 emergency 并停止任务，不把一次资源成功当成可以继续冒险的许可。
-伤害或近身威胁停止后，未知动作屏障仍保留；只有确认生命阶段改变时才废弃旧动作。
-同一 Client 的其它 Executor 也不能绕过已经触发的紧急状态。
+另附 emergency 并进入恢复处理，不把一次资源成功当成可以继续冒险的许可。
+同一 Client 的其它 Executor 不能绕过已经触发的紧急状态。
 
-当前默认策略是停止本轮，不自动战斗、重生、猜测撤退路线或原地等待恢复。
-线上测试由用户执行，本轮开发不主动登录或调用模型。
+### 补血与撤退
+
+`hurt_emergency`、`low_health`、`nearby_hostile` 默认交给确定性恢复控制器，
+无需等待模型回复。其它无法确认安全历史的情况及死亡/重生仍停止本轮。
+
+1. 刷新状态、背包、事件与敌对实体。若旧动作仍 busy，最多主动 stop 一次，
+   必须确认 released=true；不能确认锁释放就结束本轮。
+2. 6 格内有新鲜来源的敌对实体时，先撤退。候选只取当前高度、沿一个轴最多两格的
+   近邻位置，按远离已观察威胁排序。通过 get_block 检查每个中间格和终点的地面、
+   脚部及头部空间；只走已覆盖的实心地面与可通行空间，不跨未知地形、悬空或障碍。
+   发送前再检查路线与威胁距离，动作后查询真实位置验证；没有可验证路线就停止。
+3. 确认当前站立位置，且 6 格内没有观察到敌对实体后，使用背包已有的安全食物。
+   根据实际饥饿值决定是否继续进食；普通食物饱食时不用，金苹果/附魔金苹果允许
+   饱食使用，但每次恢复最多使用一个，随后等待实际回血。
+4. 通过库存减少确认吃过食物，每秒重新观察血量、饥饿、伤害事件和威胁。
+   吃完不等于恢复成功；只有 health >= 8、food >= 6、6 格内无已观察敌对实体，
+   并连续至少 2 秒无新伤害，才解除警报、刷新观察并继续原任务。
+
+每次恢复最多 30 秒、最多 6 个恢复动作，主动 stop 也占用可用动作额度；
+同时受整个任务的 max_steps/max_seconds 限制。没有食物时只观察实际自然恢复，
+不会假设必然回血；低血量、饥饿不足且没有恢复迹象时提前返回 survival_no_food。
+恢复期间没有回血、再次死亡、无法确认动作效果或预算耗尽时停止，正式入口 finally
+尝试下线并注销。当前不包含自动找食物、战斗、跨高度逃生或自动重生。
+
+恢复写入前，只核验一次原未知动作；有后置效果证据才解除其屏障，绝不重放原动作。
+恢复产生的新物品或位置不用于倒推原动作成功。保命后原动作仍不明时，以
+`survival_recovered_pending` 停止；只有确认生命阶段改变时才直接废弃旧动作。
+恢复日志包括 survival_stop、survival_action、survival_wait、survival_pending_resolved、
+survival_recovery 和 survival_resumed。任务结束时的 stop 记录中，survival_reason 给出恢复失败原因，
+例如 no_verified_retreat、survival_no_food、survival_action_unknown、survival_time_budget。
+
+本轮开发只进行离线验证，线上测试由用户执行。
 
 ## 连续技能与模型等待
 
@@ -80,8 +109,10 @@ food <= 4 或目标附近已观察风险过高时，暂停采集和移动并回�
 JSONL 和实时 trace 中的 planning 记录 source（model / skill / skill_fallback）、
 elapsed_ms、model_calls 和实际模型 timeout，便于区分模型等待与游戏寻路耗时。
 等待模型期间，主线程仍以默认 0.5 秒的等待间隔检查角色状态、事件和附近威胁。
-一旦游戏 API 返回受伤、死亡/重生或近身威胁证据，就中断等待、丢弃迟到模型结果并停止任务。
+一旦游戏 API 返回受伤、死亡/重生或近身威胁证据，就中断等待、丢弃迟到模型结果并进入紧急处理。
 推理线程不执行游戏动作，也不会阻止命令行退出；不会为了保命再请求模型思考。
+恢复完成时，如果旧模型请求仍未结束，以 survival_recovered_waiting_model 停止本轮，
+不会叠加第二个模型请求，也不会执行迟到的旧决策。
 轮询请求本身仍受游戏 API 的网络延迟影响，0.5 秒不是端到端反应时间保证。
 客户端退出不代表服务端推理立即取消。其它尚未覆盖的目标仍由模型逐步决策，
 可选的 --model-timeout 仅供主动指定网络 timeout，不是紧急处理机制。
@@ -99,20 +130,21 @@ elapsed_ms、model_calls 和实际模型 timeout，便于区分模型等待与�
 - 放置：显式坐标需要相邻已观察支撑方块；成功后复查方块类型和背包减少。
   自动选址动作响应丢失且没有落点证据时，保持 unknown。
 - 生存物品：已知食物通过背包消耗确认，装备通过实际持有或装备槽位确认。
-  这不代表已完成通用战斗、自动撤退或所有状态效果处理。
+  确定性恢复覆盖上述局部地面撤退与进食；通用战斗及其它状态效果尚未覆盖。
 - `window/view` 按可能改变窗口状态的操作串行执行，不自动重放。
   `window/act` 的 put/take、熔炉输入/燃料/输出槽及复杂 GUI 流程留待下一阶段。
   尚未覆盖的状态改变动作明确返回 `unsupported_skill`。
 
 传输超时、HTTP 5xx 或动作结果无法读取时，先标记 unknown，再有限次重新观察。
 如果背包或世界证据满足原动作后置条件，可以核验为 success；否则保留未知屏障，
-只允许观察和等待，后续不再询问模型或发送新的游戏动作。恢复耗尽后安全停止。
+普通任务只允许观察和等待，后续不再询问模型或发送普通游戏动作。
+如果同时触发生存紧急分支，允许上述有限保命动作，之后原动作仍不明确就停止。
 所有恢复分支均不自动重发原动作。
 
 ## Runner 行为与兼容
 
 Observation 与 Decision 的外层格式保持不变。JSONL 增加 execution 和 run_id，
-并记录 observation_error、recovery、reconciliation、planning_interrupted、emergency、lifecycle 等事件。已知密码、API Key、
+并记录 observation_error、recovery、reconciliation、planning_interrupted、emergency、lifecycle、survival_recovery 等事件。已知密码、API Key、
 Token、Authorization 字段和 Bearer 字符串在记录与终端输出前脱敏。
 
 主程序默认仍以背包拥有目标物品作为完成条件；`--goal-count N` 可指定目标数量。
@@ -151,8 +183,14 @@ python -B -m mcagent.member_c_demo --live --max-steps 8 --max-seconds 90 --log .
 用户执行连续技能模式的命令：
 
 ```powershell
-python -B -m mcagent.member_c_demo --live --llm --planning-mode hybrid --max-steps 8 --max-seconds 90 --log ../test/cache/member-c-hybrid-live.jsonl
+python -B -m mcagent.member_c_demo --live --llm --planning-mode hybrid --max-steps 8 --max-seconds 90 --log ../test/cache/member-c-recovery-live.jsonl
 ```
+
+恢复测试前确认角色背包已有安全食物（例如面包、熟肉）。先在可操作、脚下实心的环境测试；
+初始低血量会自动触发恢复。检查日志中的 use_item 库存消耗、move_to 实际位置、
+survival_recovery.result.health_before/health_after 以及 survival_resumed；没有触发危险的正常运行
+只能验收普通流程，不能证明撤退或补血分支经过线上验证。
+恢复动作占用同一 8 步预算，可能出现已经保命但工作台任务因步数耗尽未完成。
 
 仅诊断每步模型决策时，将 planning-mode 改为 llm。紧急停止通常早于步数或时间预算，
 outcome 为 hurt_emergency、death_detected、respawn_detected 等时，表示保护分支终止任务，
@@ -160,14 +198,18 @@ outcome 为 hurt_emergency、death_detected、respawn_detected 等时，表示�
 
 ## 本轮验证结果
 
-- 完整离线回归：191 项测试通过，其中原有 101 项继续通过。
+- 完整离线回归：208 项测试通过，其中本轮新增 17 项生存恢复场景。
 - 离线新增工作台：完成原木 → 木板 → 工作台，包含已有工作台情况下的增量验收。
 - 新增回归覆盖：alive=true 但出现 death→spawn、规划期间重生、生命周期同步失败、
   采集成功但同时受伤、未知动作期间低血量/死亡、近身敌对实体、网络错误回退与目标冷却。
   另覆盖模型尚未返回时发生受伤、死亡/重生或近身威胁，确认中断等待且不执行迟到决策。
+- 生存恢复回归：进食后观察真实回血并继续制作、无食物但自然回血、已验证地面撤退、
+  悬空/头部障碍拒绝移动、缺食物、吃过但不回血、饱食时只用一个金苹果、
+  busy 主动停止与锁未释放、事件积压、食物响应丢失不重放、原未知动作不被恢复效果覆盖、
+  恢复中死亡、共享步数预算，以及旧模型请求未结束时不发第二次请求。
 - 混合模式模拟验证：完整 dig → craft → craft 只调用模型 1 次，后两步由技能执行；
   模拟模型超时后同样完成离线任务，无后续模型请求。
-- 本轮新增安全及连续技能功能只进行了离线验证，线上测试由用户执行。
+- 本轮新增生存恢复、安全及连续技能功能只进行了离线验证，线上测试由用户执行。
 - 基础版本的固定规划器线上验收曾在授权环境通过。依次采集 birch_log、合成 4 块
   birch_planks、合成 1 个 crafting_table；3 步全部通过背包增量验证，工作台 0 → 1。
 - 首次线上尝试在显示简体中文决策时遇到 cp950 编码错误，尚未发出游戏动作；
