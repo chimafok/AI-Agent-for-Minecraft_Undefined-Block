@@ -1,0 +1,121 @@
+# 成员 C：执行器与运行恢复首版
+
+日期：2026-11-17。开发分支：`feat/member-c-runtime`。
+
+本次按成员 C 分工优先完成工作台流程的执行、后置验证和有界恢复。
+沿用 A 的 Client、完整 world 观察账本和 B 的 `reason/action/args` 决策格式。
+
+## 模块与调用方式
+
+| 文件 | 责任 |
+| --- | --- |
+| `harness/mcagent/executor.py` | 参数复核、同 Client 动作锁、前置检查、后置验证、未知结果屏障 |
+| `harness/mcagent/skills/crafting.py` | 木板、木棍、工作台、木镐、石镐、熔炉的配方与材料检查 |
+| `harness/mcagent/skills/survival.py` | 生命、饥饿、已观察危险、采集工具、食物和装备检查 |
+| `harness/mcagent/recovery.py` | 错误分类、等待、重查、重规划建议、次数及时间限制、日志脱敏 |
+| `harness/mcagent/state.py` | 正式命令行入口的跨进程角色锁；当前尚不提供 checkpoint |
+| `harness/mcagent/runner.py` | 主循环、目标数量、恢复调度、预算、JSONL 与 Ctrl+C 记录 |
+| `harness/mcagent/member_c_demo.py` | 默认离线、显式启用的线上新增工作台验收 |
+
+```python
+from mcagent.executor import Executor
+
+executor = Executor(client)
+execution = executor.execute(decision, runner.world, deadline=deadline)
+# execution.status: success / failed / unknown
+# result / error / verification / elapsed_ms
+```
+
+必须交接完整 `runner.world`。给 Planner 的精简 world 没有原始 observations，
+不能用它验证坐标的来源。执行器使用 A 的 rank_targets 复核来源、维度及新鲜度，
+不会把模型输出或取整后的角色位置登记为方块证据。实体移动前按 ID 刷新，
+掉落物使用刷新后的坐标和拾取距离。
+
+每次状态改变动作前重新查 status 和 inventory。未就绪、未存活、busy、
+材料不足、已知背包满或缺少采石工具时，不发送该动作。
+health <= 6、food <= 4 或目标附近已观察风险过高时，暂停采集和移动并回报重规划。
+
+## 技能与验证范围
+
+- 合成：使用具体物品 ID，支持常见树种木板、工作台、木棍、木镐、石镐和熔炉。
+  配方按期望产物数量计算批次；请求一块木板时，实际配方可产出四块。
+  工具和熔炉需要附近有来源可核验的工作台，背包里持有工作台不等于已放置。
+- 采集：实际背包增加才能确认获得资源。石头等需要镐；破坏石头但没有圆石增量
+  会被判为后置条件失败。当前掉落规则以基础木材、石头、煤等已覆盖场景为主，
+  不保证丝触、特殊战利品或所有方块规则完整。
+- 移动：重新查询实际角色位置，根据水平或三维距离核验到达，避免只相信响应坐标。
+- 放置：显式坐标需要相邻已观察支撑方块；成功后复查方块类型和背包减少。
+  自动选址动作响应丢失且没有落点证据时，保持 unknown。
+- 生存物品：已知食物通过背包消耗确认，装备通过实际持有或装备槽位确认。
+  这不代表已完成通用战斗、自动撤退或所有状态效果处理。
+- `window/view` 按可能改变窗口状态的操作串行执行，不自动重放。
+  `window/act` 的 put/take、熔炉输入/燃料/输出槽及复杂 GUI 流程留待下一阶段。
+  尚未覆盖的状态改变动作明确返回 `unsupported_skill`。
+
+传输超时、HTTP 5xx 或动作结果无法读取时，先标记 unknown，再有限次重新观察。
+如果背包或世界证据满足原动作后置条件，可以核验为 success；否则保留未知屏障，
+只允许观察和等待，后续不再询问模型或发送新的游戏动作。恢复耗尽后安全停止。
+所有恢复分支均不自动重发原动作。
+
+## Runner 行为与兼容
+
+Observation 与 Decision 的外层格式保持不变。JSONL 增加 execution 和 run_id，
+并记录 observation_error、recovery、reconciliation 等事件。已知密码、API Key、
+Token、Authorization 字段和 Bearer 字符串在记录与终端输出前脱敏。
+
+主程序默认仍以背包拥有目标物品作为完成条件；`--goal-count N` 可指定目标数量。
+成员 C 演示会在登录后记录初始工作台数量，把目标设为初始值 + 1，避免已有工作台
+使新制作任务在第一步直接通过。不同运行通过 run_id 区分。
+
+正式 Runner 和成员 C 演示在登录前取得操作系统角色锁，同一电脑上同名角色的
+这两个入口不能同时启动。锁文件使用用户名哈希，放在系统临时目录，不包含凭据。
+外部旧脚本、其它电脑上的进程及自行登录的第三方控制程序不在该本地锁控制范围。
+
+时间预算在循环、动作前、验证与恢复等待处检查。已开始的网络或模型调用仍受各自
+timeout 约束，不能硬取消服务器已接收的动作。死亡、错误服务器或凭据失效会停止；
+不会自动重生、重复登录或绕过服务端限制。
+
+## 可重现命令
+
+在仓库 `harness` 目录执行：
+
+```powershell
+python -B -m unittest discover -s tests -q
+python -B -m mcagent.runner --offline-demo --max-steps 10 --log ../test/cache/member-c-runner.jsonl
+python -B -m mcagent.member_c_demo --max-steps 10 --max-seconds 30
+```
+
+已授权测试环境的固定规划器验收，不调用模型：
+
+```powershell
+python -B -m mcagent.member_c_demo --live --max-steps 8 --max-seconds 90 --log ../test/cache/member-c-scripted-live.jsonl
+```
+
+真模型验收入口为 `--live --llm`，会向本机配置的模型服务发送任务摘要，并限制为
+已观察原木的移动/采集、具体木板/工作台合成、观察和等待。摘要不包含账号名称、
+聊天原文、原始观察账本、凭据或完整动作结果。需要明确同意相应目的地和数据范围后运行。
+
+## 本轮验证结果
+
+- 完整离线回归：156 项测试通过，其中原有 101 项继续通过。
+- 离线新增工作台：完成原木 → 木板 → 工作台，包含已有工作台情况下的增量验收。
+- 固定规划器线上验收：已在授权环境通过。依次采集 birch_log、合成 4 块
+  birch_planks、合成 1 个 crafting_table；3 步全部通过背包增量验证，工作台 0 → 1。
+- 首次线上尝试在显示简体中文决策时遇到 cp950 编码错误，尚未发出游戏动作；
+  命令行现统一 UTF-8，并补充旧编码输出流回归测试，重试后通过。
+- 真模型线上测试尚未执行：自动审批拒绝了测试命令，要求进一步明确模型目的地、
+  观察数据及游戏动作范围；未绕过该限制。
+
+参考用户提供的 A 测试轨迹，新增了泛称 planks、木镐材料不足、挖石无掉落、
+已有工作台误判完成等回归场景。原始用户轨迹没有复制到仓库。
+线上日志在被 Git 忽略的 `test/cache/`，不包含在源码提交中。
+
+## 与完整成员 C 分工的差距
+
+本次完成 C1、C4、C5 的基础执行与恢复闭环，并实现 C2 的基础合成和生存检查。
+后续继续完成：容器/熔炉 GUI 技能、自动补捡与更完整的生存策略、带来源和新鲜度的
+长期任务状态、checkpoint 及重启同步、独立 metrics/p50/p95、工具/GUI 的真服验收和
+长时间故障注入测试。当前执行耗时已写入每轮 execution，但尚未提供完整指标报表。
+
+现场使用前优先保留已验证的短任务、脱敏日志和可重现命令。游戏计分仍以服务端
+Advancement 裁判记录为准。

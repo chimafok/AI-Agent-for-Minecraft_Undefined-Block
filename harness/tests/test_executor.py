@@ -1,0 +1,312 @@
+"""成员 C 执行器的游戏效果、来源证据和故障注入测试。"""
+from copy import deepcopy
+from unittest import TestCase
+
+from mcagent.api import MinecraftError, TransportError
+from mcagent.executor import Executor
+from mcagent.perception import observe_world
+from mcagent.runner import FakeAPI
+from mcagent.skills.crafting import prepare_craft
+
+
+def decision(action="craft", **args):
+    return {"reason": "执行器测试", "action": action, "args": args}
+
+
+class ExecutorTest(TestCase):
+    def make_executor(self, api=None):
+        api = api or FakeAPI()
+        return api, observe_world(api), Executor(api, sleep=lambda _: None, verification_interval=0)
+
+    def test_workbench_requires_materials_and_verified_inventory_gain(self):
+        api, world, executor = self.make_executor()
+        api.items["oak_planks"] = 4
+        result = executor.execute(decision(item="crafting_table", count=1), world)
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["verification"]["before"], {"oak_planks": 4})
+        self.assertEqual(result["verification"]["after"], {"crafting_table": 1})
+        self.assertEqual(api.actions, ["craft"])
+
+    def test_insufficient_materials_do_not_send_action(self):
+        api, world, executor = self.make_executor()
+        api.items["oak_planks"] = 3
+        result = executor.execute(decision(item="crafting_table"), world)
+        self.assertEqual(result["error"]["code"], "missing_ingredients")
+        self.assertEqual(api.actions, [])
+
+    def test_inventory_full_stops_before_crafting(self):
+        class FullAPI(FakeAPI):
+            def observe(self, name, args=None):
+                result = super().observe(name, args)
+                if name == "inventory":
+                    result["empty_slots"] = 0
+                return result
+        api, world, executor = self.make_executor(FullAPI())
+        api.items["oak_planks"] = 4
+        result = executor.execute(decision(item="crafting_table"), world)
+        self.assertEqual(result["error"]["code"], "inventory_full")
+        self.assertEqual(api.actions, [])
+
+    def test_false_api_success_does_not_count_as_crafted(self):
+        class FalseSuccessAPI(FakeAPI):
+            def act(self, name, args):
+                self.actions.append(name)
+                return {"crafted": args["item"], "gained": 1}
+        api, world, executor = self.make_executor(FalseSuccessAPI())
+        api.items["oak_planks"] = 4
+        result = executor.execute(decision(item="crafting_table"), world)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["error"]["code"], "postcondition_failed")
+        self.assertFalse(executor.has_pending)
+        self.assertEqual(api.actions, ["craft"])
+
+    def test_lost_response_is_resolved_by_inventory_without_replay(self):
+        class LostReplyAPI(FakeAPI):
+            def act(self, name, args):
+                super().act(name, args)
+                raise TransportError("响应丢失")
+        api, world, executor = self.make_executor(LostReplyAPI())
+        api.items["oak_planks"] = 4
+        result = executor.execute(decision(item="crafting_table"), world)
+        self.assertEqual(result["status"], "success")
+        self.assertTrue(result["verification"]["resolved_after_uncertainty"])
+        self.assertEqual(api.actions, ["craft"])
+        self.assertEqual(api.items["crafting_table"], 1)
+
+    def test_unknown_result_blocks_new_actions_across_executors(self):
+        class UnknownAPI(FakeAPI):
+            def act(self, name, args):
+                self.actions.append(name)
+                raise TransportError("服务端结果未知")
+        api, world, executor = self.make_executor(UnknownAPI())
+        api.items["oak_planks"] = 4
+        request = decision(item="crafting_table")
+        self.assertEqual(executor.execute(request, world)["status"], "unknown")
+        other = Executor(api, sleep=lambda _: None, verification_interval=0)
+        self.assertEqual(other.execute(request, world)["error"]["code"], "pending_action")
+        self.assertEqual(executor.reconcile(world)["status"], "unknown")
+        self.assertEqual(api.actions, ["craft"])
+        api.items["crafting_table"] = 1
+        self.assertEqual(other.reconcile(world)["status"], "success")
+        self.assertFalse(executor.has_pending)
+
+    def test_failed_post_action_observation_stays_unknown_until_resync(self):
+        class FailingVerificationAPI(FakeAPI):
+            fail = False
+            def act(self, name, args):
+                result = super().act(name, args)
+                self.fail = True
+                return result
+            def observe(self, name, args=None):
+                if name == "inventory" and self.fail:
+                    raise TransportError("背包查询超时")
+                return super().observe(name, args)
+        api, world, executor = self.make_executor(FailingVerificationAPI())
+        api.items["oak_planks"] = 4
+        self.assertEqual(executor.execute(decision(item="crafting_table"), world)["status"], "unknown")
+        api.fail = False
+        self.assertEqual(executor.reconcile(world)["status"], "success")
+        self.assertEqual(api.actions, ["craft"])
+
+    def test_status_is_refreshed_after_planning_before_any_action(self):
+        class StatusAPI(FakeAPI):
+            override = {}
+            def observe(self, name, args=None):
+                result = super().observe(name, args)
+                if name == "status":
+                    result.update(self.override)
+                return result
+        for override, code in [({"ready": False}, "not_ready"), ({"alive": False}, "dead"),
+                               ({"busy": "dig"}, "busy"), ({"ready": None}, "not_ready")]:
+            with self.subTest(override=override):
+                api, world, executor = self.make_executor(StatusAPI())
+                api.items["oak_planks"] = 4
+                api.override = override
+                result = executor.execute(decision(item="crafting_table"), world)
+                self.assertEqual(result["error"]["code"], code)
+                self.assertEqual(api.actions, [])
+
+    def test_expired_cross_dimension_and_forged_targets_are_refused(self):
+        for case in ("expired", "cross_dimension", "forged", "summary_only"):
+            with self.subTest(case=case):
+                api, world, executor = self.make_executor()
+                if case == "expired":
+                    for entry in world["blocks"]:
+                        entry["source"]["observed_at"] = "2000-01-01T00:00:00+00:00"
+                    for proof in world["observations"].values():
+                        proof["observed_at"] = "2000-01-01T00:00:00+00:00"
+                elif case == "cross_dimension":
+                    for entry in world["blocks"]:
+                        entry["source"]["dimension"] = "nether"
+                elif case == "forged":
+                    world["blocks"][0]["pos"] = [999, 64, 0]
+                    api.wood_pos = [999, 64, 0]
+                else:
+                    world.pop("observations")
+                result = executor.execute(decision("dig", pos=api.wood_pos, collect=True), world)
+                self.assertEqual(result["error"]["code"], "ungrounded_target")
+                self.assertEqual(api.actions, [])
+
+    def test_successful_dig_checks_inventory_and_invalidates_consumed_target(self):
+        api, world, executor = self.make_executor()
+        result = executor.execute(decision("dig", pos=api.wood_pos, collect=True), world)
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(world["inventory"]["counts"], {"oak_log": 1})
+        self.assertEqual(world["blocks"][0]["invalidated"], "consumed")
+        self.assertEqual(executor.execute(decision("dig", pos=api.wood_pos), world)["error"]["code"], "ungrounded_target")
+        self.assertEqual(api.actions, ["dig"])
+
+    def test_stone_requires_pickaxe_and_cobblestone_gain(self):
+        class StoneAPI(FakeAPI):
+            def observe(self, name, args=None):
+                if name == "find_blocks":
+                    return {"blocks": [{"name": "stone", "pos": self.wood_pos}]}
+                return super().observe(name, args)
+            def act(self, name, args):
+                self.actions.append(name)
+                return {"dug": "stone", "gained": {}}
+        api, world, executor = self.make_executor(StoneAPI())
+        request = decision("dig", pos=api.wood_pos, collect=True)
+        self.assertEqual(executor.execute(request, world)["error"]["code"], "missing_tool")
+        self.assertEqual(api.actions, [])
+        api.items["wooden_pickaxe"] = 1
+        self.assertEqual(executor.execute(request, world)["error"]["code"], "postcondition_failed")
+        self.assertEqual(api.actions, ["dig"])
+
+    def test_movement_uses_observed_position_instead_of_response_claim(self):
+        class MovingAPI(FakeAPI):
+            move = False
+            pos = [0, 64, 0]
+            def observe(self, name, args=None):
+                result = super().observe(name, args)
+                if name == "status":
+                    result["pos"] = list(self.pos)
+                return result
+            def act(self, name, args):
+                self.actions.append(name)
+                if self.move:
+                    self.pos = list(self.wood_pos)
+                return {"pos": list(self.wood_pos)}
+        for moves in (False, True):
+            with self.subTest(moves=moves):
+                api, world, executor = self.make_executor(MovingAPI())
+                api.move = moves
+                result = executor.execute(decision("move_to", x=2, z=0, range=0.5), world)
+                self.assertEqual(result["status"], "success" if moves else "failed")
+
+    def test_entity_pickup_target_is_refreshed_by_id(self):
+        class DropAPI(FakeAPI):
+            entity_pos = [2, 64, 0]
+            seen_args = None
+            pos = [0, 64, 0]
+            def observe(self, name, args=None):
+                if name == "get_entities":
+                    return {"entities": [{"id": 9, "name": "item", "type": "item", "pos": list(self.entity_pos)}]}
+                result = super().observe(name, args)
+                if name == "status":
+                    result["pos"] = list(self.pos)
+                return result
+            def act(self, name, args):
+                self.actions.append(name)
+                self.seen_args = dict(args)
+                self.pos = list(self.entity_pos)
+                return {"pos": list(self.pos)}
+        api, world, executor = self.make_executor(DropAPI())
+        api.entity_pos = [3, 64, 0]
+        result = executor.execute(decision("move_to", x=2, y=64, z=0, range=0.5), world)
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(api.seen_args, {"x": 3, "y": 64, "z": 0, "range": 0.5})
+
+    def test_generic_planks_id_and_administrative_actions_are_refused(self):
+        api, world, executor = self.make_executor()
+        self.assertEqual(executor.execute(decision(item="planks"), world)["error"]["code"], "unsupported_recipe")
+        for action in ("disconnect", "connect", "chat", "stop"):
+            self.assertEqual(executor.execute(decision(action), world)["status"], "failed")
+        self.assertEqual(api.actions, [])
+
+    def test_malformed_item_and_equipment_slot_do_not_crash_or_send_action(self):
+        api, world, executor = self.make_executor()
+        api.items["wooden_pickaxe"] = 1
+        self.assertEqual(executor.execute(decision(item=["crafting_table"]), world)["status"], "failed")
+        self.assertEqual(executor.execute(decision("equip", item="wooden_pickaxe", slot=[]), world)["status"], "failed")
+        self.assertEqual(api.actions, [])
+
+    def test_unexpected_skill_arguments_are_refused_before_api_calls(self):
+        api, world, executor = self.make_executor()
+        api.items["oak_planks"] = 4
+        result = executor.execute(decision(item="crafting_table", command="/give"), world)
+        self.assertEqual(result["error"]["code"], "invalid_decision")
+        self.assertEqual(api.actions, [])
+
+    def test_xyz_placement_coordinates_cannot_bypass_support_evidence(self):
+        api, world, executor = self.make_executor()
+        api.items["crafting_table"] = 1
+        result = executor.execute(decision("place", item="crafting_table", x=999, y=64, z=999), world)
+        self.assertEqual(result["error"]["code"], "ungrounded_target")
+        self.assertEqual(api.actions, [])
+
+    def test_client_lock_is_shared_between_executors(self):
+        api, world, executor = self.make_executor()
+        other = Executor(api)
+        with executor.context.lock:
+            self.assertEqual(other.execute(decision(item="crafting_table"), world)["error"]["code"], "busy")
+        self.assertEqual(api.actions, [])
+
+    def test_read_only_queries_still_work_while_an_action_is_unknown(self):
+        api, world, executor = self.make_executor()
+        executor.context.pending = {"decision": decision(item="crafting_table")}
+        self.assertEqual(executor.execute(decision("inventory"), world)["status"], "success")
+        self.assertTrue(executor.has_pending)
+
+    def test_zero_remaining_budget_prevents_action(self):
+        api, world, executor = self.make_executor()
+        result = executor.execute(decision(item="crafting_table"), world, deadline=0)
+        self.assertEqual(result["error"]["code"], "time_budget")
+        self.assertEqual(api.actions, [])
+
+    def test_plank_batches_mixed_materials_and_tool_requirements(self):
+        plan = prepare_craft({"item": "birch_planks", "count": 1}, {"counts": {"birch_log": 1}})
+        self.assertEqual(plan["expected_output"], 4)
+        prepare_craft({"item": "crafting_table"}, {"counts": {"birch_planks": 2, "oak_planks": 2}})
+        with self.assertRaises(MinecraftError):
+            prepare_craft({"item": "wooden_pickaxe"}, {"counts": {"birch_planks": 2, "stick": 4}})
+        self.assertTrue(prepare_craft({"item": "stone_pickaxe"},
+                                     {"counts": {"cobblestone": 3, "stick": 2}})["needs_table"])
+
+    def test_eating_and_equipping_have_inventory_or_slot_verification(self):
+        class ItemAPI(FakeAPI):
+            held = None
+            def observe(self, name, args=None):
+                result = super().observe(name, args)
+                if name == "status":
+                    result["held"] = self.held
+                return result
+            def act(self, name, args):
+                self.actions.append(name)
+                if name == "use_item":
+                    self.items[args["item"]] -= 1
+                else:
+                    self.held = {"name": args["item"], "count": 1}
+                return {}
+        api, world, executor = self.make_executor(ItemAPI())
+        api.items.update(bread=1, wooden_pickaxe=1)
+        self.assertEqual(executor.execute(decision("use_item", item="bread"), world)["status"], "success")
+        self.assertEqual(executor.execute(decision("equip", item="wooden_pickaxe", slot="hand"), world)["status"], "success")
+
+    def test_placement_checks_block_and_inventory_not_just_acknowledgement(self):
+        class PlaceAPI(FakeAPI):
+            placed = False
+            def observe(self, name, args=None):
+                if name == "get_block":
+                    return {"name": "crafting_table" if self.placed else "air", "pos": args["pos"]}
+                return super().observe(name, args)
+            def act(self, name, args):
+                self.actions.append(name)
+                self.items["crafting_table"] -= 1
+                self.placed = True
+                return {"placed": "crafting_table", "pos": [2, 65, 0]}
+        api, world, executor = self.make_executor(PlaceAPI())
+        api.items["crafting_table"] = 1
+        result = executor.execute(decision("place", item="crafting_table", pos=[2, 65, 0]), world)
+        self.assertEqual(result["status"], "success")
+        self.assertTrue(any(entry["name"] == "crafting_table" for entry in world["blocks"]))
