@@ -8,7 +8,20 @@ from .api import _number, valid_position
 from .perception import _spatial_records, observe_world, parse_time, utc_now
 
 
-def _grounded(world, record, kind, now, max_age):
+def _evidence_key(record, kind):
+    pos, name = record.get('pos'), record.get('name')
+    if not isinstance(name, str) or not valid_position(pos, block=kind == 'block'):
+        return None
+    if kind == 'entity':
+        entity_id, entity_type = record.get('id'), record.get('type')
+        if (not isinstance(entity_id, int) or isinstance(entity_id, bool) or entity_id < 0
+                or not isinstance(entity_type, str)):
+            return None
+        return name, tuple(pos), entity_id, entity_type
+    return name, tuple(pos)
+
+
+def _grounded(world, record, kind, now, max_age, evidence_cache):
     source = record.get('source')
     if not isinstance(source, dict): return False
     identity = source.get('observation_id')
@@ -34,11 +47,14 @@ def _grounded(world, record, kind, now, max_age):
     if kind == 'entity' and (not isinstance(record.get('id'), int)
                              or isinstance(record['id'], bool) or record['id'] < 0):
         return False
-    _, originals = _spatial_records(endpoint, proof.get('result', {}))
-    return any(original.get('pos') == pos and original.get('name') == record.get('name')
-               and (kind == 'block' or (original.get('id') == record.get('id')
-                                        and original.get('type') == record.get('type')))
-               for original in originals)
+    # Index each response once per ranking call, rather than deep-copying and
+    # scanning its whole block list for every candidate (quadratic work).
+    if identity not in evidence_cache:
+        _, originals = _spatial_records(endpoint, proof['result'])
+        evidence_cache[identity] = {_evidence_key(original, kind) for original in originals}
+        evidence_cache[identity].discard(None)
+    key = _evidence_key(record, kind)
+    return key is not None and key in evidence_cache[identity]
 
 
 def _key(record):
@@ -83,12 +99,12 @@ def rank_targets(world, target_types=None, *, radius=64, limit=20,
     now = now or utc_now()
     parse_time(now)
     wanted = set(target_types) if target_types is not None else None
-    fresh = []
+    fresh, evidence_cache = [], {}
     for kind, records in (('block', world.get('blocks', [])), ('entity', world.get('entities', []))):
         for record in records:
             if not isinstance(record, dict): continue
             age_limit = min(max_age_seconds, 5) if kind == 'entity' else max_age_seconds
-            if _grounded(world, record, kind, now, age_limit):
+            if _grounded(world, record, kind, now, age_limit, evidence_cache):
                 fresh.append((kind, record))
     dangers = [(record['pos'], 8 if kind == 'entity' else 4) for kind, record in fresh
                if ((kind == 'entity' and record.get('type') == 'hostile')
@@ -124,14 +140,20 @@ def search_targets(client, target_types, *, since=0, radius=24, limit=20):
 
 def next_exploration_action(world, target_types=None, *, now=None, max_age_seconds=30):
     """Produce the existing reason/action/args format, not a new Planner schema."""
+    status = world.get('status', {})
+    if status.get('ready') is not True or status.get('alive') is not True or status.get('busy'):
+        return {'reason': 'Wait for a ready, alive and idle bot before exploration',
+                'action': 'wait', 'args': {'seconds': 1}}
     wanted = target_types if target_types is not None else ['oak_log', 'birch_log', 'spruce_log']
     candidates = rank_targets(world, wanted, now=now, max_age_seconds=max_age_seconds)
     if not candidates:
         return {'reason': 'No fresh grounded target; observe again before moving or digging',
                 'action': 'find_blocks', 'args': {'types': list(wanted), 'radius': 24, 'limit': 20}}
     target = candidates[0]
-    if 'dig' in target and target['distance'] <= 4:
-        return {'reason': 'Harvest a nearby API-observed block; verify inventory afterwards',
+    origin = status.get('pos')
+    horizontal_distance = math.hypot(target['pos'][0] - origin[0], target['pos'][2] - origin[2])
+    if 'dig' in target and (target['distance'] <= 4 or horizontal_distance <= target['move_to']['range']):
+        return {'reason': 'Dig the observed block using API auto-approach; verify inventory afterwards',
                 'action': 'dig', 'args': deepcopy(target['dig'])}
     return {'reason': 'Approach a fresh API-observed target; reobserve after movement',
             'action': 'move_to', 'args': deepcopy(target['move_to'])}

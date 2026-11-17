@@ -3,6 +3,9 @@
 日期：2026-11-17（Asia/Shanghai）。分支：feat/member-a-perception。
 基线：4326e79（Add live decision output and configurable readiness diagnostics）。
 
+本文件记录 350ab55 的初次交付快照。后续发现的问题、96 项回归、排序基准和真实
+模型采集/合成验证见 MEMBER_A_EVALUATION.md。
+
 ## 1. 程序文件
 
 修改：harness/mcagent/api.py。

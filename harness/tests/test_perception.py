@@ -130,3 +130,28 @@ class PerceptionTest(unittest.TestCase):
         self.assertEqual(world['blocks'],[])
         self.assertIn({'endpoint':'find_blocks','field':'blocks','code':'missing_or_invalid'},world['issues'])
         self.assertTrue(any(p['result']=={'blocks':'invalid'} for p in world['observations'].values()))
+
+    def test_empty_entity_refresh_removes_disappeared_targets(self):
+        from mcagent.exploration import rank_targets
+        w=normalize_world(responses(),observed_at=STAMP)
+        record_observation(w,'get_entities',{'entities':[]},args={'radius':24},
+                           observed_at='2026-11-17T04:00:01+00:00')
+        self.assertEqual(rank_targets(w,['animal'],now='2026-11-17T04:00:01+00:00'),[])
+
+    def test_entity_refresh_respects_type_and_radius_scope(self):
+        w=normalize_world(responses(),observed_at=STAMP)
+        record_observation(w,'get_entities',{'entities':[{'id':1,'name':'cow','type':'animal','pos':[3.5,64,0]},
+                                                       {'id':2,'name':'zombie','type':'hostile','pos':[2,64,0]},
+                                                       {'id':3,'name':'cow','type':'animal','pos':[30,64,0]}]},
+                           args={'radius':32},observed_at=STAMP)
+        record_observation(w,'get_entities',{'entities':[]},args={'radius':10,'types':['hostile']},
+                           observed_at='2026-11-17T04:00:01+00:00')
+        self.assertNotIn(2,[e['id'] for e in w['entities']])
+        self.assertIn(1,[e['id'] for e in w['entities']])
+        self.assertIn(3,[e['id'] for e in w['entities']])
+
+    def test_capped_entity_snapshot_does_not_prove_disappearance(self):
+        w=normalize_world(responses(),observed_at=STAMP)
+        entries=[{'id':100+i,'name':'cow','type':'animal','pos':[1,64,0]} for i in range(40)]
+        record_observation(w,'get_entities',{'entities':entries},args={'radius':24},observed_at=STAMP)
+        self.assertIn(1,[e['id'] for e in w['entities']])

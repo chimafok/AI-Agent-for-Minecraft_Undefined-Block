@@ -125,3 +125,29 @@ class ExplorationTest(unittest.TestCase):
                        {'risk_weight':-1},{'priorities':{'oak_log':float('inf')}}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 rank_targets(world(),now=STAMP,**kwargs)
+
+    def test_not_ready_dead_and_busy_suggest_local_wait(self):
+        for key, value in [('ready',False),('alive',False),('busy','dig')]:
+            w=world(); w['status'][key]=value
+            self.assertEqual(next_exploration_action(w,now=STAMP)['action'],'wait')
+
+    def test_vertical_target_does_not_repeat_same_horizontal_move(self):
+        w=world(); w['status']['pos']=[2,70,0]
+        action=next_exploration_action(w,['oak_log'],now=STAMP)
+        self.assertEqual(action['action'],'dig')
+        self.assertEqual(action['args']['pos'],[2,64,0])
+
+    def test_source_response_is_parsed_once_per_observation(self):
+        from unittest.mock import patch
+        from mcagent.perception import _spatial_records
+        w=world()
+        with patch('mcagent.exploration._spatial_records',wraps=_spatial_records) as parse:
+            self.assertEqual(len(rank_targets(w,['oak_log'],now=STAMP)),2)
+        self.assertEqual(parse.call_count,1)
+
+    def test_source_index_is_not_reused_after_new_ranking(self):
+        w=world()
+        self.assertEqual(len(rank_targets(w,['oak_log'],now=STAMP)),2)
+        proof=w['observations'][w['blocks'][0]['source']['observation_id']]
+        proof['result']['blocks']=[]
+        self.assertEqual(rank_targets(w,['oak_log'],now=STAMP),[])

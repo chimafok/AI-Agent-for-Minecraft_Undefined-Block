@@ -6,7 +6,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from .api import MinecraftError, TransportError, validate_observation
+from .api import MinecraftError, TransportError, valid_position, validate_observation
 
 SCHEMA_VERSION = 'member-a.world.v1'
 SPATIAL_ENDPOINTS = {'find_blocks', 'get_block', 'get_entities', 'place'}
@@ -105,6 +105,28 @@ def record_observation(world, endpoint, result, *, args=None, observed_at=None,
                 {'endpoint': endpoint, 'field': key, 'code': 'missing_or_invalid'})
     kind, entries = _spatial_records(endpoint, result)
     records = world.setdefault(kind, [])
+    # A complete entity snapshot can disprove old targets inside its scope.
+    # At the documented 40-entity cap, absence may only mean truncation: retain
+    # old evidence until its TTL instead of treating it as a disappearance.
+    raw_entities = result.get('entities')
+    origin = world.get('status', {}).get('pos')
+    if (endpoint == 'get_entities' and isinstance(raw_entities, list) and len(raw_entities) < 40
+            and valid_position(origin)):
+        import math
+        radius = (args or {}).get('radius', 32)
+        types = (args or {}).get('types')
+        returned_ids = {entry.get('id') for entry in entries if isinstance(entry.get('id'), int)}
+        retained = []
+        for record in records:
+            prior = record.get('source', {})
+            matches_type = not types or record.get('name') in types or record.get('type') in types
+            covered = (prior.get('dimension') == dimension and prior.get('endpoint') == endpoint
+                       and parse_time(prior['observed_at']) <= parse_time(stamp)
+                       and valid_position(record.get('pos')) and matches_type
+                       and math.dist(origin, record['pos']) <= radius)
+            if not covered or record.get('id') in returned_ids:
+                retained.append(record)
+        records[:] = retained
     for entry in entries:
         key = entry.get('id') if kind == 'entities' else entry.get('pos')
         # Missing coordinates remain visible in raw evidence, never become targets.

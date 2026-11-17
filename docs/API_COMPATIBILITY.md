@@ -28,8 +28,8 @@
 | 事件 | GET events?since=N&limit=50 | seq 游标；limit 1..500；保留 has_more | Mock 去重、分页游标前推 |
 | 进度 | POST advancements | status=completed、include_recipes=false | ID 兼容旧格式，保留完整原始结果 |
 | 移动 | POST move_to | x/z/range 或已观察 entity_id | Mock 参数；只生成候选，不实行动作 |
-| 挖掘 | POST dig | 精确方块 pos、collect=true | Mock 超时仅一次；生成坐标不取整 |
-| 其它动作 | POST craft/place/window/act 等 | 同角色动作串行，由 C 管理 | Mock 不重放、基本参数验证 |
+| 挖掘 | POST dig | 精确方块 pos、collect=true | Mock 超时仅一次；真实原木采集通过 |
+| 其它动作 | POST craft/place/window/act 等 | 同角色动作串行，由 C 管理 | Mock 不重放；真实木板/工作台合成通过 |
 
 observe/act 仍只返回 result dict。成功结构异常转 TransportError；HTTP 200 的 ok=false
 转 MinecraftError；HTTP 错误保留状态码与服务端上下文，429/5xx 观察有上限重试。
@@ -57,6 +57,10 @@ QUERY_POST；本次保留旧白名单兼容，但禁止 window/view 自动重放
 
 ## 未验证项
 
-实际线上服务版本、窗口行为、动作寻路、挖掘/拾取、合成/放置、死亡/重生/跨维度、
-长时间断线恢复尚不能由只读测试证明；需 C 的执行器和授权端到端场景验收。
+2026-11-17 用户授权后，独立测试适配器调用真实模型完成 3 次原木采集、木板和工作台
+合成，背包核验通过，详见 MEMBER_A_EVALUATION.md。这覆盖该短任务的自动走近、
+采集和合成，不泛化为所有路径或物品行为均通过。
+
+实际线上服务版本、窗口行为、独立移动/放置、其它采集/拾取、死亡/重生/跨维度、
+长时间断线恢复仍需 C 的执行器和更多授权端到端场景验收。
 正式地图、边界和计分规则依公告，不从测试服坐标/草案推断。
