@@ -305,11 +305,20 @@ def block_is_safe(world, pos, margin=TARGET_DANGER_RADIUS):
     has no iron kit: walking past a creeper to chop a tree is not worth it.
     """
     ranges = threat_range(world)
+    home = _pos(world)
     for threat in threat_points(world):
         gap = _distance(pos, threat["pos"])
         reach = ranges.get(threat.get("class"), margin)
-        if gap is not None and gap <= max(reach, margin):
-            return False
+        if gap is None or gap > max(reach, margin):
+            continue
+        # The block sits near a mob, but that does not settle it: a wall
+        # between us lets the bot mine it from the far side.  If the bot is
+        # itself further from the mob than the block is, it is on the safe
+        # side and the dig is acceptable.
+        home_gap = _distance(home, threat["pos"]) if home is not None else None
+        if home_gap is not None and home_gap > gap + 1:
+            continue
+        return False
     return True
 
 
