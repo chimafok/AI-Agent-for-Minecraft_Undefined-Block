@@ -381,6 +381,43 @@ class Executor:
     def _targets(self, world):
         return rank_targets(world, limit=max(1, len(world.get("blocks", [])) + len(world.get("entities", []))))
 
+    @staticmethod
+    def _is_drop(target):
+        return target.get("name") == "item" or target.get("type") == "item"
+
+    @staticmethod
+    def _drop_item(target):
+        label = target.get("item")
+        if not isinstance(label, str):
+            return None
+        item, _, count = label.rpartition("x")
+        item = item.removeprefix("minecraft:")
+        if item and count.isdecimal() and count.lstrip("0"):
+            return item
+        return None
+
+    def _pickup_reference(self, world, args):
+        """按原观测辨识过期掉落物的 ID，由调用方使用新观察核验位置。"""
+        entity_id = args.get("entity_id")
+        pos = args.get("pos", [args.get(key) for key in ("x", "y", "z")])
+        if entity_id is None and not valid_position(pos):
+            return None
+        references = []
+        for record in world.get("entities", []):
+            if not self._is_drop(record):
+                continue
+            if entity_id is not None and record.get("id") != entity_id:
+                continue
+            if entity_id is None and record.get("pos") != pos:
+                continue
+            stamp = (record.get("source") or {}).get("observed_at")
+            if not stamp:
+                continue
+            # 使用记录当时的证据核验来源与维度。实际位置由本次 get_entities 返回。
+            evidence = {**world, "blocks": [], "entities": [record]}
+            references.extend(rank_targets(evidence, ["item"], now=stamp, limit=1))
+        return references[0] if len(references) == 1 else None
+
     def _target(self, world, name, args):
         target_args = args.get("target", args)
         candidates = self._targets(world)
@@ -396,21 +433,37 @@ class Executor:
         else:
             pos = target_args.get("pos", [target_args.get(k) for k in ("x", "y", "z")])
             matches = [target for target in candidates if target["kind"] == "block" and target["pos"] == pos]
-        if not matches:
+        target = matches[0] if matches else None
+        if target is None and name == "move_to":
+            target = self._pickup_reference(world, target_args)
+        if target is None:
             raise MinecraftError("ungrounded_target", "目标没有当前维度中未过期的 API 观察证据")
-        target = matches[0]
         if name == "dig" and "dig" not in target:
             raise MinecraftError("invalid_target", "该目标不能用于采集")
         if target["kind"] == "entity":
-            # 移动物体在执行前按 ID 刷新；掉落物使用刷新后的坐标走近。
-            self._observe(world, "get_entities", {"radius": 64})
+            entity_id = target["id"]
+            pickup = name == "move_to" and self._is_drop(target)
+            item = self._drop_item(target) if pickup else None
+            if pickup and item is None:
+                raise MinecraftError("invalid_target", "掉落物缺少可核验的物品名称")
+            entities = self._observe(world, "get_entities", {"radius": 64}).get("entities")
+            if not isinstance(entities, list):
+                raise TransportError("get_entities: 实体列表无效")
+            if not any(isinstance(entry, dict) and entry.get("id") == entity_id for entry in entities):
+                raise MinecraftError("no_such_entity", "本次观察未找到该实体")
             target = next((entry for entry in self._targets(world)
-                           if entry["kind"] == "entity" and entry["id"] == target["id"]), None)
+                           if entry["kind"] == "entity" and entry["id"] == entity_id), None)
             if target is None:
                 raise MinecraftError("no_such_entity", "实体已消失或其位置无法重新验证")
-            if name == "move_to" and target.get("type") == "item":
+            if name == "move_to" and (self._is_drop(target) != pickup or (pickup and self._drop_item(target) != item)):
+                raise MinecraftError("no_such_entity", "刷新后实体与原移动目标不一致")
+            if pickup:
+                target["pickup_item"] = item
+                timeout = args.get("timeout")
                 args.clear()
                 args.update(target["move_to"])
+                if timeout is not None:
+                    args["timeout"] = timeout
         return target
 
     def _prepare(self, world, name, args):
@@ -430,8 +483,10 @@ class Executor:
                 raise MinecraftError("unsupported_skill", "当前采集技能要求 collect=true 并验证背包")
             if inventory.get("empty_slots") == 0:
                 raise MinecraftError("inventory_full", "采集前需要预留背包空间")
+        elif name == "move_to" and target.get("pickup_item"):
+            spec = {"kind": "inventory_gain", "item": target["pickup_item"], "count": 1}
         elif name == "move_to":
-            walk = target.get("type") != "item" and not world["status"].get("in_vehicle")
+            walk = not world["status"].get("in_vehicle")
             spec = {"kind": "position", "pos": deepcopy(target["pos"]),
                     "range": args.get("range", 1 if walk else 2),
                     "horizontal": "entity_id" not in args and "pos" not in args and "y" not in args,

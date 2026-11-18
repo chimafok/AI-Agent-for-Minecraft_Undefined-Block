@@ -1,5 +1,6 @@
 """成员 C 执行器的游戏效果、来源证据和故障注入测试。"""
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from unittest import TestCase
 
 from mcagent.api import MinecraftError, TransportError
@@ -13,10 +14,44 @@ def decision(action="craft", **args):
     return {"reason": "执行器测试", "action": action, "args": args}
 
 
+class DropAPI(FakeAPI):
+    def __init__(self):
+        super().__init__()
+        self.drop = {"id": 9, "name": "item", "type": "other", "item": "birch_logx1", "pos": [2.1, 64, -0.2]}
+        self.dim = "overworld"
+        self.pos = [0, 64, 0]
+        self.collect = True
+        self.seen_args = None
+
+    def observe(self, name, args=None):
+        if name == "get_entities" and (args or {}).get("types") != ["hostile"]:
+            return {"entities": [deepcopy(self.drop)] if self.drop else []}
+        result = super().observe(name, args)
+        if name == "status":
+            result.update(pos=self.pos.copy(), dimension=self.dim)
+        return result
+
+    def act(self, name, args):
+        self.actions.append(name)
+        self.seen_args = dict(args)
+        self.pos = [args[key] for key in ("x", "y", "z")]
+        if self.collect:
+            self.items["birch_log"] += 1
+        return {"pos": self.pos.copy()}
+
+
 class ExecutorTest(TestCase):
     def make_executor(self, api=None):
         api = api or FakeAPI()
         return api, observe_world(api), Executor(api, sleep=lambda _: None, verification_interval=0)
+
+    def make_stale_drop(self):
+        api, world, executor = self.make_executor(DropAPI())
+        source = world["entities"][0]["source"]
+        stamp = (datetime.now(timezone.utc) - timedelta(seconds=8)).isoformat()
+        source["observed_at"] = stamp
+        world["observations"][source["observation_id"]]["observed_at"] = stamp
+        return api, world, executor
 
     def test_workbench_requires_materials_and_verified_inventory_gain(self):
         api, world, executor = self.make_executor()
@@ -263,28 +298,46 @@ class ExecutorTest(TestCase):
                 result = executor.execute(decision("move_to", **args), world)
                 self.assertEqual(result["status"], expected)
 
-    def test_entity_pickup_target_is_refreshed_by_id(self):
-        class DropAPI(FakeAPI):
-            entity_pos = [2, 64, 0]
-            seen_args = None
-            pos = [0, 64, 0]
-            def observe(self, name, args=None):
-                if name == "get_entities":
-                    return {"entities": [{"id": 9, "name": "item", "type": "item", "pos": list(self.entity_pos)}]}
-                result = super().observe(name, args)
-                if name == "status":
-                    result["pos"] = list(self.pos)
-                return result
-            def act(self, name, args):
-                self.actions.append(name)
-                self.seen_args = dict(args)
-                self.pos = list(self.entity_pos)
-                return {"pos": list(self.pos)}
+    def test_stale_pickup_refreshes_entity_and_verifies_inventory(self):
+        for selector in ({"pos": [2.1, 64, -0.2]}, {"entity_id": 9}, {"x": 2.1, "y": 64, "z": -0.2}):
+            with self.subTest(selector=selector):
+                api, world, executor = self.make_stale_drop()
+                api.drop["pos"] = [3.4, 63, 0.35]
+                result = executor.execute(decision("move_to", **selector, range=2, timeout=3000), world)
+                self.assertEqual(result["status"], "success")
+                self.assertEqual(api.actions, ["move_to"])
+                self.assertEqual(api.seen_args, {"x": 3.4, "y": 63, "z": 0.35, "range": 0.5, "timeout": 3000})
+                self.assertEqual(result["verification"]["kind"], "inventory_gain")
+                self.assertEqual(result["verification"]["before"], {})
+                self.assertEqual(result["verification"]["after"], {"birch_log": 1})
+
+    def test_pickup_requires_the_same_drop_in_the_new_observation(self):
+        for change in ("gone", "different_item", "different_dimension", "missing_proof"):
+            with self.subTest(change=change):
+                api, world, executor = self.make_stale_drop()
+                if change == "gone":
+                    api.drop = None
+                elif change == "different_item":
+                    api.drop["item"] = "oak_logx1"
+                elif change == "different_dimension":
+                    api.dim = "the_nether"
+                else:
+                    world["observations"].pop(world["entities"][0]["source"]["observation_id"])
+                result = executor.execute(decision("move_to", entity_id=9), world)
+                self.assertEqual(result["status"], "failed")
+                self.assertEqual(result["error"]["code"],
+                                 "no_such_entity" if change in {"gone", "different_item"} else "ungrounded_target")
+                self.assertEqual(api.actions, [])
+
+    def test_arrival_without_item_gain_does_not_verify_pickup(self):
         api, world, executor = self.make_executor(DropAPI())
-        api.entity_pos = [3, 64, 0]
-        result = executor.execute(decision("move_to", x=2, y=64, z=0, range=0.5), world)
-        self.assertEqual(result["status"], "success")
-        self.assertEqual(api.seen_args, {"x": 3, "y": 64, "z": 0, "range": 0.5})
+        api.collect = False
+        api.items["birch_log"] = 1
+        result = executor.execute(decision("move_to", entity_id=9), world)
+        self.assertEqual(api.actions, ["move_to"])
+        self.assertEqual(api.pos, api.drop["pos"])
+        self.assertEqual(result["error"]["code"], "postcondition_failed")
+        self.assertFalse(result["verification"]["verified"])
 
     def test_generic_planks_id_and_administrative_actions_are_refused(self):
         api, world, executor = self.make_executor()
