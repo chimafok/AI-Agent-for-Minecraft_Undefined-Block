@@ -1454,6 +1454,14 @@ def decide(world, *, goal=None, goal_item=None):
             escape["reason"] = "[trapped] " + escape["reason"]
             return escape
 
+    # A fight we are confident of winning takes priority: clearing the mob is
+    # what unblocks the mining that comes next, and letting it stand there just
+    # costs health later.
+    winnable = engagement_target(world)
+    if winnable is not None and winnable.get("id") is not None:
+        return {"reason": f"clear the {winnable['name']} before working here",
+                "action": "attack", "args": {"entity_id": winnable["id"]}}
+
     # We just broke a block and its drop is still on the floor.
     loot = loot_decision(world)
     if loot is not None:
