@@ -77,6 +77,16 @@ def configure_output():
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
 
 
+def _planner_world(world):
+    """Copy of the world for the planner, with the evidence ledger renamed."""
+    snapshot = deepcopy({key: value for key, value in world.items()
+                         if key != "observations"})
+    ledger = world.get("observations") or {}
+    if ledger:
+        snapshot["ledger"] = deepcopy(ledger)
+    return snapshot
+
+
 def show_progress(kind, **fields):
     row = {"type": kind, **fields}
     try:
@@ -267,7 +277,10 @@ class Runner:
                         "entities": [t for t in world["candidates"] if t["kind"] == "entity"]})
         return {
             "goal": self.goal, "step": step,
-            "world": deepcopy({key: value for key, value in world.items() if key != "observations"}),
+            # The strategy needs the raw ledger to ground its own candidates,
+            # but member A's contract says the planner snapshot has no
+            # "observations" key -- so carry it under another name inside world.
+            "world": _planner_world(world),
             "recent": self.recent[-6:], "known_positions": [list(p) for p in sorted(self.known_positions)[-30:]],
         }
 

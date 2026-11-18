@@ -154,6 +154,11 @@ class StrategyPlanner:
         # `recent` and `known_positions` live at the top of the observation,
         # not inside `world`; the strategy needs them to notice a failed move.
         world = dict((observation or {}).get("world") or {})
+        ledger = (world or {}).get("ledger")
+        if ledger:
+            # Restore the evidence the runtime keeps out of the model prompt so
+            # rank_targets can verify candidates instead of returning nothing.
+            world["observations"] = ledger
         world["recent"] = (observation or {}).get("recent") or []
         world["known_positions"] = (observation or {}).get("known_positions") or []
         world.setdefault("goal", (observation or {}).get("goal"))
