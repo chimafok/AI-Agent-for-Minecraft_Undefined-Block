@@ -211,65 +211,138 @@ def immediate_threat(world):
 
 # ---- survival decisions -------------------------------------------------
 
-def survival_decision(world):
-    """A decision that addresses an immediate threat, or None when safe.
+# ---- survival as avoidance, not as a task stopper -----------------------
+# Policy from the team: the task is the main line and mobs are obstacles.
+#   * mobs near the current target  -> switch to a different target
+#   * mob in the way                -> route around it
+#   * mob in melee range            -> run
+#   * the task IS "kill a mob"      -> pick a loner and fight it
+TARGET_DANGER_RADIUS = 10   # a target this close to a mob is contaminated
+MELEE_ESCAPE_RADIUS = 5     # below this we drop the task and run
+LONER_RADIUS = 12           # a mob counts as alone when no other is this close
 
-    Order matters: an explosive first (blasts ignore armour), then ranged
-    (a straight sprint only feeds arrows), then melee.
+
+def _distance(a, b):
+    if not (isinstance(a, list) and isinstance(b, list) and len(a) == 3 and len(b) == 3):
+        return None
+    return max(abs(a[0] - b[0]), abs(a[1] - b[1]), abs(a[2] - b[2]))
+
+
+def threat_points(world):
+    """Hostile positions we can reason about spatially."""
+    return [t for t in threats(world) if isinstance(t.get("pos"), list)]
+
+
+def nearest_threat_distance(world):
+    """Distance to the closest hostile, or None when none was observed."""
+    found = threats(world)
+    for threat in found:
+        if isinstance(threat.get("dist"), (int, float)):
+            return threat["dist"]
+    return None
+
+
+def block_is_safe(world, pos, margin=TARGET_DANGER_RADIUS):
+    """True when no hostile is within ``margin`` of the block position."""
+    for threat in threat_points(world):
+        gap = _distance(pos, threat["pos"])
+        if gap is not None and gap <= margin:
+            return False
+    return True
+
+
+def objective_contaminated(world, objective):
+    """True when every observed block the objective needs sits near a mob.
+
+    If no block of that type has been observed at all, the objective cannot be
+    judged contaminated yet -- the search has not happened.
+    """
+    plan = objective.get("plan") or {}
+    wanted = set()
+    for concrete in (plan.get("gather") or {}):
+        abstract = _abstract_for_concrete(concrete)
+        wanted.update(GATHER_BLOCKS.get(abstract, (concrete,)))
+    if not wanted:
+        return False
+    seen = 0
+    clean = 0
+    for candidate in (world or {}).get("candidates") or []:
+        if candidate.get("kind") != "block" or candidate.get("name") not in wanted:
+            continue
+        seen += 1
+        if block_is_safe(world, candidate.get("pos")):
+            clean += 1
+    return seen > 0 and clean == 0
+
+
+def loner_threat(world, max_distance=32):
+    """A hostile with no other hostile nearby -- the safe one to fight."""
+    found = [t for t in threat_points(world)
+             if isinstance(t.get("dist"), (int, float)) and t["dist"] <= max_distance]
+    for threat in sorted(found, key=lambda t: t["dist"]):
+        neighbours = 0
+        for other in found:
+            if other is threat:
+                continue
+            gap = _distance(threat["pos"], other["pos"])
+            if gap is not None and gap <= LONER_RADIUS:
+                neighbours += 1
+        if neighbours == 0:
+            return threat
+    return None
+
+
+def detour_decision(world, goal_pos, threat, step=8):
+    """Move sideways past a mob instead of straight through it."""
+    pos = _pos(world)
+    if not pos or not isinstance(goal_pos, list):
+        return None
+    threat_pos = threat.get("pos")
+    dx, dz = 1, 0
+    if isinstance(threat_pos, list):
+        dx = pos[0] - round(threat_pos[0])
+        dz = pos[2] - round(threat_pos[2])
+    if dx == 0 and dz == 0:
+        dx = 1
+    # Perpendicular offset keeps us moving toward the goal while clearing the mob.
+    side = [goal_pos[0] + (step if dz >= 0 else -step), pos[1],
+            goal_pos[2] + (step if dx >= 0 else -step)]
+    return {"reason": f"route around {threat['name']} at {threat.get('dist')}m",
+            "action": "move_to", "args": {"pos": side, "range": 2}}
+
+
+def escape_decision(world, threat):
+    """Break contact when a mob is already in melee range."""
+    pos = _pos(world)
+    target = _away_from(pos, threat.get("pos"), 14)
+    if target:
+        return {"reason": f"escape {threat['name']} at {threat.get('dist')}m",
+                "action": "move_to", "args": {"pos": target, "range": 2}}
+    return {"reason": "escape: hold position", "action": "posture",
+            "args": {"sneak": True}}
+
+
+def survival_decision(world):
+    """Only handles what cannot be routed around: melee contact and crisis.
+
+    Mobs at medium range are handled by target selection, not here.
     """
     status = _status(world)
     counts = _counts(world)
     health = _health(status)
 
-    worst = immediate_threat(world)
-    if worst is None and health > CRITICAL_HEALTH:
-        return None
-
-    # 1) Already critical: eat if possible, otherwise break contact.
     if health <= CRITICAL_HEALTH:
         food = first_food(counts)
         if food:
-            return {"reason": f"[survive] critical health, eat {food}",
+            return {"reason": f"critical health, eat {food}",
                     "action": "use_item", "args": {"item": food}}
-        return {"reason": "[survive] critical health, hold position",
+        return {"reason": "critical health, hold position",
                 "action": "posture", "args": {"sneak": True}}
 
-    if worst is None:
-        return None
-
-    pos = _pos(world)
-
-    # 2) Explosive: any direction away, far enough to clear the blast.
-    if worst["class"] == "explosive":
-        target = _away_from(pos, worst.get("pos"), 16)
-        if target:
-            return {"reason": f"[survive] creeper at {worst['dist']}m, back off",
-                    "action": "move_to", "args": {"pos": target, "range": 2}}
-        return {"reason": "[survive] creeper nearby, retreat", "action": "posture",
-                "args": {"sneak": True}}
-
-    # 3) Ranged: sprinting in the open just feeds arrows. Close the gap or
-    #    break line of sight; with a sword, closing is the better play.
-    if worst["class"] == "ranged":
-        sword = has_sword(counts)
-        if sword and isinstance(worst.get("pos"), list):
-            return {"reason": f"[survive] skeleton at {worst['dist']}m, close in and fight",
-                    "action": "move_to", "args": {"pos": [round(v) for v in worst["pos"]],
-                                                  "range": 2}}
-        target = _away_from(pos, worst.get("pos"), 12)
-        if target:
-            return {"reason": f"[survive] ranged mob at {worst['dist']}m, break line of sight",
-                    "action": "move_to", "args": {"pos": target, "range": 2}}
-
-    # 4) Melee: fight when armed, otherwise back off.
-    sword = has_sword(counts)
-    if sword:
-        return {"reason": f"[survive] fight {worst['name']} at {worst['dist']}m",
-                "action": "attack", "args": {"entity_id": worst.get("id")}}
-    target = _away_from(pos, worst.get("pos"), 10)
-    if target:
-        return {"reason": f"[survive] flee {worst['name']} at {worst['dist']}m",
-                "action": "move_to", "args": {"pos": target, "range": 2}}
+    closest = threats(world)
+    if closest and isinstance(closest[0].get("dist"), (int, float)) \
+            and closest[0]["dist"] <= MELEE_ESCAPE_RADIUS:
+        return escape_decision(world, closest[0])
     return None
 
 
@@ -365,8 +438,12 @@ def _abstract_for_concrete(name):
     return None
 
 
-def pick_candidate(world, names, max_risk=2):
-    """Closest safe candidate whose block name is in ``names``."""
+def pick_candidate(world, names, max_risk=2, avoid_mobs=True):
+    """Closest safe candidate whose block name is in ``names``.
+
+    With ``avoid_mobs`` set, blocks sitting inside a mob's danger radius are
+    skipped so the bot walks to a quiet corner instead of into a fight.
+    """
     best = None
     for target in (world or {}).get("candidates") or []:
         if target.get("kind") != "block":
@@ -375,6 +452,8 @@ def pick_candidate(world, names, max_risk=2):
             continue
         risk = target.get("risk")
         if isinstance(risk, (int, float)) and risk > max_risk:
+            continue
+        if avoid_mobs and not block_is_safe(world, target.get("pos")):
             continue
         if best is None or target.get("score", 0) < best.get("score", 0):
             best = target
@@ -445,8 +524,12 @@ def choose_objective(world, limit=10):
         if plan is None:
             continue
         cost = tg.estimate_cost(plan)
-        scored.append({"ratio": meta["points"] / max(1, cost), "id": advancement_id,
-                       "points": meta["points"], "cost": cost, "plan": plan})
+        # A target whose only accessible material sits next to a mob is a
+        # detour, not a task: price it out of the running.
+        penalty = 40 if objective_contaminated(world, {"plan": plan}) else 0
+        scored.append({"ratio": meta["points"] / max(1, cost + penalty),
+                       "id": advancement_id, "points": meta["points"],
+                       "cost": cost, "contaminated": bool(penalty), "plan": plan})
     if not scored:
         return None
     scored.sort(key=lambda item: (-item["ratio"], item["cost"], item["id"]))
@@ -492,11 +575,14 @@ def decide(world, *, goal=None):
     if plan.get("ready"):
         wanted_action = plan.get("action")
         if wanted_action == "attack":
-            victim = next((t for t in threats(world)
-                           if isinstance(t.get("dist"), (int, float)) and t["dist"] <= 4), None)
+            # "Kill a mob" tasks are completed on a mob that is actually alone.
+            victim = loner_threat(world)
             if victim and victim.get("id") is not None:
-                return {"reason": f"{prefix}attack {victim['name']} for the award",
+                return {"reason": f"{prefix}attack a lone {victim['name']} "
+                                  f"at {victim.get('dist')}m",
                         "action": "attack", "args": {"entity_id": victim["id"]}}
+            return {"reason": f"{prefix}no lone mob yet; keep clear of the pack",
+                    "action": "wait", "args": {"seconds": 2}}
         return {"reason": f"{prefix}requirement met, waiting for the server to award it",
                 "action": "wait", "args": {"seconds": 1}}
 

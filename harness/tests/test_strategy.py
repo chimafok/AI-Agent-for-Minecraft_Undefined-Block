@@ -271,44 +271,81 @@ class ThreatModelTest(unittest.TestCase):
 
 
 class SurvivalDecisionTest(unittest.TestCase):
-    def test_creeper_triggers_retreat(self):
-        w = world(counts={"wooden_sword": 1})
-        w["entities"] = hostile_entities(("creeper", 6.0, [0, 64, -5]))
+    """Task-first policy: mobs are obstacles to route around, not a stop sign."""
+
+    ROOT = ["minecraft:story/root"]
+
+    def _world(self, counts=None, done=None):
+        return world(counts=counts, advancements=done if done is not None else self.ROOT)
+
+    def test_mob_in_melee_range_forces_escape(self):
+        w = self._world({"cobblestone": 1, "wooden_sword": 1})
+        w["entities"] = hostile_entities(("zombie", 3.0, [0, 64, 3]))
         w["status"]["pos"] = [0, 64, 0]
         d = strat.decide(w)
         self.assertEqual(d["action"], "move_to")
-        self.assertIn("creeper", d["reason"])
+        self.assertIn("escape", d["reason"])
 
-    def test_skeleton_with_sword_closes_in(self):
-        w = world(counts={"wooden_sword": 1})
-        w["entities"] = hostile_entities(("skeleton", 11.0, [0, 64, 10]))
+    def test_armed_bot_still_escapes_when_no_kill_task(self):
+        # Having a sword does not authorise picking fights during a dig task.
+        w = self._world({"cobblestone": 1, "wooden_sword": 1})
+        w["entities"] = hostile_entities(("skeleton", 4.0, [0, 64, 4]))
         w["status"]["pos"] = [0, 64, 0]
         d = strat.decide(w)
         self.assertEqual(d["action"], "move_to")
-        self.assertIn("close in", d["reason"])
 
-    def test_skeleton_unarmed_breaks_line_of_sight(self):
-        w = world()
-        w["entities"] = hostile_entities(("skeleton", 11.0, [0, 64, 10]))
+    def test_distant_mob_does_not_interrupt_task(self):
+        # No cobblestone yet, so mine_stone still needs a dig; the zombie is far.
+        w = self._world({"wooden_pickaxe": 1})
+        w["entities"] = hostile_entities(("zombie", 20.0, [0, 64, 20]))
+        w["candidates"] = [{"kind": "block", "name": "stone", "pos": [1, 64, 0],
+                            "distance": 1.0, "score": 1.0, "risk": 0,
+                            "dig": {"pos": [1, 64, 0], "collect": True}}]
+        d = strat.decide(w)
+        self.assertEqual(d["action"], "dig")
+
+    def test_target_next_to_a_mob_is_skipped(self):
+        # The only stone sits inside the zombie's danger radius: the bot should
+        # not walk into it and should ask for a different search area instead.
+        w = self._world({"wooden_pickaxe": 1})
+        w["entities"] = hostile_entities(("zombie", 6.0, [5, 64, 0]))
+        w["candidates"] = [{"kind": "block", "name": "stone", "pos": [5, 64, 0],
+                            "distance": 5.0, "score": 5.0, "risk": 0,
+                            "dig": {"pos": [5, 64, 0], "collect": True}}]
         w["status"]["pos"] = [0, 64, 0]
         d = strat.decide(w)
-        self.assertEqual(d["action"], "move_to")
-        self.assertIn("line of sight", d["reason"])
+        self.assertNotEqual(d["action"], "dig")
 
-    def test_zombie_with_sword_is_attacked(self):
-        w = world(counts={"stone_sword": 1})
-        w["entities"] = hostile_entities(("zombie", 3.0))
+    def test_contaminated_objective_is_penalised(self):
+        w = self._world({"wooden_pickaxe": 1})
+        w["entities"] = hostile_entities(("zombie", 4.0, [1, 64, 0]))
+        w["candidates"] = [{"kind": "block", "name": "stone", "pos": [1, 64, 0],
+                            "distance": 1.0, "score": 1.0, "risk": 0,
+                            "dig": {"pos": [1, 64, 0], "collect": True}}]
+        w["status"]["pos"] = [0, 64, 0]
+        objective = strat.choose_objective(w)
+        self.assertTrue(objective["contaminated"])
+
+    def test_kill_task_targets_a_loner(self):
+        w = world(counts={"wooden_sword": 1},
+                  advancements=self.ROOT + ["minecraft:adventure/root"])
+        w["entities"] = hostile_entities(("zombie", 8.0, [0, 64, 8]),
+                                         ("skeleton", 9.0, [0, 64, 9]),
+                                         ("creeper", 30.0, [30, 64, 0]))
+        w["status"]["pos"] = [0, 64, 0]
         d = strat.decide(w)
         self.assertEqual(d["action"], "attack")
-        self.assertEqual(d["args"]["entity_id"], 1)
+        # the creeper is the only mob with no neighbour
+        self.assertEqual(d["args"]["entity_id"], 3)
 
-    def test_survival_beats_crafting(self):
-        # A ready craft is available, but a creeper outranks it.
-        w = world(counts={"oak_planks": 4, "wooden_sword": 1})
-        w["entities"] = hostile_entities(("creeper", 5.0, [0, 64, -5]))
+    def test_kill_task_waits_when_every_mob_has_backup(self):
+        w = world(counts={"wooden_sword": 1},
+                  advancements=self.ROOT + ["minecraft:adventure/root"])
+        w["entities"] = hostile_entities(("zombie", 8.0, [0, 64, 8]),
+                                         ("skeleton", 9.0, [0, 64, 9]))
         w["status"]["pos"] = [0, 64, 0]
         d = strat.decide(w)
-        self.assertNotEqual(d["action"], "craft")
+        self.assertEqual(d["action"], "wait")
 
     def test_no_threat_means_no_survival_branch(self):
         self.assertIsNone(strat.survival_decision(world(counts={"oak_planks": 4})))
