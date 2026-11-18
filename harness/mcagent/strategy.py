@@ -1475,15 +1475,40 @@ def pillar_decision(world):
 
 
 def path_failed(world):
-    """True when navigation failed, however the runtime reported it.
-
-    Two signals mean the same thing: an explicit failure code, or a move that
-    reported success but left the bot in the same cell (the pathfinder silently
-    stalled).  Being trapped is just "navigation keeps failing", so this single
-    predicate drives the dig-out logic.
-    """
+    """True when the last navigation attempt failed, however it was reported."""
     return (_last_error_code(world) in TRAPPED_CODES
             or _stuck_moves(world))
+
+
+def is_trapped(world):
+    """True only when navigation *keeps* failing.
+
+    Being trapped implies failed navigation, but failed navigation does not
+    imply being trapped: a target can simply be far, the path complex, or the
+    chunk briefly unloaded.  One failed move is a retry; several in a row is a
+    trap.  ``_stuck_moves`` already fires on the second identical no-progress
+    move, so repeating that signal is what promotes failure to trapped.
+    """
+    # Count consecutive move failures across the recent history (an explicit
+    # error code and a silent no-progress move both count).
+    streak = 0
+    for entry in recent_actions(world):
+        if entry.get("action") != "move_to":
+            break
+        result = _entry_result(entry)
+        error = entry.get("error") or {}
+        if error.get("code") in TRAPPED_CODES:
+            streak += 1
+        elif isinstance(result, dict) and isinstance(result.get("pos"), list):
+            home = _pos(world)
+            if home is not None and _distance(
+                    [math.floor(v) for v in result["pos"]], home) < 1:
+                streak += 1
+            else:
+                break
+        else:
+            break
+    return streak >= 3
 
 
 def last_move_target(world):
@@ -1591,17 +1616,18 @@ def decide(world, *, goal=None, goal_item=None):
     # concept, whether the cause is a wall, a drop or a corridor the pathfinder
     # refuses.  The response is the same -- dig toward where we were going.
     if path_failed(world):
-        # First, break toward where we were going: in a corridor that simply
-        # extends the tunnel, instead of tearing up its ceiling.
+        if not is_trapped(world):
+            # A single failed move is not a trap: give the pathfinder another
+            # go after a fresh observation.
+            return {"reason": "path failed once; re-observe and retry",
+                    "action": "wait", "args": {"seconds": 1}}
         goal = last_move_target(world) or _pos(world)
         tunnel = approach_dig(world, goal)
         if tunnel is not None:
             tunnel["reason"] = "[trapped] " + tunnel["reason"]
             return tunnel
         if path_ahead_open(world, goal):
-            # Nothing to break toward the goal: the corridor is fine, the
-            # pathfinder just stalled.  Do not tear up our own mine over it.
-            return {"reason": "path stalled but the way ahead is open; re-observe",
+            return {"reason": "trapped but the way ahead is open; re-observe",
                     "action": "wait", "args": {"seconds": 1}}
         escape = unstick_decision(world)
         if escape is not None:
