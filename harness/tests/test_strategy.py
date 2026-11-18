@@ -411,12 +411,28 @@ class DescendTest(unittest.TestCase):
         self.assertEqual(d["action"], "dig")
         self.assertEqual(d["args"]["pos"], [10, 69, 10])
 
-    def test_computes_the_floor_when_it_was_not_observed(self):
+    def test_steps_down_when_a_floor_is_visible_below(self):
         w = world()
         w["status"]["pos"] = [10, 70, 10]
+        # Solid floor three blocks down: a cave mouth that is safe to enter.
+        w["blocks"] = [{"name": "stone", "pos": [10, 68, 10]}]
+        d = strat.descend_decision(w, target_y=52)
+        self.assertEqual(d["action"], "move_to")
+        self.assertEqual(d["args"]["pos"], [10, 68, 10])
+
+    def test_tunnels_sideways_when_down_is_a_drop(self):
+        w = world()
+        w["status"]["pos"] = [10, 70, 10]
+        # Nothing below within three blocks, but a wall to the east.
+        w["blocks"] = [{"name": "stone", "pos": [11, 70, 10]}]
         d = strat.descend_decision(w, target_y=52)
         self.assertEqual(d["action"], "dig")
-        self.assertEqual(d["args"]["pos"], [10, 69, 10])
+        self.assertEqual(d["args"]["pos"], [11, 70, 10])
+
+    def test_refuses_to_dig_blind(self):
+        w = world()
+        w["status"]["pos"] = [10, 70, 10]
+        self.assertIsNone(strat.descend_decision(w, target_y=52))
 
     def test_stops_at_target_depth(self):
         w = world()

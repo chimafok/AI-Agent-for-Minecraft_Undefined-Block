@@ -193,6 +193,19 @@ def threats(world):
     if isinstance(single, dict):
         add(single, "status")
 
+    # Lava is not a mob, but walking into it has the same cost, so it shares
+    # the avoidance machinery (class "hazard").
+    home = _pos(world)
+    for block in (world or {}).get("blocks") or []:
+        name = block.get("name")
+        if name not in DANGER_BLOCKS:
+            continue
+        pos = block.get("pos")
+        if not (isinstance(pos, list) and len(pos) == 3):
+            continue
+        found.append({"name": name, "class": "hazard",
+                      "dist": _distance(home, pos) if home is not None else None,
+                      "id": None, "pos": pos, "source": "blocks"})
     found.sort(key=lambda t: t["dist"] if isinstance(t["dist"], (int, float)) else 999)
     return found
 
@@ -1049,6 +1062,36 @@ def gather_decision(world, target):
     return None
 
 
+SIDE_OFFSETS = ((1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1))
+
+
+def floor_below(world, depth=3):
+    """Depth of the first observed solid floor underfoot (1..depth), or None."""
+    pos = _pos(world)
+    if pos is None:
+        return None
+    for drop in range(1, depth + 1):
+        block = _block_at(world, [float(pos[0]), float(pos[1] - drop),
+                                  float(pos[2])])
+        if block is not None and block.get("name") not in DANGER_BLOCKS:
+            return drop
+    return None
+
+
+def lateral_dig_decision(world):
+    """Tunnel sideways when straight down is unsafe (a cave or a drop)."""
+    pos = _pos(world)
+    if pos is None:
+        return None
+    for offset in SIDE_OFFSETS:
+        block = _neighbor_block(world, offset)
+        if block is not None and block.get("name") not in DANGER_BLOCKS:
+            return {"reason": f"no safe floor; tunnel through {block.get('name')}",
+                    "action": "dig",
+                    "args": {"pos": [int(v) for v in block["pos"]], "collect": True}}
+    return None
+
+
 def descend_decision(world, target_y=52):
     """One step of a staircase descent, or None when already deep enough.
 
@@ -1068,10 +1111,15 @@ def descend_decision(world, target_y=52):
                           f"{block.get('name')} below",
                 "action": "dig",
                 "args": {"pos": [int(v) for v in block["pos"]], "collect": True}}
-    # Unobserved floor: compute it; the planner proves it with get_block.
-    return {"reason": f"descend toward y={target_y}, dig {pos[1] - 1} below",
-            "action": "dig",
-            "args": {"pos": [pos[0], pos[1] - 1, pos[2]], "collect": True}}
+    # No observed floor: a cave mouth or a drop.  Step down only when a solid
+    # floor is within a short fall; otherwise tunnel sideways, never straight
+    # into the dark.
+    floor = floor_below(world, depth=3)
+    if floor is not None:
+        return {"reason": f"cave mouth, floor {floor} down; step down carefully",
+                "action": "move_to",
+                "args": {"pos": [pos[0], pos[1] - floor, pos[2]], "range": 1}}
+    return lateral_dig_decision(world)
 
 
 # The scoring table prices every achievement alike.  Story progress is worth
