@@ -26,6 +26,9 @@ FOOD_ITEMS = (
 )
 
 # Candidate names we treat as diggable for a recipe input.
+# Island materials can sit beyond the old 32-block search window.
+SEARCH_RADIUS = 64
+
 GATHER_BLOCKS = {
     "log": tuple(p + "_log" for p in tg.WOOD_PREFIXES),
     "cobblestone": ("stone", "cobblestone", "andesite", "granite", "diorite"),
@@ -219,7 +222,7 @@ def decide(world, *, goal=None):
         # Nothing observed for this material: ask the perception layer.
         return {"reason": f"need {concrete}; search for it",
                 "action": "find_blocks",
-                "args": {"types": list(names), "radius": 32, "limit": 8}}
+                "args": {"types": list(names), "radius": SEARCH_RADIUS, "limit": 12}}
 
     # 4) Nothing routine fits; let the model choose.
     return None
