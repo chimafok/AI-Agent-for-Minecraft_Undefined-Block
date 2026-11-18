@@ -17,7 +17,7 @@ outcome = runner.run()
 ```
 
 `Runner(api, planner, ...)` 接受现有 Client 和 Planner。直接传入真实 Client 时，调用方负责登录、就绪检查和下线。
-两个命令行入口会管理同一电脑上的角色锁及真实连接，退出时尝试断开并注销。
+两个真实命令行入口管理本机角色锁及连接，确认目标达成、总预算耗尽或收到 Ctrl+C 时尝试断开并注销。
 
 | `Runner` 参数 | 默认值 | 用途 |
 | --- | --- | --- |
@@ -26,13 +26,14 @@ outcome = runner.run()
 | `log_file`, `live` | 仓库下的 `test/trajectory.jsonl`、`False` | 追加 JSONL，并可在终端显示进度。 |
 | `block_types` | `None` | 透传给 A 的本轮方块查询过滤条件。 |
 | `executor`, `clock`, `sleep` | 内建执行器、单调时钟、标准等待 | 允许注入执行器和时钟，供离线测试或集成。 |
-| `recovery_max_attempts`, `recovery_max_seconds` | `3`、`30` | 同一错误与动作方案的恢复额度。尝试次数也用于会话恢复窗口。 |
+| `recovery_max_attempts`, `recovery_max_seconds` | `3`、`30` | 同一错误与动作方案的有限恢复额度。线上耗尽该额度后进入重新规划或会话恢复。 |
 | `max_failures`, `survival_recovery` | `8`、`True` | 连续失败保护和本地生存恢复开关。线上明确可重新规划的动作失败走下一轮预算。 |
-| `keep_connected` | `False` | 启用有界会话恢复和按总预算重试规划。真实命令行入口默认启用。 |
-| `session_poll_seconds`, `session_wait_seconds` | `5`、`30` | 会话恢复检查间隔与时间上限。 |
+| `keep_connected` | `False` | 按总预算恢复会话和重试规划。真实命令行入口启用。 |
+| `session_poll_seconds`, `session_wait_seconds` | `5`、`30` | 会话检查间隔与补血/撤退重试间隔。 |
 
-`run()` 返回结果字符串。`complete` 表示观察证实达到目标。`step_budget`、`time_budget`、
-`session_recovery_exhausted`、`pending_action_unresolved` 等表示任务结束且未确认完成。
+`run(deadline=None)` 返回结果字符串。`complete` 表示观察证实达到目标。启用 `keep_connected` 时，
+`step_budget`、`time_budget` 表示总预算耗尽。可通过 `deadline` 传入同一单调时钟上的绝对截止时间，
+使调用方的启动阶段也计入任务时间。Ctrl+C 记录 `interrupted` 并向调用方传递 `KeyboardInterrupt`。
 一次 `Runner` 实例保存一场任务的步数、事件游标和近期结果，开启另一场任务时创建新实例。
 注入测试时钟时，`Runner`、`Executor` 和 `RuntimePlanner` 需要使用同一单调时钟基准。
 
@@ -80,11 +81,11 @@ outcome = runner.run()
 | `--llm` | 无此参数，真实模式使用配置中的模型。 | 与 `--live` 一起启用模型。仅 `--live` 使用固定工作台技能。 |
 | `--goal-item` / `--goal-count` | 默认 `crafting_table` / `1`，支持石镐等其他目标。 | 固定验收新增工作台，目标为初始数量加一。 |
 | `--planning-mode` | 默认 `llm`，逐轮规划。工作台目标可显式选择 `hybrid`。 | 启用模型时默认 `llm`，可显式选择 `hybrid`。 |
-| `--max-steps` / `--max-seconds` | 默认 `60` / `900`。 | 默认 `12` / `120`。 |
-| `--ready-timeout` | 默认 `45` 秒。 | 入口使用 `30` 秒。 |
+| `--max-steps` / `--max-seconds` | 默认 `60` / `900`，线上总时间包括启动和恢复。 | 默认 `12` / `120`，线上时间范围同左。 |
+| `--ready-timeout` | 单轮启动就绪等待，默认 `45` 秒。 | 每轮 `30` 秒。 |
 | `--model-timeout` | 默认沿用模型客户端超时并受剩余时间约束。 | 模型模式同左。 |
-| `--session-wait-seconds` | 默认 `30` 秒，适用于游戏状态恢复。 | 同左。 |
-| `--stop-on-incomplete` | 短测模式，跳过有界会话恢复。 | 同左。 |
+| `--session-wait-seconds` | 补血或撤退重试间隔，默认 `30` 秒。 | 同左。 |
+| `--stop-on-incomplete` | 仅兼容旧命令。 | 同左。 |
 
 通用 Runner 会把精简 Observation 交给现有 Planner。该视图可包含角色用户名、玩家实体信息和聊天事件。
 `member_c_demo --live --llm` 经过工作台专用过滤，只发送该验收需要的摘要。
@@ -100,7 +101,8 @@ outcome = runner.run()
 | `recovery` / `reconciliation` | `recovery.action` / `recovery.reason` 或原动作的核验结果。`action_attempt_exhausted` 和 `target_attempt_exhausted` 指单个方案用尽恢复额度。 |
 | `planning_interrupted` / `planning_wait` | 旧决策已作废，或正在等待旧请求退出。 |
 | `emergency` / `lifecycle` / `survival_recovery` | 紧急原因、新生命状态同步和生存恢复结果。 |
-| `session_paused` / `session_wait` / `session_resumed` | 游戏状态恢复窗口、检查结果和继续执行。 |
+| `session_paused` / `session_wait` / `session_resumed` | 进入会话恢复、检查结果和继续执行，恢复检查记录任务剩余时间。 |
+| `session_access` | `why` 为触发原因，`result` 为 `connect` 或 `login`，失败时附 `error.code`。 |
 | `complete` / `stop` | 任务已满足目标或停止。`stop.scope=actions` 停止普通动作，`scope=session` 结束会话。使用 `why` 和可选 `cause` 定位原因。 |
 
 判断石镐验收时，按同一个 `run_id` 找 `type=complete` 和 `goal_item=stone_pickaxe`，并检查末次
