@@ -59,10 +59,54 @@ def _placed(world, name, max_distance=64):
     return False
 
 
-def quick_action(world):
+def chain_steps(goal_item):
+    """Abstract steps the chain to ``goal_item`` actually needs, or None.
+
+    ``None`` means "no constraint": the caller did not pin a goal, so any
+    obviously useful step is allowed.
+    """
+    if not goal_item:
+        return None
+    plan = tg.plan_materials(goal_item, 1, {})
+    if not plan:
+        return None
+    steps = set()
+    for craft in plan.get("craft") or []:
+        for key in ("abstract", "item"):
+            if craft.get(key):
+                steps.add(craft[key])
+    gather = plan.get("gather") or {}
+    if isinstance(gather, dict):
+        steps.update(gather)
+    # plan_materials expands to raw materials and leaves the *tools* in
+    # `blocked`; the route prefix gives us those prerequisites explicitly
+    # (wooden pick -> stone pick before any ore is diggable).
+    for item in tg.TASK_ROUTE:
+        if item in steps:
+            break
+        steps.add(item)
+    for item in plan.get("blocked") or []:
+        if isinstance(item, str):
+            steps.add(item)
+    # Tools have their own inputs (sticks, planks); include one level of those
+    # so the quick path can craft them instead of falling through every time.
+    for tool in tuple(steps):
+        recipe = tg.RECIPES.get(tool) or {}
+        for ingredient in (recipe.get("inputs") or {}):
+            steps.add(ingredient)
+    return steps
+
+
+def _allows(allowed, *names):
+    """True when this step is part of the pinned chain (or unpinned)."""
+    return allowed is None or any(name in allowed for name in names)
+
+
+def quick_action(world, goal_item=None):
     """One obvious next step, or None to let the full strategy decide."""
     world = world or {}
     counts = _counts(world)
+    allowed = chain_steps(goal_item)
 
     # Everything on the route is already in the bag: there is no quick step to
     # take, and pushing another craft here would fight the main strategy.
@@ -73,7 +117,7 @@ def quick_action(world):
     log_name, logs = _first(counts, LOG_NAMES)
     total_planks = sum(counts.get(name, 0) for name in PLANK_NAMES)
     total_logs = sum(counts.get(name, 0) for name in LOG_NAMES)
-    if logs and total_planks < 4:
+    if logs and total_planks < 4 and _allows(allowed, "planks"):
         wood = log_name[:-len("_log")]
         return {"reason": "quick: turn logs into planks",
                 "action": "craft", "args": {"item": wood + "_planks", "count": 4}}
@@ -81,12 +125,13 @@ def quick_action(world):
     # --- planks -> table ------------------------------------------------
     table_item = counts.get("crafting_table", 0)
     table_placed = _placed(world, "crafting_table")
-    if total_planks >= 4 and not table_item and not table_placed:
+    if (total_planks >= 4 and not table_item and not table_placed
+            and _allows(allowed, "crafting_table")):
         return {"reason": "quick: craft a crafting table",
                 "action": "craft", "args": {"item": "crafting_table", "count": 1}}
 
     # --- table in the bag but not on the ground -------------------------
-    if table_item and not table_placed:
+    if table_item and not table_placed and _allows(allowed, "crafting_table"):
         return {"reason": "quick: place the carrying crafting table",
                 "action": "place", "args": {"item": "crafting_table"}}
 
@@ -94,12 +139,13 @@ def quick_action(world):
     # Only while a wooden tier is still the best we have.
     has_any_pick = any(counts.get(tool) for tool in
                        ("wooden_pickaxe", "stone_pickaxe", "iron_pickaxe", "diamond_pickaxe"))
-    if total_planks >= 2 and counts.get("stick", 0) < 2 and not has_any_pick:
+    if (total_planks >= 2 and counts.get("stick", 0) < 2 and not has_any_pick
+            and _allows(allowed, "stick")):
         return {"reason": "quick: craft sticks",
                 "action": "craft", "args": {"item": "stick", "count": 4}}
 
     # --- wooden pickaxe -------------------------------------------------
-    if (not has_any_pick and table_placed
+    if (_allows(allowed, "wooden_pickaxe") and not has_any_pick and table_placed
             and total_planks >= 3 and counts.get("stick", 0) >= 2):
         return {"reason": "quick: craft the wooden pickaxe",
                 "action": "craft", "args": {"item": "wooden_pickaxe", "count": 1}}
@@ -107,13 +153,15 @@ def quick_action(world):
     # --- stone pickaxe --------------------------------------------------
     has_stone_or_better = any(counts.get(tool) for tool in
                               ("stone_pickaxe", "iron_pickaxe", "diamond_pickaxe"))
-    if (counts.get("wooden_pickaxe") and not has_stone_or_better
+    if (_allows(allowed, "stone_pickaxe") and counts.get("wooden_pickaxe")
+            and not has_stone_or_better
             and counts.get("cobblestone", 0) >= 3 and table_placed):
         return {"reason": "quick: craft the stone pickaxe",
                 "action": "craft", "args": {"item": "stone_pickaxe", "count": 1}}
 
     # --- furnace --------------------------------------------------------
-    if (counts.get("stone_pickaxe") and not counts.get("furnace")
+    if (_allows(allowed, "furnace") and counts.get("stone_pickaxe")
+            and not counts.get("furnace")
             and counts.get("cobblestone", 0) >= 8 and table_placed):
         return {"reason": "quick: craft the furnace",
                 "action": "craft", "args": {"item": "furnace", "count": 1}}

@@ -1,4 +1,4 @@
-"""Member B: goal selection, task scoring and strategy switching.
+﻿"""Member B: goal selection, task scoring and strategy switching.
 
 This is the "what should I do now" layer.  It consumes the observation that
 member A produces (``world.candidates`` and ``world.entities`` included) and
@@ -1198,7 +1198,7 @@ def decide(world, *, goal=None, goal_item=None):
 
     # Known-good next steps run first; anything unusual falls through to the
     # full plan derivation below.
-    quick = quick_actions.quick_action(world)
+    quick = quick_actions.quick_action(world, goal_item=goal_item)
     if quick is not None:
         return quick
 
