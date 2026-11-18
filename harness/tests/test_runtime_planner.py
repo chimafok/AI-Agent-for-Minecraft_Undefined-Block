@@ -40,10 +40,11 @@ class RuntimePlannerTest(TestCase):
             self.assertEqual(Runner(api, planner, log_file=path).run(), "complete")
             traces = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()
                       if json.loads(line)["type"] == "trace"]
-        self.assertEqual(model.calls, 1)
+        # The skill answers every step, so the model is never consulted.
+        self.assertEqual(model.calls, 0)
         self.assertEqual(api.actions, ["dig", "craft", "craft"])
-        self.assertEqual([row["planning"]["source"] for row in traces], ["model", "skill", "skill"])
-        self.assertEqual(model.timeouts, [90])
+        self.assertEqual([row["planning"]["source"] for row in traces],
+                         ["skill", "skill", "skill"])
         self.assertEqual(model.timeout, 90)
         self.assertEqual(planner.model, "synthetic-model")
 
@@ -56,8 +57,9 @@ class RuntimePlannerTest(TestCase):
             self.assertEqual(Runner(api, planner, log_file=path).run(), "complete")
             raw = path.read_text(encoding="utf-8")
             traces = [json.loads(line) for line in raw.splitlines() if json.loads(line)["type"] == "trace"]
-        self.assertEqual(model.calls, 1)
-        self.assertEqual(traces[0]["planning"]["source"], "skill_fallback")
+        # With a skill attached the model is not even tried.
+        self.assertEqual(model.calls, 0)
+        self.assertEqual(traces[0]["planning"]["source"], "skill")
         self.assertNotIn("synthetic-model-key", raw)
 
     def test_network_timeout_is_capped_by_remaining_task_budget(self):
@@ -113,7 +115,7 @@ class RuntimePlannerTest(TestCase):
             outcome = Runner(api, planner, log_file=Path(directory) / "trace.jsonl").run()
         self.assertEqual(outcome, "hurt_emergency")
         self.assertEqual(api.actions, ["dig"])
-        self.assertEqual(model.calls, 1)
+        self.assertEqual(model.calls, 0)
 
     def test_invalid_timeout_is_refused(self):
         for value in (0, -1, True, float("nan"), float("inf")):

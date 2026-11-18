@@ -77,8 +77,15 @@ class RuntimePlanner:
         started = self.clock()
         self.last_info = {"source": "skill", "elapsed_ms": 0, "model_calls": self.model_calls}
         try:
-            if self.skill is not None and self.model_calls:
-                return self.skill.decide(observation)
+            if self.skill is not None:
+                # The deterministic skill answers first: it reads the current
+                # observation directly, so its coordinates are always grounded
+                # and it costs microseconds.  The model is consulted only when
+                # the skill explicitly cannot answer.
+                try:
+                    return self.skill.decide(observation)
+                except (RuntimeError, ValueError, KeyError):
+                    pass
             remaining = self.deadline - self.clock() if self.deadline is not None else float("inf")
             if remaining <= 0:
                 raise RuntimeError("模型调用前任务时间预算已耗尽")
