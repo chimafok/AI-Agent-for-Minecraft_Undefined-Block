@@ -392,6 +392,10 @@ ADVANCEMENT_PLANS = {
     "minecraft:husbandry/breed_an_animal": {"items": {"wheat": 2}, "action": "use_item"},
     "minecraft:husbandry/root": {"items": {"wheat": 2}, "action": "use_item"},
     "minecraft:story/lava_bucket": {"items": {"bucket": 1}, "action": "use_item"},
+    # Reviewed candidates from tools/generate_side_plans.py.  Most proposals
+    # were wrong (wheat for planting, attack for avoiding vibrations, a table
+    # for the crafter achievement), so only verified ones are kept.
+    "minecraft:husbandry/tame_an_animal": {"items": {"bone": 1}, "action": "use_item"},
 }
 
 # Recipes that need the server's furnace window rather than `craft`.
