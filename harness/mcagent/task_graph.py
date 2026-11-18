@@ -37,6 +37,19 @@ RECIPES = {
     "stone_axe": {"inputs": {"cobblestone": 3, "stick": 2}, "output": 1, "station": "crafting_table"},
     "stone_sword": {"inputs": {"cobblestone": 2, "stick": 1}, "output": 1, "station": "crafting_table"},
     "stone_shovel": {"inputs": {"cobblestone": 1, "stick": 2}, "output": 1, "station": "crafting_table"},
+    "iron_pickaxe": {"inputs": {"iron_ingot": 3, "stick": 2}, "output": 1, "station": "crafting_table"},
+    "iron_sword": {"inputs": {"iron_ingot": 2, "stick": 1}, "output": 1, "station": "crafting_table"},
+    "diamond_pickaxe": {"inputs": {"diamond": 3, "stick": 2}, "output": 1, "station": "crafting_table"},
+    "diamond_sword": {"inputs": {"diamond": 2, "stick": 1}, "output": 1, "station": "crafting_table"},
+    "iron_chestplate": {"inputs": {"iron_ingot": 8}, "output": 1, "station": "crafting_table"},
+    "iron_helmet": {"inputs": {"iron_ingot": 5}, "output": 1, "station": "crafting_table"},
+    "iron_leggings": {"inputs": {"iron_ingot": 7}, "output": 1, "station": "crafting_table"},
+    "iron_boots": {"inputs": {"iron_ingot": 4}, "output": 1, "station": "crafting_table"},
+    # Smelting happens in a furnace window, not the crafting grid.
+    "iron_ingot": {"inputs": {"iron_ore": 1, "coal": 1}, "output": 1,
+                   "station": "furnace", "kind": "smelt"},
+    "gold_ingot": {"inputs": {"gold_ore": 1, "coal": 1}, "output": 1,
+                   "station": "furnace", "kind": "smelt"},
     "furnace": {"inputs": {"cobblestone": 8}, "output": 1, "station": "crafting_table"},
     "chest": {"inputs": {"planks": 8}, "output": 1, "station": "crafting_table"},
     "torch": {"inputs": {"stick": 1, "coal": 1}, "output": 4, "station": None},
@@ -56,13 +69,46 @@ TASK_ROUTE = (
     "torch",
 )
 
-# Tools that can harvest each gathered material (informational, not enforced).
+# Tools that can harvest each gathered material.  Missing entries light up as
+# `blocked`, which is how "dig diamonds needs an iron pickaxe" turns into
+# "build an iron pickaxe first".
 TOOL_FOR_GATHER = {
     "cobblestone": "wooden_pickaxe",
     "coal": "wooden_pickaxe",
     "stone": "wooden_pickaxe",
+    "lapis_ore": "stone_pickaxe",
     "iron_ore": "stone_pickaxe",
+    "copper_ore": "stone_pickaxe",
+    "diamond_ore": "iron_pickaxe",
+    "diamond": "iron_pickaxe",
+    "redstone": "iron_pickaxe",
+    "emerald": "iron_pickaxe",
+    "lapis": "stone_pickaxe",
+    "gold_ore": "iron_pickaxe",
+    "redstone_ore": "iron_pickaxe",
+    "emerald_ore": "iron_pickaxe",
+    "ancient_debris": "diamond_pickaxe",
+    "obsidian": "diamond_pickaxe",
     "sand": None,
+    "gravel": None,
+    "log": None,
+}
+
+GATHER_BLOCKS = {
+    "log": tuple(p + "_log" for p in WOOD_PREFIXES),
+    "cobblestone": ("stone", "andesite", "granite", "diorite"),
+    "coal": ("coal_ore", "deepslate_coal_ore"),
+    "iron_ore": ("iron_ore", "deepslate_iron_ore"),
+    "diamond_ore": ("diamond_ore", "deepslate_diamond_ore"),
+    "gold_ore": ("gold_ore", "deepslate_gold_ore"),
+    "redstone_ore": ("redstone_ore", "deepslate_redstone_ore"),
+    "lapis_ore": ("lapis_ore", "deepslate_lapis_ore"),
+    "emerald_ore": ("emerald_ore", "deepslate_emerald_ore"),
+    "stone": ("stone", "andesite", "granite", "diorite"),
+    "diamond": ("diamond_ore", "deepslate_diamond_ore"),
+    "redstone": ("redstone_ore", "deepslate_redstone_ore"),
+    "lapis": ("lapis_ore", "deepslate_lapis_ore"),
+    "emerald": ("emerald_ore", "deepslate_emerald_ore"),
 }
 
 PICKAXES = ("wooden_pickaxe", "stone_pickaxe", "iron_pickaxe",
@@ -125,12 +171,24 @@ def craft_batches(item, need):
     return math.ceil(need / recipe["output"])
 
 
+PICKAXE_TIERS = ("wooden_pickaxe", "stone_pickaxe", "iron_pickaxe",
+                 "golden_pickaxe", "diamond_pickaxe", "netherite_pickaxe")
+PICKAXES = PICKAXE_TIERS
+
+
 def has_tool(counts, tool):
-    """True when the inventory (or a better tier) satisfies the tool requirement."""
+    """True when the inventory satisfies the tool requirement.
+
+    Pickaxes are compared by tier: owning a wooden pickaxe does not open
+    diamond ore, it only satisfies the wooden tier.
+    """
     if not tool:
         return True
-    if tool in PICKAXES:
-        return any(int(counts.get(p, 0) or 0) > 0 for p in PICKAXES)
+    if tool in PICKAXE_TIERS:
+        required = PICKAXE_TIERS.index(tool)
+        owned = [PICKAXE_TIERS.index(p) for p in PICKAXE_TIERS
+                 if int(counts.get(p, 0) or 0) > 0]
+        return bool(owned) and max(owned) >= required
     return int(counts.get(tool, 0) or 0) > 0
 
 
@@ -205,7 +263,9 @@ def plan_materials(goal, need=1, counts=None, wood=None):
         craft_name = concrete_name(item, wood)
         if not any(c["item"] == craft_name for c in crafts):
             crafts.append({"item": craft_name, "count": produced,
-                           "abstract": item, "batches": batches})
+                           "abstract": item, "batches": batches,
+                           "kind": recipe.get("kind", "craft"),
+                           "station": station})
         # The crafted units stay available for later siblings in this plan.
         remaining[craft_name] = int(remaining.get(craft_name, 0) or 0) + produced
 
@@ -268,9 +328,10 @@ def describe_plan(plan):
 ADVANCEMENT_PLANS = {
     "minecraft:story/mine_stone": {"items": {"cobblestone": 1}},
     "minecraft:story/upgrade_tools": {"items": {"stone_pickaxe": 1}},
-    "minecraft:story/iron_tools": {"items": {"iron_pickaxe": 1}},
     "minecraft:story/smelt_iron": {"items": {"iron_ingot": 1}, "furnace": True},
+    "minecraft:story/iron_tools": {"items": {"iron_pickaxe": 1}, "furnace": True},
     "minecraft:story/obtain_armor": {"items": {"iron_chestplate": 1}, "furnace": True},
+    "minecraft:story/mine_diamond": {"items": {"diamond": 1}, "furnace": True},
     "minecraft:adventure/kill_a_mob": {"items": {"wooden_sword": 1}, "action": "attack"},
     "minecraft:adventure/root": {"items": {}},
 }
@@ -327,20 +388,29 @@ def plan_for_advancement(advancement_id, counts=None, plans=None):
     return plan
 
 
-def estimate_cost(plan):
-    """Rough action count a plan still needs; used for value/cost ranking.
+def estimate_cost(plan, counts=None, _depth=0):
+    """Total action count a plan needs, prerequisites included.
 
-    A blocked entry is expensive on purpose: it means another whole tool chain
-    has to be built first, so a cheap five-point goal should not outrank a goal
-    that is already one dig away.
+    A goal that is "one dig away" but needs an iron pickaxe is not cheap: the
+    pickaxe chain is recursively priced in, which is why digging diamonds does
+    not outrank mining stone early on.  ``_depth`` stops tool cycles from
+    recursing forever.
     """
     if not plan:
         return 0
     if plan.get("ready"):
         return 1
     crafts = sum(int(c.get("batches", 1)) for c in plan.get("craft", []))
+    smelts = sum(1 for c in plan.get("craft", []) if c.get("kind") == "smelt")
     gathers = sum(int(v or 0) for v in plan.get("gather", {}).values())
-    blockers = len(plan.get("blocked") or [])
-    # Each gathered block costs a dig plus a pickup walk; every missing tool is
-    # its own small chain.
-    return crafts + gathers * 2 + blockers * 6 + 1
+    cost = crafts + smelts * 3 + gathers * 2 + 1
+    blocked = plan.get("blocked") or []
+    if _depth >= 3:
+        return cost + len(blocked) * 6
+    for tool in blocked:
+        if tool in SMELTING:
+            sub = plan_for_advancement("minecraft:story/smelt_iron", counts or {})
+        else:
+            sub = plan_materials(tool, 1, counts or {})
+        cost += estimate_cost(sub, counts, _depth + 1) if sub else 6
+    return cost

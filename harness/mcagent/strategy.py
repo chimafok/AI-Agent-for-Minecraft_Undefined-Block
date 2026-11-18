@@ -218,8 +218,15 @@ def immediate_threat(world):
 #   * mob in melee range            -> run
 #   * the task IS "kill a mob"      -> pick a loner and fight it
 TARGET_DANGER_RADIUS = 10   # a target this close to a mob is contaminated
-MELEE_ESCAPE_RADIUS = 5     # below this we drop the task and run
+FLEE_TRIGGER_RADIUS = 10    # any hostile this close and we break contact
+FLEE_SAFE_RADIUS = 16       # distance that counts as "got away"
+FLEE_MAX_RADIUS = 32        # keep going this far before hiding
 LONER_RADIUS = 12           # a mob counts as alone when no other is this close
+
+FOOD_BLOCKS = ("hay_block", "sweet_berry_bush", "carrots", "potatoes", "wheat", "melon")
+FOOD_ANIMALS = ("cow", "pig", "chicken", "sheep", "rabbit")
+SHELTER_BLOCKS = ("dirt", "cobblestone", "cobbled_deepslate", "oak_planks",
+                  "birch_planks", "sand", "gravel")
 
 
 def _distance(a, b):
@@ -292,6 +299,55 @@ def loner_threat(world, max_distance=32):
     return None
 
 
+def kill_judgement_needed(world, max_distance=32):
+    """True when the hard rule cannot decide and the model should weigh in.
+
+    The deterministic rule only authorises a fight against exactly one melee mob
+    inside 32 blocks.  Three situations stay ambiguous, and the model is free of
+    the token budget, so hand them over instead of guessing:
+      * exactly one mob, but it is ranged or explosive,
+      * two or three mobs, none of them close,
+      * a mob whose type we could not identify.
+    """
+    found = [t for t in threat_points(world)
+             if isinstance(t.get("dist"), (int, float)) and t["dist"] <= max_distance]
+    if not found:
+        return False
+    if len(found) == 1:
+        only = found[0]
+        if only.get("class") not in ("melee",):
+            return True
+        if only.get("class") == "melee" and only.get("id") is None:
+            return True
+    if 2 <= len(found) <= 3 and all(t["dist"] > FLEE_SAFE_RADIUS for t in found):
+        return True
+    return False
+
+
+def kill_candidate(world, max_distance=32, min_health=14):
+    """The only mob worth fighting for a kill task.
+
+    Requirements, all of them strict:
+      * we are healthy (no danger of dying mid-fight),
+      * exactly ONE hostile exists in range -- not "one is closest",
+      * that mob is melee; a skeleton shoots back and a creeper explodes,
+        so neither is a fair fight for this harness.
+    """
+    state = _status(world)
+    if (_health(state) or 0) < min_health:
+        return None
+    found = [t for t in threat_points(world)
+             if isinstance(t.get("dist"), (int, float)) and t["dist"] <= max_distance]
+    if len(found) != 1:
+        return None
+    only = found[0]
+    if only.get("class") != "melee":
+        return None
+    if only.get("id") is None:
+        return None
+    return only
+
+
 def detour_decision(world, goal_pos, threat, step=8):
     """Move sideways past a mob instead of straight through it."""
     pos = _pos(world)
@@ -311,39 +367,130 @@ def detour_decision(world, goal_pos, threat, step=8):
             "action": "move_to", "args": {"pos": side, "range": 2}}
 
 
-def escape_decision(world, threat):
-    """Break contact when a mob is already in melee range."""
+def food_decision(world):
+    """Critical health: eat what we carry, otherwise go find food.
+
+    Sources, in order of reliability: food already carried, hay bales / crops,
+    then animals.  Starving to death while holding a plan is the worst outcome.
+    """
+    counts = _counts(world)
+    food = first_food(counts)
+    if food:
+        return {"reason": f"critical health, eat {food}",
+                "action": "use_item", "args": {"item": food}}
+
+    hay = pick_candidate(world, FOOD_BLOCKS, avoid_mobs=False)
+    if hay:
+        decision = gather_decision(world, hay)
+        if decision:
+            decision["reason"] = "critical health: harvest food " + decision["reason"]
+            return decision
+
+    animals = [e for e in (world or {}).get("entities") or []
+               if isinstance(e, dict) and e.get("name") in FOOD_ANIMALS]
+    if animals:
+        nearest = min(animals, key=lambda e: e.get("dist") or 999)
+        pos = nearest.get("pos")
+        if nearest.get("dist") and nearest["dist"] <= 3 and nearest.get("id") is not None:
+            return {"reason": f"critical health: kill {nearest.get('name')} for food",
+                    "action": "attack", "args": {"entity_id": nearest["id"]}}
+        if isinstance(pos, list):
+            return {"reason": f"critical health: reach {nearest.get('name')} for food",
+                    "action": "move_to", "args": {"pos": [round(v) for v in pos],
+                                                  "range": 2}}
+
+    return {"reason": "critical health: no food in sight, search for crops or animals",
+            "action": "find_blocks", "args": {"types": list(FOOD_BLOCKS),
+                                              "radius": SEARCH_RADIUS, "limit": 8}}
+
+
+def shelter_material(counts):
+    """A block we can stack to cap a 1x1 hole, or None."""
+    for name in SHELTER_BLOCKS:
+        if int(counts.get(name, 0) or 0) > 0:
+            return name
+    return None
+
+
+def bunker_step(world):
+    """Dig-three-fill-one: sink a 1x1 shaft and cap it.
+
+    Used when running is not enough -- a skeleton keeps shooting no matter how
+    far the bot sprints, so it has to break line of sight with a roof.
+    """
     pos = _pos(world)
-    target = _away_from(pos, threat.get("pos"), 14)
-    if target:
-        return {"reason": f"escape {threat['name']} at {threat.get('dist')}m",
-                "action": "move_to", "args": {"pos": target, "range": 2}}
-    return {"reason": "escape: hold position", "action": "posture",
-            "args": {"sneak": True}}
+    counts = _counts(world)
+    if pos is None:
+        return None
+    below = [pos[0], pos[1] - 1, pos[2]]
+    sunk = 0
+    for entry in reversed(recent_actions(world)):
+        args = entry.get("args") or {}
+        if entry.get("action") == "dig" and args.get("pos") == below:
+            sunk += 1
+        elif entry.get("action") == "move_to":
+            continue
+        else:
+            break
+    if sunk >= 3:
+        material = shelter_material(counts)
+        if material:
+            return {"reason": "bunker: cap the shaft and wait out the mob",
+                    "action": "place", "args": {"item": material,
+                                                "pos": [pos[0], pos[1] + 2, pos[2]]}}
+        return {"reason": "bunker: shaft deep enough, stay hidden",
+                "action": "posture", "args": {"sneak": True}}
+    return {"reason": f"bunker: dig down {sunk + 1}/3",
+            "action": "dig", "args": {"pos": below, "collect": True}}
 
 
-def survival_decision(world):
-    """Only handles what cannot be routed around: melee contact and crisis.
+def flee_decision(world, threat, distance):
+    """Put ``distance`` blocks between us and the threat."""
+    pos = _pos(world)
+    target = _away_from(pos, threat.get("pos"), distance)
+    if target is None:
+        return None
+    return {"reason": f"flee {threat['name']} at {threat.get('dist')}m",
+            "action": "move_to", "args": {"pos": target, "range": 2}}
 
-    Mobs at medium range are handled by target selection, not here.
+
+def survival_decision(world, allow_fight=False):
+    """Handles what cannot be routed around: crisis and close contact.
+
+    Policy: mobs within 10 blocks break the task.  Sprint to 16 blocks; a
+    ranged mob is never outrun so it gets the bunker treatment, melee mobs are
+    simply left behind at 32 blocks.
+
+    ``allow_fight`` is set only when the current objective is itself a kill
+    task -- otherwise the bot would flee forever and never land a hit.
     """
     status = _status(world)
-    counts = _counts(world)
     health = _health(status)
 
     if health <= CRITICAL_HEALTH:
-        food = first_food(counts)
-        if food:
-            return {"reason": f"critical health, eat {food}",
-                    "action": "use_item", "args": {"item": food}}
-        return {"reason": "critical health, hold position",
-                "action": "posture", "args": {"sneak": True}}
+        return food_decision(world)
 
-    closest = threats(world)
-    if closest and isinstance(closest[0].get("dist"), (int, float)) \
-            and closest[0]["dist"] <= MELEE_ESCAPE_RADIUS:
-        return escape_decision(world, closest[0])
-    return None
+    found = threats(world)
+    if not found:
+        return None
+    closest = found[0]
+    distance = closest.get("dist")
+    if not isinstance(distance, (int, float)) or distance > FLEE_TRIGGER_RADIUS:
+        return None
+
+    if allow_fight and health > WARN_HEALTH:
+        # A kill task may close in, but only on a mob that has no backup.
+        if kill_candidate(world) is not None:
+            return None
+
+    # Ranged mobs chase and shoot: only a roof stops them.
+    if closest["class"] == "ranged":
+        return bunker_step(world)
+
+    # Melee: get to 16 blocks; if it is still coming, keep going to 32 and hide.
+    if distance < FLEE_SAFE_RADIUS:
+        return flee_decision(world, closest, FLEE_SAFE_RADIUS)
+    return flee_decision(world, closest, FLEE_MAX_RADIUS) or bunker_step(world)
 
 
 def _away_from(pos, threat_pos, distance):
@@ -433,6 +580,8 @@ def needed_gather(plan, counts):
 
 def _abstract_for_concrete(name):
     for abstract, names in GATHER_BLOCKS.items():
+        if name == abstract:
+            return abstract
         if name in names or (abstract == "log" and name.endswith("_log")):
             return abstract
     return None
@@ -499,7 +648,7 @@ def descend_decision(world, target_y=52):
             "action": "dig", "args": {"pos": below, "collect": True}}
 
 
-def choose_objective(world, limit=10):
+def choose_objective(world, limit=10, exclude=None):
     """Pick the advancement worth doing next: points per action, best first.
 
     The scoring rule is explicit -- completed scored advancements are summed and
@@ -509,14 +658,17 @@ def choose_objective(world, limit=10):
     Only entries that have an executable plan take part: ranking the 100-point
     nether/end goals first would otherwise crowd out every reachable one, since
     those need content this harness cannot drive.
+
+    ``exclude`` drops objectives that already proved stuck this round.
     """
     done = adv.completed_from_world(world)
     counts = _counts(world)
+    skip = set(exclude or ())
     scored = []
     for advancement_id, meta in adv.ADVANCEMENTS.items():
         if meta["points"] <= 0 or meta["scored"] == "no":
             continue
-        if advancement_id in done:
+        if advancement_id in done or advancement_id in skip:
             continue
         if not adv.requirements_met(advancement_id, done):
             continue
@@ -539,10 +691,81 @@ def choose_objective(world, limit=10):
     return best
 
 
+def recent_actions(world, limit=8):
+    """The last few action records the Runner attached to the observation."""
+    entries = (world or {}).get("recent") or []
+    return [e for e in entries[-limit:] if isinstance(e, dict)]
+
+
+def stuck_on(world, action, args, threshold=3):
+    """True when the same action+args was just attempted repeatedly.
+
+    ``decide`` is otherwise stateless, so without this it happily retries the
+    exact call that the server keeps rejecting (the craft-pickaxe loop).
+    """
+    streak = 0
+    for entry in reversed(recent_actions(world)):
+        if entry.get("action") != action:
+            break
+        streak += 1
+        if streak >= threshold:
+            return True
+    return False
+
+
+def completed_progress(world):
+    """How far the current objective got, for the diagnostic line."""
+    done = adv.completed_from_world(world)
+    return {"completed": len(done), "points": adv.score(done),
+            "points_left": adv.unclaimed_points(done)}
+
+
+def path_clear_decision(world, max_distance=2.5):
+    """Something is blocking the way: dig it out.
+
+    Used when the same move keeps failing.  Only blocks that are already
+    observed and genuinely in the way qualify.
+    """
+    pos = _pos(world)
+    if pos is None:
+        return None
+    for candidate in (world or {}).get("candidates") or []:
+        if candidate.get("kind") != "block":
+            continue
+        distance = candidate.get("distance")
+        if not isinstance(distance, (int, float)) or distance > max_distance:
+            continue
+        dig = candidate.get("dig")
+        if not dig:
+            continue
+        return {"reason": f"blocked: dig through {candidate.get('name')}",
+                "action": "dig", "args": dict(dig)}
+    return None
+
+
+def pillar_decision(world):
+    """Stack a block under ourselves to get out of a hole or over a wall."""
+    counts = _counts(world)
+    material = shelter_material(counts)
+    pos = _pos(world)
+    if material is None or pos is None:
+        return None
+    return {"reason": f"stuck: stack {material} and climb out",
+            "action": "place",
+            "args": {"item": material, "pos": [pos[0], pos[1] + 1, pos[2]]}}
+
+
+def unstick_decision(world):
+    """Try the two escape primitives, digging first then stacking."""
+    return path_clear_decision(world) or pillar_decision(world)
+
+
 def decide(world, *, goal=None):
     """Deterministic decision for a routine step, or None to defer to the LLM.
 
-    Order: survival, then the best-value advancement, then the tooling it needs.
+    Order: non-negotiable survival, then the best-value advancement, then the
+    tooling it needs.  If the chosen objective keeps producing the same rejected
+    call, it is dropped and the next-best objective takes over.
     """
     status = _status(world)
     if status.get("ready") is False:
@@ -552,54 +775,94 @@ def decide(world, *, goal=None):
         return {"reason": f"bot busy with {status['busy']}; wait", "action": "wait",
                 "args": {"seconds": 1}}
 
-    # 1) Survival always wins over scoring.
-    urgent = survival_decision(world)
+    # The current best objective decides whether closing in is allowed: only a
+    # kill task may approach a mob, everything else breaks contact.
+    preview = choose_objective(world)
+    kill_task = bool(preview and (preview.get("plan") or {}).get("action") == "attack")
+    urgent = survival_decision(world, allow_fight=kill_task)
     if urgent is not None:
         return urgent
 
+    skip = set()
+    for _ in range(3):
+        objective = choose_objective(world, exclude=skip)
+        if objective is None:
+            # No scored objective is reachable yet (or the server reported no
+            # advancements at all): fall back to the plain tooling route so the
+            # bot still builds the basics instead of idling.
+            counts = _counts(world)
+            plan = tg.plan_next(counts, wood=tg.wood_prefix(counts))
+            if plan is None:
+                return None
+            return _decide_for(world, {"id": "tooling", "points": 0, "plan": plan})
+        decision = _decide_for(world, objective)
+        if decision is None:
+            return None
+        if not stuck_on(world, decision["action"], decision.get("args")):
+            return decision
+        # Repeating the same rejected call: try an escape primitive before
+        # giving up on this objective entirely.
+        escape = unstick_decision(world)
+        if escape is not None:
+            return escape
+        # Same call rejected three times: this objective is not working out.
+        skip.add(objective["id"])
+    return {"reason": "every candidate objective is stuck; pause and re-observe",
+            "action": "wait", "args": {"seconds": 2}}
+
+
+def _decide_for(world, objective):
+    """Turn one chosen objective into a concrete action."""
     counts = _counts(world)
     wood = tg.wood_prefix(counts)
-
-    # 2) Score-driven objective; fall back to the tooling route when the best
-    #    objective is blocked by something we do not own yet.
-    objective = choose_objective(world)
-    plan = objective["plan"] if objective else None
+    plan = objective["plan"]
     if plan is None or plan.get("blocked"):
         plan = tg.plan_next(counts, wood=wood)
         if plan is None:
             return None
-    prefix = f"[{objective['id'].split('/')[-1]} {objective['points']}分] " if objective else ""
+    prefix = f"[{objective['id'].split('/')[-1]} {objective['points']}分] "
 
-    # 3) Requirement already satisfied: the award is decided by the server, so
-    #    hold still for a beat and let the next observation confirm it.
     if plan.get("ready"):
         wanted_action = plan.get("action")
         if wanted_action == "attack":
-            # "Kill a mob" tasks are completed on a mob that is actually alone.
-            victim = loner_threat(world)
+            victim = kill_candidate(world)
             if victim and victim.get("id") is not None:
                 return {"reason": f"{prefix}attack a lone {victim['name']} "
                                   f"at {victim.get('dist')}m",
                         "action": "attack", "args": {"entity_id": victim["id"]}}
+            if kill_judgement_needed(world):
+                # The hard rule abstains; the model costs nothing to ask.
+                return None
             return {"reason": f"{prefix}no lone mob yet; keep clear of the pack",
                     "action": "wait", "args": {"seconds": 2}}
         return {"reason": f"{prefix}requirement met, waiting for the server to award it",
                 "action": "wait", "args": {"seconds": 1}}
 
-    # 4) A 3x3 recipe needs the station standing next to the bot.
     station = first_station(plan)
     if station and counts.get(station) and not station_available(world, station):
         return {"reason": f"{prefix}place {station} before crafting",
                 "action": "place", "args": {"item": station}}
 
-    # 4) Craft whatever the plan says is ready.
     craft = ready_craft(plan, counts, world)
     if craft:
+        if craft.get("kind") == "smelt":
+            # Smelting runs through the furnace window, not a craft call.
+            furnace = pick_candidate(world, ("furnace",), max_risk=3, avoid_mobs=False)
+            if furnace is None:
+                return {"reason": f"{prefix}need a furnace in reach to smelt {craft['item']}",
+                        "action": "find_blocks",
+                        "args": {"types": ["furnace"], "radius": SEARCH_RADIUS, "limit": 4}}
+            recipe = tg.RECIPES.get(craft["abstract"]) or {}
+            ingredients = [{"op": "put", "from": "inventory", "item": name, "count": amount}
+                           for name, amount in (recipe.get("inputs") or {}).items()]
+            return {"reason": f"{prefix}smelt {craft['item']} in the furnace",
+                    "action": "window/act",
+                    "args": {"target": {"pos": [round(v) for v in furnace["pos"]]},
+                             "ops": ingredients + [{"op": "take", "from": "output", "count": 1}]}}
         return {"reason": f"{prefix}craft {craft['item']} for {plan['goal']}",
                 "action": "craft",
                 "args": {"item": craft["item"], "count": craft.get("count", 1)}}
 
-    # 5) Gather the next missing material from A's ranked candidates.
     for abstract, concrete in needed_gather(plan, counts):
         names = GATHER_BLOCKS.get(abstract, (concrete,))
         target = pick_candidate(world, names)
@@ -608,11 +871,10 @@ def decide(world, *, goal=None):
             if decision:
                 decision["reason"] = prefix + decision["reason"]
                 return decision
-        return {"reason": f"{prefix}need {concrete}; search for it",
+        return {"reason": f"{prefix}need {concrete}; search a quieter area",
                 "action": "find_blocks",
                 "args": {"types": list(names), "radius": SEARCH_RADIUS, "limit": 12}}
 
-    # 6) Nothing routine fits; let the model choose.
     return None
 
 

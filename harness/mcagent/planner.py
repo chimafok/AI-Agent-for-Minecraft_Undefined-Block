@@ -49,6 +49,8 @@ posture {"sneak":true}, wait {"seconds":1}（wait 是本地 harness 操作）。
 一个时刻只能执行一个状态改变动作。坐标和实体 id 只能从工具观察取得。
 行动前必须核对 world.inventory.counts：背包里没有的物品不要尝试 place 或 craft，
 缺少材料时先采集或合成；只有观察到的候选才能作为 dig/move_to 的目标。
+移动被卡住时的处理顺序：先挖掉正前方挡路的方块开路，再用背包里的方块在脚下垫高
+爬上坡/脱出坑洞，两者都无效才更换目标，不要反复发送同一个被拒绝的动作。
 若本轮的策略提示已经给出明确的下一步（材料清单、候选坐标），直接执行它，
 不要推翻；只有提示缺失、失败、或出现新危险时才重新规划。
 不能把推测当成已完成进度；不能声称没有观察到的 Advancement 已完成。
@@ -96,7 +98,13 @@ def strategy_hint(observation):
         lines.append("- 附近敌对目标（按距离）：")
         for threat in info["threats"]:
             lines.append(f"  · {threat['name']}（{threat['class']}）距离 {threat['dist']}")
-        lines.append("  苦力怕应后撤至少 15 格；骷髅远程优先拉近或找掩体；僵尸近战有剑则反击。")
+        lines.append("  规则：怪进入 10 格就脱离任务逃跑，跑到 16 格外；")
+        lines.append("  骷髅是远程，跑不掉，必须挖三填一（挖脚下三格再封顶）；")
+        lines.append("  苦力怕后撤至少 16 格，近战怪跑开 32 格即甩脱。")
+    objective = info.get("objective") or ""
+    if objective.endswith("kill_a_mob"):
+        lines.append("- 当前任务是击杀类：只有【32 格内正好一只】【近战类型】【自己血量健康】"
+                     "三个条件同时满足才动手；出现骷髅、苦力怕或第二只怪就先避开。")
     if info.get("sword"):
         lines.append(f"- 当前武器：{info['sword']}")
     else:

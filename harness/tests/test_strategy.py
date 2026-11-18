@@ -101,7 +101,8 @@ class RouteTest(unittest.TestCase):
 def world(status=None, counts=None, candidates=None, advancements=None):
     return {
         "status": status if status is not None else {"ready": True, "alive": True,
-                                                     "health": 20, "food": 20, "busy": None},
+                                                     "health": 20, "food": 20, "busy": None,
+                                                     "pos": [0, 64, 0]},
         "inventory": {"counts": counts or {}},
         "candidates": candidates or [],
         "advancements": advancements or [],
@@ -284,15 +285,17 @@ class SurvivalDecisionTest(unittest.TestCase):
         w["status"]["pos"] = [0, 64, 0]
         d = strat.decide(w)
         self.assertEqual(d["action"], "move_to")
-        self.assertIn("escape", d["reason"])
+        self.assertIn("flee", d["reason"])
 
     def test_armed_bot_still_escapes_when_no_kill_task(self):
         # Having a sword does not authorise picking fights during a dig task.
+        # A ranged mob gets the bunker treatment instead of a foot race.
         w = self._world({"cobblestone": 1, "wooden_sword": 1})
         w["entities"] = hostile_entities(("skeleton", 4.0, [0, 64, 4]))
         w["status"]["pos"] = [0, 64, 0]
         d = strat.decide(w)
-        self.assertEqual(d["action"], "move_to")
+        self.assertEqual(d["action"], "dig")
+        self.assertIn("bunker", d["reason"])
 
     def test_distant_mob_does_not_interrupt_task(self):
         # No cobblestone yet, so mine_stone still needs a dig; the zombie is far.
@@ -326,26 +329,53 @@ class SurvivalDecisionTest(unittest.TestCase):
         objective = strat.choose_objective(w)
         self.assertTrue(objective["contaminated"])
 
-    def test_kill_task_targets_a_loner(self):
+    def test_kill_task_targets_the_only_mob(self):
+        # Exactly one melee mob nearby and full health: this is the one case
+        # where closing in is allowed.
         w = world(counts={"wooden_sword": 1},
                   advancements=self.ROOT + ["minecraft:adventure/root"])
-        w["entities"] = hostile_entities(("zombie", 8.0, [0, 64, 8]),
-                                         ("skeleton", 9.0, [0, 64, 9]),
-                                         ("creeper", 30.0, [30, 64, 0]))
+        w["entities"] = hostile_entities(("zombie", 8.0, [0, 64, 8]))
         w["status"]["pos"] = [0, 64, 0]
         d = strat.decide(w)
         self.assertEqual(d["action"], "attack")
-        # the creeper is the only mob with no neighbour
-        self.assertEqual(d["args"]["entity_id"], 3)
+        self.assertEqual(d["args"]["entity_id"], 1)
 
-    def test_kill_task_waits_when_every_mob_has_backup(self):
+    def test_kill_task_refuses_when_two_mobs_are_near(self):
+        # A second mob, even far away, disqualifies the fight.
+        w = world(counts={"wooden_sword": 1},
+                  advancements=self.ROOT + ["minecraft:adventure/root"])
+        w["entities"] = hostile_entities(("zombie", 8.0, [0, 64, 8]),
+                                         ("creeper", 30.0, [30, 64, 0]))
+        w["status"]["pos"] = [0, 64, 0]
+        self.assertIsNone(strat.kill_candidate(w))
+
+    def test_kill_task_refuses_a_ranged_mob(self):
+        # A lone skeleton still shoots back; that is not a fair fight.
+        w = world(counts={"wooden_sword": 1},
+                  advancements=self.ROOT + ["minecraft:adventure/root"])
+        w["entities"] = hostile_entities(("skeleton", 8.0, [0, 64, 8]))
+        w["status"]["pos"] = [0, 64, 0]
+        self.assertIsNone(strat.kill_candidate(w))
+
+    def test_kill_task_refuses_when_hurt(self):
+        w = world(counts={"wooden_sword": 1},
+                  advancements=self.ROOT + ["minecraft:adventure/root"])
+        w["status"]["health"] = 9
+        w["entities"] = hostile_entities(("zombie", 8.0, [0, 64, 8]))
+        w["status"]["pos"] = [0, 64, 0]
+        self.assertIsNone(strat.kill_candidate(w))
+
+    def test_kill_task_avoids_a_pack(self):
+        # Every mob has backup: closing in is not allowed, so the bot breaks
+        # contact instead of waiting in place next to two mobs.
         w = world(counts={"wooden_sword": 1},
                   advancements=self.ROOT + ["minecraft:adventure/root"])
         w["entities"] = hostile_entities(("zombie", 8.0, [0, 64, 8]),
                                          ("skeleton", 9.0, [0, 64, 9]))
         w["status"]["pos"] = [0, 64, 0]
         d = strat.decide(w)
-        self.assertEqual(d["action"], "wait")
+        self.assertIn(d["action"], ("move_to", "dig"))
+        self.assertNotEqual(d["action"], "attack")
 
     def test_no_threat_means_no_survival_branch(self):
         self.assertIsNone(strat.survival_decision(world(counts={"oak_planks": 4})))
@@ -433,6 +463,190 @@ class ObjectiveTest(unittest.TestCase):
                             "dig": {"pos": [1, 64, 0], "collect": True}}]
         decision = strat.decide(w)
         self.assertIn("mine_stone", decision["reason"])
+
+
+class ProgressGuardTest(unittest.TestCase):
+    """A decision layer without memory repeats the same rejected call forever."""
+
+    ROOT = ["minecraft:story/root"]
+
+    def test_stuck_detects_three_identical_calls(self):
+        w = world()
+        w["recent"] = [{"action": "craft", "args": {"item": "wooden_pickaxe"}}] * 3
+        self.assertTrue(strat.stuck_on(w, "craft", {"item": "wooden_pickaxe"}))
+
+    def test_short_streak_is_not_stuck(self):
+        w = world()
+        w["recent"] = [{"action": "craft", "args": {}}] * 2
+        self.assertFalse(strat.stuck_on(w, "craft", {}))
+
+    def test_streak_breaks_on_a_different_action(self):
+        w = world()
+        w["recent"] = [{"action": "dig", "args": {}},
+                       {"action": "dig", "args": {}},
+                       {"action": "craft", "args": {}}]
+        self.assertFalse(strat.stuck_on(w, "craft", {}))
+
+    def test_completed_objective_is_skipped(self):
+        w = world(counts={"cobblestone": 1},
+                  advancements=self.ROOT + ["minecraft:story/mine_stone"])
+        objective = strat.choose_objective(w)
+        self.assertNotEqual(objective["id"], "minecraft:story/mine_stone")
+
+    def test_exclude_drops_an_objective(self):
+        w = world(counts={"wooden_pickaxe": 1}, advancements=self.ROOT)
+        first = strat.choose_objective(w)
+        second = strat.choose_objective(w, exclude={first["id"]})
+        if second is not None:
+            self.assertNotEqual(second["id"], first["id"])
+
+    def test_decide_does_not_repeat_a_rejected_call(self):
+        # Same craft rejected three times: the bot must change its answer.
+        w = world(counts={"cobblestone": 1, "wooden_pickaxe": 1},
+                  advancements=self.ROOT)
+        w["recent"] = [{"action": "dig", "args": {"pos": [1, 64, 0], "collect": True}}] * 3
+        w["candidates"] = [{"kind": "block", "name": "stone", "pos": [1, 64, 0],
+                            "distance": 1.0, "score": 1.0, "risk": 0,
+                            "dig": {"pos": [1, 64, 0], "collect": True}}]
+        decision = strat.decide(w)
+        self.assertFalse(decision["action"] == "dig"
+                         and decision["args"].get("pos") == [1, 64, 0])
+
+    def test_progress_reports_points(self):
+        info = strat.completed_progress(
+            {"advancements": ["minecraft:story/mine_stone"]})
+        self.assertEqual(info["completed"], 1)
+        self.assertEqual(info["points"], 5)
+        self.assertGreater(info["points_left"], 0)
+
+
+    def test_model_consulted_for_a_lone_ranged_mob(self):
+        # One skeleton: the hard rule refuses, so the model gets the call.
+        w = world(counts={"wooden_sword": 1},
+                  advancements=self.ROOT + ["minecraft:adventure/root"])
+        w["entities"] = hostile_entities(("skeleton", 20.0, [0, 64, 20]))
+        w["status"]["pos"] = [0, 64, 0]
+        self.assertIsNone(strat.kill_candidate(w))
+        self.assertTrue(strat.kill_judgement_needed(w))
+
+    def test_model_consulted_for_a_distant_pair(self):
+        w = world(counts={"wooden_sword": 1},
+                  advancements=self.ROOT + ["minecraft:adventure/root"])
+        w["entities"] = hostile_entities(("zombie", 25.0, [0, 64, 25]),
+                                         ("spider", 28.0, [0, 64, 28]))
+        w["status"]["pos"] = [0, 64, 0]
+        self.assertTrue(strat.kill_judgement_needed(w))
+
+    def test_no_model_needed_for_a_clean_single_zombie(self):
+        w = world(counts={"wooden_sword": 1},
+                  advancements=self.ROOT + ["minecraft:adventure/root"])
+        w["entities"] = hostile_entities(("zombie", 10.0, [0, 64, 10]))
+        w["status"]["pos"] = [0, 64, 0]
+        self.assertFalse(strat.kill_judgement_needed(w))
+
+    def test_no_model_needed_without_mobs(self):
+        self.assertFalse(strat.kill_judgement_needed(world()))
+
+    def test_decide_defers_to_model_for_ambiguous_kill(self):
+        w = world(counts={"wooden_sword": 1},
+                  advancements=self.ROOT + ["minecraft:adventure/root"])
+        w["entities"] = hostile_entities(("skeleton", 20.0, [0, 64, 20]))
+        w["status"]["pos"] = [0, 64, 0]
+        # 20 blocks away: outside the 10-block flee trigger, so no routing
+        # decision is forced, and the kill task is ambiguous -> model.
+        decision = strat.decide(w)
+        self.assertIsNone(decision)
+
+
+class ToolTierTest(unittest.TestCase):
+    """Arming up is part of the task: a goal's prerequisites are priced in."""
+
+    def test_wooden_pickaxe_does_not_open_diamond(self):
+        plan = tg.plan_for_advancement("minecraft:story/mine_diamond",
+                                       {"wooden_pickaxe": 1})
+        self.assertIn("iron_pickaxe", plan["blocked"])
+
+    def test_stone_pickaxe_does_not_open_diamond(self):
+        plan = tg.plan_for_advancement("minecraft:story/mine_diamond",
+                                       {"stone_pickaxe": 1})
+        self.assertIn("iron_pickaxe", plan["blocked"])
+
+    def test_iron_pickaxe_opens_diamond(self):
+        plan = tg.plan_for_advancement("minecraft:story/mine_diamond",
+                                       {"iron_pickaxe": 1})
+        self.assertEqual(plan["blocked"], [])
+        self.assertTrue(plan.get("gather"))
+
+    def test_cost_includes_the_prerequisite_chain(self):
+        empty = tg.estimate_cost(
+            tg.plan_for_advancement("minecraft:story/mine_diamond", {}), {})
+        ready = tg.estimate_cost(
+            tg.plan_for_advancement("minecraft:story/mine_diamond",
+                                    {"iron_pickaxe": 1}), {"iron_pickaxe": 1})
+        self.assertGreater(empty, ready * 5)
+
+    def test_iron_pickaxe_plan_contains_furnace_and_smelt(self):
+        plan = tg.plan_materials("iron_pickaxe", 1, {})
+        items = [c["item"] for c in plan["craft"]]
+        self.assertIn("furnace", items)
+        self.assertIn("iron_ingot", items)
+        kinds = {c.get("kind") for c in plan["craft"]}
+        self.assertIn("smelt", kinds)
+
+    def test_smelt_is_priced_above_a_plain_craft(self):
+        smelt = {"craft": [{"item": "iron_ingot", "batches": 1, "kind": "smelt"}],
+                 "gather": {}, "blocked": []}
+        plain = {"craft": [{"item": "stick", "batches": 1, "kind": "craft"}],
+                 "gather": {}, "blocked": []}
+        self.assertGreater(tg.estimate_cost(smelt, {}), tg.estimate_cost(plain, {}))
+
+
+class UnstickTest(unittest.TestCase):
+    """Two escape primitives: dig through, or stack up."""
+
+    def test_dig_through_a_blocking_block(self):
+        w = world()
+        w["candidates"] = [{"kind": "block", "name": "stone", "pos": [1, 64, 0],
+                            "distance": 1.0, "score": 1.0, "risk": 0,
+                            "dig": {"pos": [1, 64, 0], "collect": True}}]
+        d = strat.path_clear_decision(w)
+        self.assertEqual(d["action"], "dig")
+        self.assertIn("dig through", d["reason"])
+
+    def test_no_dig_when_nothing_is_close(self):
+        w = world()
+        w["candidates"] = [{"kind": "block", "name": "stone", "pos": [9, 64, 0],
+                            "distance": 9.0, "dig": {"pos": [9, 64, 0]}}]
+        self.assertIsNone(strat.path_clear_decision(w))
+
+    def test_stack_up_with_a_held_block(self):
+        w = world(counts={"dirt": 2})
+        w["status"]["pos"] = [5, 70, 5]
+        d = strat.pillar_decision(w)
+        self.assertEqual(d["action"], "place")
+        self.assertEqual(d["args"]["pos"], [5, 71, 5])
+
+    def test_no_stack_without_blocks(self):
+        self.assertIsNone(strat.pillar_decision(world()))
+
+    def test_unstick_prefers_digging(self):
+        w = world(counts={"dirt": 2})
+        w["candidates"] = [{"kind": "block", "name": "stone", "pos": [1, 64, 0],
+                            "distance": 1.0, "dig": {"pos": [1, 64, 0]}}]
+        self.assertEqual(strat.unstick_decision(w)["action"], "dig")
+
+    def test_unstick_falls_back_to_stacking(self):
+        w = world(counts={"dirt": 2})
+        self.assertEqual(strat.unstick_decision(w)["action"], "place")
+
+    def test_stuck_moves_trigger_an_escape(self):
+        w = world(counts={"dirt": 3, "wooden_pickaxe": 1},
+                  advancements=["minecraft:story/root"])
+        w["recent"] = [{"action": "move_to", "args": {"pos": [9, 64, 0]}}] * 3
+        w["candidates"] = [{"kind": "block", "name": "stone", "pos": [9, 64, 0],
+                            "distance": 9.0, "dig": {"pos": [9, 64, 0]}}]
+        decision = strat.decide(w)
+        self.assertIn(decision["action"], ("dig", "place", "find_blocks"))
 
 
 if __name__ == "__main__":
