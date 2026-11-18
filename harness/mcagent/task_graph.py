@@ -395,9 +395,11 @@ ADVANCEMENT_PLANS = {
 }
 
 # Recipes that need the server's furnace window rather than `craft`.
+# Furnace recipes use the *drop* names, matching RECIPES above and what mining
+# actually puts in the bag.
 SMELTING = {
-    "iron_ingot": {"inputs": {"iron_ore": 1, "fuel": 1}, "output": 1},
-    "gold_ingot": {"inputs": {"gold_ore": 1, "fuel": 1}, "output": 1},
+    "iron_ingot": {"inputs": {"raw_iron": 1, "fuel": 1}, "output": 1},
+    "gold_ingot": {"inputs": {"raw_gold": 1, "fuel": 1}, "output": 1},
 }
 
 
