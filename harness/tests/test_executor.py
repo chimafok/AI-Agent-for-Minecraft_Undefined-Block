@@ -188,6 +188,28 @@ class ExecutorTest(TestCase):
         self.assertEqual(executor.execute(request, world)["error"]["code"], "postcondition_failed")
         self.assertEqual(api.actions, ["dig"])
 
+    def test_grass_block_requires_verified_dirt_gain(self):
+        class GrassAPI(FakeAPI):
+            def observe(self, name, args=None):
+                if name == "find_blocks":
+                    return {"blocks": [{"name": "grass_block", "pos": self.wood_pos}]}
+                return super().observe(name, args)
+
+            def act(self, name, args):
+                if self.collect:
+                    self.items["dirt"] += 1
+                return {"dug": "grass_block", "gained": {"dirt": 1}}
+
+        for collect in (True, False):
+            with self.subTest(collect=collect):
+                api = GrassAPI()
+                api.collect = collect
+                api.items["dirt"] = 2
+                api, world, executor = self.make_executor(api)
+                result = executor.execute(decision("dig", pos=api.wood_pos, collect=True), world)
+                self.assertEqual(result["status"], "success" if collect else "failed")
+                self.assertEqual(result["verification"]["after"]["dirt"], 3 if collect else 2)
+
     def test_movement_uses_observed_position_instead_of_response_claim(self):
         class MovingAPI(FakeAPI):
             move = False
@@ -208,6 +230,38 @@ class ExecutorTest(TestCase):
                 api.move = moves
                 result = executor.execute(decision("move_to", x=2, z=0, range=0.5), world)
                 self.assertEqual(result["status"], "success" if moves else "failed")
+
+    def test_walk_verifies_pathfinder_cells_and_3d_near_distance(self):
+        target = [-12277, 79, -12283]
+
+        class WalkingAPI(FakeAPI):
+            pos = [-12273.5, 82, -12278.5]
+
+            def observe(self, name, args=None):
+                if name == "find_blocks":
+                    return {"blocks": [{"name": "crafting_table", "pos": target}]}
+                response = super().observe(name, args)
+                if name == "status":
+                    response["pos"] = self.pos
+                return response
+
+            def act(self, name, args):
+                self.pos = self.arrival
+                return {"pos": target}
+
+        for label, args, arrival, expected in (
+                ("真实日志终点", {"pos": target, "range": 2}, [-12275.5, 79, -12281.5], "success"),
+                ("三维近距离快路径", {"pos": target, "range": 2}, [-12275, 79, -12282], "success"),
+                ("水平移动忽略高度", {"x": target[0], "z": target[2], "range": 2},
+                 [-12275.5, 92, -12281.5], "success"),
+                ("三维移动检查高度", {"pos": target, "range": 2}, [-12275.5, 92, -12281.5], "failed"),
+                ("默认范围为一格", {"pos": target}, [-12275, 79, -12283], "failed"),
+        ):
+            with self.subTest(label=label):
+                api, world, executor = self.make_executor(WalkingAPI())
+                api.arrival = arrival
+                result = executor.execute(decision("move_to", **args), world)
+                self.assertEqual(result["status"], expected)
 
     def test_entity_pickup_target_is_refreshed_by_id(self):
         class DropAPI(FakeAPI):

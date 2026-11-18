@@ -341,16 +341,19 @@ class Executor:
                                                for target in rank_targets(world, ["crafting_table"])):
                 raise MinecraftError("need_crafting_table", "需要已观察到且在附近的工作台，背包中的工作台尚未放置")
         elif name == "dig":
-            drops = {"stone": "cobblestone", "deepslate": "cobbled_deepslate", "coal_ore": "coal"}
+            drops = {"stone": "cobblestone", "deepslate": "cobbled_deepslate", "coal_ore": "coal",
+                     "grass_block": "dirt"}
             spec = {"kind": "inventory_gain", "item": drops.get(target["name"], target["name"]), "count": 1}
             if args.get("collect", True) is not True:
                 raise MinecraftError("unsupported_skill", "当前采集技能要求 collect=true 并验证背包")
             if inventory.get("empty_slots") == 0:
                 raise MinecraftError("inventory_full", "采集前需要预留背包空间")
         elif name == "move_to":
+            walk = target.get("type") != "item" and not world["status"].get("in_vehicle")
             spec = {"kind": "position", "pos": deepcopy(target["pos"]),
-                    "range": args.get("range", 2),
-                    "horizontal": "entity_id" not in args and "pos" not in args and "y" not in args}
+                    "range": args.get("range", 1 if walk else 2),
+                    "horizontal": "entity_id" not in args and "pos" not in args and "y" not in args,
+                    "walk": walk}
             if "entity_id" in args:
                 spec["range"] = max(2, spec["range"])
         elif name == "place":
@@ -381,7 +384,15 @@ class Executor:
             if not valid_position(pos):
                 return False
             axes = (0, 2) if spec["horizontal"] else (0, 1, 2)
-            return math.sqrt(sum((pos[i] - spec["pos"][i]) ** 2 for i in axes)) <= spec["range"] + 0.1
+            target = spec["pos"]
+            distance = math.dist([pos[i] for i in axes], [target[i] for i in axes])
+            if not spec.get("walk"):
+                return distance <= spec["range"] + 0.1
+            # goNear 可在三维近距离内直接返回；寻路终点则按脚下方块格判定。
+            if not spec["horizontal"] and distance <= spec["range"] + 0.5:
+                return True
+            return math.dist([math.floor(pos[i]) for i in axes],
+                             [math.floor(target[i]) for i in axes]) <= spec["range"]
         if spec["kind"] == "block_placed":
             pos = spec["pos"] or result.get("pos")
             if not valid_position(pos, block=True):

@@ -87,7 +87,8 @@ def main(argv=None):
     configure_output()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true")
-    parser.add_argument("--stop-on-incomplete", action="store_true", help="短测模式：未完成时也下线；默认保持连接监看")
+    parser.add_argument("--stop-on-incomplete", action="store_true", help="短测模式：未完成时立即结束，不进入有界恢复")
+    parser.add_argument("--session-wait-seconds", type=float, default=30, help="会话恢复时间上限，默认 30 秒")
     parser.add_argument("--llm", action="store_true", help="在线验收时使用既有 B Planner")
     parser.add_argument("--planning-mode", choices=("hybrid", "llm"), default="hybrid",
                         help="hybrid 首次模型后连续执行技能；llm 每步调用模型用于诊断")
@@ -98,6 +99,7 @@ def main(argv=None):
     opts = parser.parse_args(argv)
     keep_connected = opts.live and not opts.stop_on_incomplete
     if (opts.max_steps < 1 or not 1 <= opts.max_seconds <= 28800
+            or not 0 < opts.session_wait_seconds < float("inf")
             or (opts.model_timeout is not None and not 0 < opts.model_timeout < float("inf"))):
         parser.error("步数和时间预算无效")
     if opts.llm and not opts.live:
@@ -126,7 +128,8 @@ def main(argv=None):
         initial = starting_inventory["counts"].get("crafting_table", 0)
         runner = Runner(api, planner, goal=f"本次制作一个新工作台，使背包数量达到 {initial + 1}",
                         goal_count=initial + 1, max_steps=opts.max_steps, max_seconds=opts.max_seconds,
-                        log_file=opts.log, block_types=LOGS, live=opts.live, keep_connected=keep_connected)
+                        log_file=opts.log, block_types=LOGS, live=opts.live, keep_connected=keep_connected,
+                        session_wait_seconds=opts.session_wait_seconds)
         result = runner.run()
         final = (runner.world or {}).get("inventory", {}).get("counts", {}).get("crafting_table", initial)
         if "inventory" in (runner.world or {}).get("errors", {}):

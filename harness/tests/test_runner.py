@@ -2,12 +2,16 @@
 import json
 import tempfile
 from contextlib import redirect_stdout
+from datetime import datetime, timedelta, timezone
 from io import BytesIO, TextIOWrapper
+from math import dist
 from pathlib import Path
 from unittest import TestCase
+from unittest.mock import patch
 
 from mcagent.api import MinecraftError, TransportError
 from mcagent.executor import Executor
+from mcagent.perception import record_observation
 from mcagent.runner import FakeAPI, Runner, ScriptedPlanner, show_progress
 
 
@@ -33,9 +37,9 @@ class ConstantPlanner:
 
 
 class RunnerTest(TestCase):
-    def run_case(self, api=None, planner=None, **kwargs):
+    def run_case(self, api=None, planner=None, *, clock=None, **kwargs):
         api, planner = api or FakeAPI(), planner or ScriptedPlanner()
-        clock = Clock()
+        clock = clock or Clock()
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "trace.jsonl"
             executor = Executor(api, clock=clock, sleep=clock.sleep, verification_interval=0)
@@ -55,6 +59,83 @@ class RunnerTest(TestCase):
         self.assertTrue(all(row["execution"]["verification"]["verified"] for row in traces))
         self.assertNotIn("observations", traces[0]["observation"]["world"])
         self.assertTrue(runner.world["observations"])
+
+    def test_wider_search_proof_grounds_movement_in_the_next_round(self):
+        class SearchAPI(FakeAPI):
+            pos = [0, 64, 0]
+            def observe(self, name, args=None):
+                result = super().observe(name, args)
+                if name == "status":
+                    result["pos"] = self.pos
+                if name == "find_blocks" and dist(self.pos, self.wood_pos) > args["radius"]:
+                    result["blocks"] = []
+                return result
+
+            def act(self, name, args):
+                if name == "move_to":
+                    self.actions.append(name)
+                    self.pos = [23, 68, 0]
+                    return {"pos": self.pos}
+                return super().act(name, args)
+
+        class SearchAndMove(ScriptedPlanner):
+            def decide(self, observation):
+                if observation["step"] == 1:
+                    return {"action": "find_blocks", "args": {"types": ["oak_log"], "radius": 32, "limit": 5}}
+                if observation["step"] == 2:
+                    block = next(b for b in observation["world"]["candidates"] if b["name"] == "oak_log")
+                    return {"action": "move_to", "args": {"pos": block["pos"], "range": 2}}
+                inventory = observation["world"]["inventory"]["counts"]
+                if not inventory:
+                    block = next(b for b in observation["world"]["candidates"] if b["name"] == "oak_log")
+                    return {"action": "dig", "args": block["dig"]}
+                return super().decide(observation)
+
+        api = SearchAPI()
+        api.wood_pos = [24, 68, 0]
+        outcome, rows, _ = self.run_case(api, SearchAndMove())
+        self.assertEqual(outcome, "complete")
+        self.assertEqual(api.actions, ["move_to", "dig", "craft", "craft"])
+        move = next(row for row in rows if (row.get("decision") or {}).get("action") == "move_to")
+        self.assertTrue(move["execution"]["verification"]["verified"])
+
+    def test_carried_search_proof_uses_original_time_and_yields_to_new_world_state(self):
+        api = FakeAPI()
+        runner = Runner(api, ScriptedPlanner())
+        runner.observe(1)
+        remote_pos = [24, 68, 0]
+        original_stamp = datetime.now(timezone.utc) - timedelta(seconds=3)
+        source = record_observation(runner.world, "find_blocks", {"blocks": [{"name": "birch_log", "pos": remote_pos}]},
+                                    args={"types": ["birch_log"], "radius": 32}, observed_at=original_stamp)
+        previous = runner.world
+        runner.observe(2)
+        proof = runner.world["observations"][source["observation_id"]]
+        self.assertEqual(proof, previous["observations"][source["observation_id"]])
+        self.assertEqual(proof["observed_at"], original_stamp.isoformat())
+
+        for case in ("expired", "other_dimension", "newer_block", "invalidated"):
+            with self.subTest(case=case):
+                runner.world = previous
+                api.wood_pos = [2, 64, 0]
+                if case == "newer_block":
+                    api.wood_pos = remote_pos
+                original_observe = api.observe
+
+                def observe(name, args=None):
+                    result = original_observe(name, args)
+                    if name == "status" and case == "other_dimension":
+                        result["dimension"] = "the_nether"
+                    return result
+
+                if case == "invalidated":
+                    next(b for b in previous["blocks"] if b["pos"] == remote_pos)["invalidated"] = "consumed"
+                now = original_stamp + timedelta(seconds=31 if case == "expired" else 4)
+                with patch.object(api, "observe", side_effect=observe), patch("mcagent.runner.datetime", wraps=datetime) as mocked:
+                    mocked.now.return_value = now
+                    snapshot = runner.observe(3)
+                at_target = [b["name"] for b in snapshot["world"]["candidates"] if b["pos"] == remote_pos]
+                self.assertEqual(at_target, ["oak_log"] if case == "newer_block" else [])
+                self.assertNotIn(source["observation_id"], runner.world["observations"])
 
     def test_transient_required_observation_failure_recovers(self):
         class FlakyAPI(FakeAPI):
@@ -105,6 +186,65 @@ class RunnerTest(TestCase):
         self.assertEqual(planner.calls, 3)
         self.assertEqual(api.actions, [])
         self.assertEqual([row["error"]["code"] for row in rows if row["type"] == "trace"], ["missing_ingredients"] * 3)
+
+    def test_spatial_failure_after_recovery_window_replans_and_skips_same_target_request(self):
+        clock = Clock()
+
+        class StuckAPI(FakeAPI):
+            def act(self, name, args):
+                if name == "move_to":
+                    self.actions.append(name)
+                    return {"pos": self.wood_pos}
+                return super().act(name, args)
+
+        class AlternatePlanner(ScriptedPlanner):
+            def decide(self, observation):
+                step = observation["step"]
+                if step == 2:
+                    clock.sleep(76)
+                if step <= 2:
+                    return {"action": "move_to", "args": {"pos": [2, 64, 0], "range": 0.5}}
+                if step == 3:
+                    self.failed_attempt = observation["recent"][-1]
+                    return {"action": "move_to", "args": {"x": 2, "y": 64, "z": 0, "range": 0.5}}
+                return super().decide(observation)
+
+        api, planner = StuckAPI(), AlternatePlanner()
+        outcome, rows, _ = self.run_case(api, planner, clock=clock, max_seconds=120)
+        self.assertEqual(outcome, "complete")
+        self.assertEqual(api.actions, ["move_to", "move_to", "dig", "craft", "craft"])
+        self.assertEqual(planner.failed_attempt["error"]["code"], "postcondition_failed")
+        self.assertEqual(planner.failed_attempt["recovery"]["reason"], "target_attempt_exhausted")
+        skipped = next(row for row in rows if (row.get("error") or {}).get("code") == "target_attempt_exhausted")
+        self.assertTrue(skipped["execution"]["skipped"])
+
+    def test_unknown_movement_keeps_the_pending_barrier_after_recovery_exhaustion(self):
+        class UnknownMoveAPI(FakeAPI):
+            def act(self, name, args):
+                self.actions.append(name)
+                raise TransportError("原移动响应丢失")
+
+        api = UnknownMoveAPI()
+        planner = ConstantPlanner("move_to", {"pos": api.wood_pos, "range": 0.5})
+        outcome, rows, runner = self.run_case(api, planner, recovery_max_attempts=1)
+        self.assertEqual(outcome, "recovery_exhausted")
+        self.assertTrue(runner.executor.has_pending)
+        self.assertEqual(api.actions, ["move_to"])
+        self.assertEqual(planner.calls, 1)
+        self.assertEqual(rows[-1]["why"], "recovery_exhausted")
+
+    def test_planner_repeating_exhausted_target_hits_existing_failure_limit(self):
+        class StalledAPI(FakeAPI):
+            def act(self, name, args):
+                self.actions.append(name)
+                raise MinecraftError("path_not_found", "目标无法到达")
+
+        api = StalledAPI()
+        planner = ConstantPlanner("move_to", {"pos": api.wood_pos, "range": 0.5})
+        outcome, _, _ = self.run_case(api, planner, recovery_max_attempts=1, max_failures=3)
+        self.assertEqual(outcome, "failure_guard")
+        self.assertEqual(planner.calls, 3)
+        self.assertEqual(api.actions, ["move_to"])
 
     def test_step_budget_is_checked_after_verified_action(self):
         outcome, rows, runner = self.run_case(max_steps=1)

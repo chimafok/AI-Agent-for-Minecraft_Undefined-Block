@@ -38,7 +38,7 @@ class RecoveryPolicy:
         return json.dumps([error.get("code"), (decision or {}).get("action"),
                            (decision or {}).get("args", {})], sort_keys=True, ensure_ascii=False)
 
-    def handle(self, error, *, decision=None, now=0, remaining_seconds=float("inf")):
+    def handle(self, error, *, decision=None, now=0, remaining_seconds=float("inf"), retry_until_deadline=False):
         code = error.get("code", "unknown_error")
         key = self.key(error, decision)
         self.attempts[key] += 1
@@ -46,13 +46,14 @@ class RecoveryPolicy:
         if code in {"dead", "death_detected", "respawn_detected", "hurt_emergency", "low_health",
                     "nearby_hostile", "safety_history_incomplete", "invalid_token", "http_401", "http_403", "wrong_server"}:
             return {"action": "stop", "reason": code, "delay": 0}
-        if self.attempts[key] >= self.max_attempts or now - self.started[key] >= self.max_seconds:
+        if not retry_until_deadline and (self.attempts[key] >= self.max_attempts
+                                         or now - self.started[key] >= self.max_seconds):
             return {"action": "stop", "reason": "recovery_exhausted", "delay": 0}
         delay = 0
         if code in {"busy", "not_ready", "not_connected", "not_loaded", "safety_unavailable"}:
             delay = 1
         elif code in {"transport_error", "uncertain_transport", "http_429", "http_500", "http_502", "http_503", "http_504", "planner_error"}:
-            delay = min(2 ** (self.attempts[key] - 1), 4)
+            delay = 2 ** min(self.attempts[key] - 1, 2)
         if remaining_seconds <= 0 or delay >= remaining_seconds:
             return {"action": "stop", "reason": "time_budget", "delay": 0}
         return {"action": "observe" if delay else "replan", "reason": code, "delay": delay}
