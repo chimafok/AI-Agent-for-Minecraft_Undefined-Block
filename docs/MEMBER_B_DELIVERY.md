@@ -14,6 +14,7 @@
 | `harness/tests/test_strategy.py` | 策略层单元测试 |
 | `harness/tests/test_quick_actions.py` | 快捷路径单元测试 |
 | `harness/tests/simulate_strategy.py` | 离线模拟器（9 个场景 + 循环检测） |
+| `harness/tools/generate_side_plans.py` | 用模型起草支线计划（人工检查后合入） |
 
 ## 2. 已验证模型与 API 配置（不含 Key）
 
@@ -74,8 +75,19 @@ TASK_ROUTE = (crafting_table, wooden_pickaxe, stone_pickaxe, iron_ore,
 ### Advancement
 
 - 120 个成就，99 个计分，总分 3385
-- 12 个有执行计划（主线 + 低成本支线）
-- 其余 108 个**交给模型**（见下）
+- 17 个有执行计划（主线 + 检查过的低成本支线）
+- 其余 103 个**交给模型**（见下）
+
+支线计划的起草流程：
+
+```
+tools/generate_side_plans.py  (模型起草)
+  → 自动过滤「物品无法获得」的提案
+  → 人工检查语义
+  → 通过才写进 ADVANCEMENT_PLANS
+```
+
+实测通过率约 10%（89 → 39 → 4），所以模型只能当起草工具。
 
 ### 主线 vs 支线
 
@@ -135,7 +147,16 @@ TASK_ROUTE = (crafting_table, wooden_pickaxe, stone_pickaxe, iron_ore,
 挖侧墙             → 允许
 ```
 
-### 案例三：鱼骨巷道不会被误判困住
+### 案例三：挖矿照明
+
+```python
+# 火把
+携带 <8 + 有煤/木棍  → craft torch ×4
+地下 y ≤ 56 + 8 格无火把 → place torch
+地面 / 已够亮        → 不插
+```
+
+### 案例四：鱼骨巷道不会被误判困住
 
 ```
 巷道通畅但寻路停滞 → wait（不拆天花板）
