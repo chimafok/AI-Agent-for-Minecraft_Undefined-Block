@@ -1,7 +1,6 @@
 # 成员 C 接口参考
 
-适用分支为 `feat/member-c-runtime`。`c0185f9` 是线下和线上轨迹的验证基线，
-其后的接口调整将两个入口的默认规划模式由 `hybrid` 改为 `llm`。
+`c0185f9` 是早期线下和线上轨迹的验证基线。两个入口启用模型时默认采用 `hybrid` 规划模式。
 成员 C 新增执行、恢复和日志接口，继续使用 [成员 A 的 Client 与 world 接口](INTERFACES.md)，
 以及成员 B 的 `decide(observation) -> {"reason", "action", "args"}`。
 使用方式和验收命令见 [成员 C 运行说明](MEMBER_C_README.md)。
@@ -29,7 +28,7 @@ outcome = runner.run()
 | `recovery_max_attempts`, `recovery_max_seconds` | `3`、`30` | 同一错误与动作方案的有限恢复额度。线上耗尽该额度后进入重新规划或会话恢复。 |
 | `max_failures`, `survival_recovery` | `8`、`True` | 连续失败保护和本地生存恢复开关。线上明确可重新规划的动作失败走下一轮预算。 |
 | `keep_connected` | `False` | 按总预算恢复会话和重试规划。真实命令行入口启用。 |
-| `session_poll_seconds`, `session_wait_seconds` | `5`、`30` | 会话检查间隔与补血/撤退重试间隔。 |
+| `session_poll_seconds`, `session_wait_seconds` | `5`、`30` | 普通会话检查间隔与单轮紧急撤退的时间上限。受伤撤退期间的轮询等待最多 1 秒。 |
 
 `run(deadline=None)` 返回结果字符串。`complete` 表示观察证实达到目标。启用 `keep_connected` 时，
 `step_budget`、`time_budget` 表示总预算耗尽。可通过 `deadline` 传入同一单调时钟上的绝对截止时间，
@@ -80,11 +79,11 @@ outcome = runner.run()
 | `--live` | 显示实时进度，连接行为取决于 `--offline-demo`。 | 启用真实游戏。 |
 | `--llm` | 无此参数，真实模式使用配置中的模型。 | 与 `--live` 一起启用模型。仅 `--live` 使用固定工作台技能。 |
 | `--goal-item` / `--goal-count` | 默认 `crafting_table` / `1`，支持石镐等其他目标。 | 固定验收新增工作台，目标为初始数量加一。 |
-| `--planning-mode` | 默认 `llm`，逐轮规划。工作台目标可显式选择 `hybrid`。 | 启用模型时默认 `llm`，可显式选择 `hybrid`。 |
+| `--planning-mode` | 默认 `hybrid`，工作台任务支持连续技能，其余目标逐轮规划。显式 `llm` 启用逐轮模型规划。 | 启用模型时默认 `hybrid`，可显式选择 `llm`。 |
 | `--max-steps` / `--max-seconds` | 默认 `60` / `900`，线上总时间包括启动和恢复。 | 默认 `12` / `120`，线上时间范围同左。 |
 | `--ready-timeout` | 单轮启动就绪等待，默认 `45` 秒。 | 每轮 `30` 秒。 |
 | `--model-timeout` | 默认沿用模型客户端超时并受剩余时间约束。 | 模型模式同左。 |
-| `--session-wait-seconds` | 补血或撤退重试间隔，默认 `30` 秒。 | 同左。 |
+| `--session-wait-seconds` | 单轮生存恢复时间上限，默认 `30` 秒。 | 同左。 |
 | `--stop-on-incomplete` | 仅兼容旧命令。 | 同左。 |
 
 通用 Runner 会把精简 Observation 交给现有 Planner。该视图可包含角色用户名、玩家实体信息和聊天事件。
@@ -101,6 +100,8 @@ outcome = runner.run()
 | `recovery` / `reconciliation` | `recovery.action` / `recovery.reason` 或原动作的核验结果。`action_attempt_exhausted` 和 `target_attempt_exhausted` 指单个方案用尽恢复额度。 |
 | `planning_interrupted` / `planning_wait` | 旧决策已作废，或正在等待旧请求退出。 |
 | `emergency` / `lifecycle` / `survival_recovery` | 紧急原因、新生命状态同步和生存恢复结果。 |
+| `survival_action` | 撤退动作包含 `decision.retreat_path`，用 `execution.verification.before_pos` 和 `after_pos` 记录移动前后的落脚位置。 |
+| `survival_retreat_checks` | 撤退路线被拒绝时记录 `result.rejected`。含拒绝原因，以及可取得的 `pos` 和 `block`。`result.path` 为选定路线。 |
 | `session_paused` / `session_wait` / `session_resumed` | 进入会话恢复、检查结果和继续执行，恢复检查记录任务剩余时间。 |
 | `session_access` | `why` 为触发原因，`result` 为 `connect` 或 `login`，失败时附 `error.code`。 |
 | `complete` / `stop` | 任务已满足目标或停止。`stop.scope=actions` 停止普通动作，`scope=session` 结束会话。使用 `why` 和可选 `cause` 定位原因。 |

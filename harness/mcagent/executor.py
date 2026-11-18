@@ -19,6 +19,7 @@ from .state import normalize_event_window
 _CONTEXT_LOCK = Lock()
 _SUPPORTED = {"dig", "craft", "move_to", "place", "equip", "use_item", "window/view"}
 _ADMIN = {"chat", "connect", "disconnect", "stop"}
+_RETREAT_DISTANCE_GAIN = 0.1
 _ARGUMENTS = {
     "craft": {"item", "count"},
     "dig": {"pos", "x", "y", "z", "collect", "timeout"},
@@ -155,13 +156,16 @@ class Executor:
                                    ("get_entities", {"radius": 16, "types": ["hostile"]})):
                 if self.clock() >= deadline:
                     raise MinecraftError("time_budget", "恢复观察预算耗尽")
-                self._observe(world, endpoint, args)
+                result = self._observe(world, endpoint, args)
+                if endpoint == "get_entities" and not isinstance(result.get("entities"), list):
+                    raise TransportError("get_entities: 无法确认附近的威胁")
             emergency = self.inspect_safety(world)
             if not (emergency or {}).get("life_changed") and world["events"].get("has_more"):
                 raise MinecraftError("safety_history_incomplete", "安全事件尚有积压，不能恢复游戏动作")
             resolved = None
             pending = self.context.pending
-            if (resolve_pending and pending and not (emergency or {}).get("life_changed")
+            if (resolve_pending and pending and not pending.get("retreat_started")
+                    and not (emergency or {}).get("life_changed")
                     and world["status"].get("dimension") == pending["dimension"] and self._matches(world, pending)):
                 resolved = deepcopy(pending["decision"])
                 self.context.pending = None
@@ -204,63 +208,136 @@ class Executor:
         finally:
             self.context.lock.release()
 
+    def _check_retreat_path(self, world, path, deadline, blocks):
+        origin = world["status"].get("pos")
+        if not valid_position(origin) or not 1 <= len(path) <= 2:
+            return {"reason": "invalid_retreat_path"}
+        previous = tuple(map(math.floor, origin))
+        for target in path:
+            if not valid_position(target):
+                return {"reason": "invalid_retreat_path"}
+            x, y, z = cell = tuple(map(math.floor, target))
+            ox, oy, oz = previous
+            if abs(x - ox) + abs(z - oz) != 1 or abs(y - oy) > 1:
+                return {"reason": "invalid_retreat_step", "pos": target}
+            checks = [((x, y - 1, z), SOLID_FLOORS, "unsafe_floor"),
+                      (cell, PASSABLE, "blocked_feet"),
+                      ((x, y + 1, z), PASSABLE, "blocked_head")]
+            if y > oy:
+                checks.extend([((ox, oy - 1, oz), SOLID_FLOORS, "unsafe_takeoff"),
+                               ((ox, oy + 2, oz), PASSABLE, "blocked_jump")])
+            elif y < oy:
+                checks.append(((x, oy + 1, z), PASSABLE, "blocked_descent"))
+            for pos, allowed, reason in checks:
+                if self.clock() >= deadline:
+                    raise MinecraftError("time_budget", "撤退路线检查预算耗尽")
+                if pos not in blocks:
+                    try:
+                        blocks[pos] = self._observe(world, "get_block", {"pos": list(pos)})
+                    except MinecraftError as exc:
+                        if exc.code not in {"not_loaded", "out_of_reach", "not_visible"}:
+                            raise
+                        blocks[pos] = {"error": exc.code}
+                block = blocks[pos]
+                if block.get("pos") != list(pos) or block.get("name") not in allowed:
+                    return {"pos": list(pos), "block": block.get("name"),
+                            "reason": block.get("error", reason)}
+            previous = cell
+        return None
+
+    def find_retreat_path(self, world, hazards, failed_targets, *, deadline):
+        """检查相邻一格或两格的直线路线，优先拉开与最近威胁的距离。"""
+        if not self.context.lock.acquire(blocking=False):
+            raise MinecraftError("busy", "执行器正忙")
+        try:
+            origin = world["status"].get("pos")
+            if not valid_position(origin) or world["status"].get("in_vehicle"):
+                return None, [{"reason": "invalid_retreat_origin"}]
+            x, y, z = map(math.floor, origin)
+
+            def distance(pos):
+                return min(math.dist(pos, hazard) for hazard in hazards)
+
+            current_distance = distance(origin)
+            routes = []
+            for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                for first_y in (y, y + 1, y - 1):
+                    first = [x + dx + 0.5, first_y, z + dz + 0.5]
+                    first_distance = distance(first)
+                    if tuple(first) in failed_targets or first_distance < current_distance + _RETREAT_DISTANCE_GAIN:
+                        continue
+                    routes.append([first])
+                    for second_y in (first_y, first_y + 1, first_y - 1):
+                        second = [x + 2 * dx + 0.5, second_y, z + 2 * dz + 0.5]
+                        if tuple(second) not in failed_targets and distance(second) >= first_distance + _RETREAT_DISTANCE_GAIN:
+                            routes.append([first, second])
+            # 同样能拉开距离时，优先水平路线。两格路线逐段核验。
+            routes.sort(key=lambda path: (distance(path[-1]), all(pos[1] == y for pos in path)), reverse=True)
+            blocks, failures = {}, []
+            for path in routes:
+                issue = self._check_retreat_path(world, path, deadline, blocks)
+                if issue is None:
+                    return path, failures
+                if issue not in failures:
+                    failures.append(issue)
+            return None, failures or [{"reason": "insufficient_threat_distance"}]
+        finally:
+            self.context.lock.release()
+
     def execute_survival(self, decision, world, *, deadline):
-        """只允许恢复控制器吃已有食物或走已验证撤退路径；不重放原未知动作。"""
+        """执行并验证本地撤退，沿用动作互斥与生命阶段检查。"""
         started, sent = self.clock(), False
         if not self.context.lock.acquire(blocking=False):
             return self._outcome("failed", error={"code": "busy"})
         result, uncertain = None, False
         try:
             name, args = decision.get("action"), deepcopy(decision.get("args", {}))
-            allowed = {"use_item": {"item", "timeout"}, "move_to": {"pos", "range", "timeout"}}
-            if name not in allowed or not isinstance(args, dict) or set(args) - allowed[name]:
-                raise ValueError("恢复只允许指定食物或撤退坐标")
+            if name != "move_to" or not isinstance(args, dict) or set(args) - {"pos", "range", "timeout"}:
+                raise ValueError("紧急分支只接受撤退移动")
             validate_action(name, args)
-            if (self.emergency or {}).get("code") not in {"hurt_emergency", "low_health", "nearby_hostile"}:
-                raise MinecraftError("survival_not_recoverable", "当前状态不允许恢复动作")
-            for endpoint, params in (("status", None), ("inventory", None),
+            if (self.emergency or {}).get("code") != "hurt_emergency":
+                raise MinecraftError("survival_not_recoverable", "当前状态不允许撤退")
+            for endpoint, params in (("status", None),
                                      ("events", {"since": world.get("events", {}).get("last_seq", 0), "limit": 50}),
                                      ("get_entities", {"radius": 16, "types": ["hostile"]})):
                 if self.clock() >= deadline:
-                    raise MinecraftError("time_budget", "恢复动作预算耗尽")
-                self._observe(world, endpoint, params)
+                    raise MinecraftError("time_budget", "撤退动作预算耗尽")
+                observed = self._observe(world, endpoint, params)
+                if endpoint == "get_entities" and not isinstance(observed.get("entities"), list):
+                    raise TransportError("get_entities: 无法确认撤退路线附近的威胁")
             emergency = self.inspect_safety(world)
             if emergency["life_changed"]:
                 return self._outcome("failed", error=emergency, emergency=emergency)
             if world["events"].get("has_more"):
-                raise MinecraftError("safety_history_incomplete", "安全事件尚有积压，不能发送恢复动作")
-            check_status(world["status"])
-            before = deepcopy(world["inventory"]["counts"])
-            if name == "use_item":
-                spec = prepare_item_action(name, args, world["inventory"])
-                if not self._validate_retreat(world, world["status"]["pos"], deadline):
-                    raise MinecraftError("unsafe_recovery_position", "无法确认当前地面安全")
-                if rank_targets(world, ["hostile"], radius=6, max_age_seconds=5,
-                                limit=max(1, len(world.get("entities", [])))):
-                    raise MinecraftError("retreat_required", "先撤离近身威胁再进食")
-            else:
-                target = args.get("pos")
-                if not self._validate_retreat(world, target, deadline):
-                    raise MinecraftError("no_verified_retreat", "撤退路径缺少地面或空间证据")
-                threats = rank_targets(world, ["hostile"], radius=6, max_age_seconds=5,
-                                       limit=max(1, len(world.get("entities", []))))
-                if not threats:
-                    outcome = self._outcome("success", result={"already_safe": True}, started=started)
-                    outcome["action_sent"] = False
-                    return outcome
-                origin = world["status"]["pos"]
-                if min(math.dist(target, t["pos"]) for t in threats) < min(math.dist(origin, t["pos"]) for t in threats) + 0.5:
-                    raise MinecraftError("no_verified_retreat", "撤退位置没有增加威胁距离")
-                spec = {"kind": "position", "pos": target, "range": 0.75, "horizontal": False}
+                raise MinecraftError("safety_history_incomplete", "安全事件尚有积压")
+            status = world["status"]
+            check_status(status)
+            path, target = decision.get("retreat_path"), args.get("pos")
+            if not isinstance(path, list) or not path or path[-1] != target or status.get("in_vehicle"):
+                raise MinecraftError("no_verified_retreat", "撤退路径参数或角色状态无效")
+            hazards = self.context.survival.retreat_hazards(world)
+            if not hazards:
+                outcome = self._outcome("success", result={"already_safe": True}, started=started)
+                outcome["action_sent"] = False
+                return outcome
+            issue = self._check_retreat_path(world, path, deadline, {})
+            if issue is not None:
+                raise MinecraftError("no_verified_retreat", "撤退路径缺少地面或空间证据", issue)
+            origin = status["pos"]
+            distances = [min(math.dist(pos, hazard) for hazard in hazards) for pos in [origin, *path]]
+            if any(after < before + _RETREAT_DISTANCE_GAIN for before, after in zip(distances, distances[1:])):
+                raise MinecraftError("no_verified_retreat", "撤退路径未远离危险位置",
+                                     {"reason": "insufficient_threat_distance"})
             if self.clock() >= deadline:
-                raise MinecraftError("time_budget", "恢复动作前预算耗尽")
-            args["timeout"] = min(args.get("timeout", 5000 if name == "use_item" else 2000),
-                                  max(1, int((deadline - self.clock()) * 1000)))
+                raise MinecraftError("time_budget", "撤退动作前预算耗尽")
+            args["timeout"] = min(args.get("timeout", 2000), max(1, int((deadline - self.clock()) * 1000)))
+            if self.context.pending is not None:
+                self.context.pending["retreat_started"] = True
             sent = True
             try:
                 result = self.api.act(name, args)
                 if not isinstance(result, dict):
-                    raise TransportError("恢复动作响应无效")
+                    raise TransportError("撤退动作响应无效")
             except TransportError:
                 uncertain = True
             except MinecraftError as exc:
@@ -269,10 +346,8 @@ class Executor:
                     uncertain = True
                 else:
                     raise
-            context = {"before": before, "spec": spec, "result": result}
         except (MinecraftError, TransportError, ValueError) as exc:
-            outcome = self._outcome("unknown" if sent and isinstance(exc, TransportError) else "failed",
-                                    error=self._error(exc), emergency=self.emergency, started=started)
+            outcome = self._outcome("failed", error=self._error(exc), emergency=self.emergency, started=started)
             outcome["action_sent"] = sent
             return outcome
         finally:
@@ -280,21 +355,28 @@ class Executor:
         try:
             snapshot = self.recovery_snapshot(world, deadline=deadline)
             emergency = snapshot["emergency"]
-            verified = not emergency["life_changed"] and self._matches(world, context)
+            life_changed = (emergency or {}).get("life_changed")
+            landed = world["status"].get("pos")
+            verified = (not life_changed and world["status"].get("dimension") == status.get("dimension")
+                        and valid_position(landed)
+                        and tuple(map(math.floor, landed)) == tuple(map(math.floor, target)))
             outcome = self._outcome("success" if verified else "unknown" if uncertain else "failed",
                                     result=result, error=None if verified else {"code": "postcondition_failed"},
-                                    verification={"verified": verified, "before": before,
-                                                  "after": deepcopy(world["inventory"]["counts"])},
-                                    emergency=emergency if emergency["life_changed"] else None, started=started)
+                                    verification={"verified": bool(verified), "before_pos": origin, "after_pos": landed},
+                                    emergency=emergency if life_changed else None, started=started)
         except (MinecraftError, TransportError, ValueError) as exc:
-            outcome = self._outcome("unknown", result=result, error=self._error(exc), started=started)
+            outcome = self._outcome("unknown", result=result, error=self._error(exc),
+                                    emergency=self.emergency, started=started)
         outcome["action_sent"] = sent
         return outcome
 
-    def complete_survival_recovery(self, world, *, quiet_since, life_sync=False):
+    def complete_survival_recovery(self, world, *, quiet_since, deadline, life_sync=False):
         if self.has_pending:
             raise MinecraftError("survival_recovered_pending", "原动作仍未确认，不能恢复普通任务")
-        self.context.survival.complete_recovery(world, quiet_since=quiet_since, life_sync=life_sync)
+        if (self.emergency or {}).get("code") == "hurt_emergency" and not self.validate_retreat(
+                world, world["status"].get("pos"), deadline=deadline):
+            raise MinecraftError("unsafe_recovery_position", "无法确认角色已在安全地面")
+        return self.context.survival.complete_recovery(world, quiet_since=quiet_since, life_sync=life_sync)
 
     def _targets(self, world):
         return rank_targets(world, limit=max(1, len(world.get("blocks", [])) + len(world.get("entities", []))))

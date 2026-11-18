@@ -104,6 +104,12 @@ class RuntimePlannerTest(TestCase):
 
     def test_hybrid_planning_does_not_bypass_hurt_stop(self):
         class HurtAPI(FakeAPI):
+            def observe(self, name, args=None):
+                result = super().observe(name, args)
+                if name == "status" and self.actions:
+                    result["health"] = 9
+                return result
+
             def act(self, name, args):
                 return {**super().act(name, args), "interrupted_by": "hurt"}
         api = HurtAPI()

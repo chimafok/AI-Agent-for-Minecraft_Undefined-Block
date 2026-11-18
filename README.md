@@ -33,7 +33,7 @@ cd harness
 python -B -m mcagent.runner --goal "采集木头并制作工作台" --goal-item crafting_table --log ..\test\bot-run.jsonl
 ```
 
-默认目标是采集原木、合成木板并获得工作台，最多 60 轮、900 秒。真实模式默认使用 `--planning-mode llm` 逐轮规划，工作台任务可显式选择 `--planning-mode hybrid`。线上只在确认任务完成、步数或总时间用尽、收到 Ctrl+C 时主动断开 Bot 并注销。总时间包括进服和暂停恢复。一个角色同一时间只运行一个控制程序。
+默认目标是采集原木、合成木板并获得工作台，最多 60 轮、900 秒。真实模式默认使用 `--planning-mode hybrid`，工作台任务由模型作出首次决策，后续使用固定技能。可显式选择 `--planning-mode llm` 逐轮规划。线上只在确认任务完成、步数或总时间用尽、收到 Ctrl+C 时主动断开 Bot 并注销。总时间包括进服和暂停恢复。一个角色同一时间只运行一个控制程序。
 
 游戏 API 默认是校内端点 `https://apiin.nmo.net.cn/api/v1`。校外运行前设置 `MC_AGENT_API_URL=https://mc-api.windywindie.top/api/v1`。模型 API 默认使用 `https://api.nju-aia.com/v1`，也可通过 `LLM_BASE_URL` 指定兼容 Chat Completions 的服务地址。
 

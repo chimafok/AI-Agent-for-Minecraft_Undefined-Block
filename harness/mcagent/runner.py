@@ -23,7 +23,7 @@ from .recovery import RecoveryPolicy, sanitize
 from .state import RunnerLease
 from .runtime_planner import PlanningInterrupted, RuntimePlanner, decide_with_safety
 from .skills.crafting import LOGS, WorkbenchSkill
-from .skills.survival import FOODS, SurvivalRecovery
+from .skills.survival import SurvivalRecovery
 
 DEFAULT_GOAL = "从空背包开始，通过采集木头，合成并获得 crafting_table；保持存活。"
 DEFAULT_LOG_FILE = Path(__file__).resolve().parents[2] / "test" / "trajectory.jsonl"
@@ -190,7 +190,7 @@ class Runner:
         self._running = False
         self.survival_recovery = survival_recovery
         self._survival_actions = 0
-        self._survival_action_unconfirmed = False
+        self._uncertain_retreat_moves = set()
         self._planning_inflight = None
         self.keep_connected, self.session_poll_seconds = keep_connected, session_poll_seconds
         self.session_wait_seconds = session_wait_seconds
@@ -378,16 +378,16 @@ class Runner:
         if self._next_step + self._survival_actions > self.max_steps:
             return self._end_session("step_budget", reason)
         quiet_since = self.clock()
-        next_survival_retry = quiet_since + self.session_wait_seconds
         life_cleared = (self.executor.emergency or {}).get("life_changed", False)
-        food_counts = {item: (self.world or {}).get("inventory", {}).get("counts", {}).get(item, 0) for item in FOODS}
         cause = (self._last_stop_error or reason) if reason == "recovery_exhausted" else reason
         self.record({"type": "session_paused", "why": reason, "cause": cause, "connected_policy": "task_budget",
                      "pending_action": self.executor.has_pending,
                      "remaining_seconds": deadline - quiet_since})
         attempt = 0
         while (remaining := deadline - self.clock()) > 0:
-            self.sleep(min(self.session_poll_seconds, remaining))
+            retreating = (self.executor.emergency or {}).get("code") == "hurt_emergency"
+            poll_seconds = min(1, self.session_poll_seconds) if retreating else self.session_poll_seconds
+            self.sleep(min(poll_seconds, remaining))
             if self.clock() >= deadline:
                 break
             attempt += 1
@@ -412,8 +412,6 @@ class Runner:
                          and not world["events"].get("has_more")
                          and not world["issues"]
                          and not any(key in world["errors"] for key in ("events", "get_entities", "advancements")))
-                new_food = any(world["inventory"]["counts"].get(item, 0) > count for item, count in food_counts.items())
-                food_counts = {item: world["inventory"]["counts"].get(item, 0) for item in FOODS}
                 if ready and not emergency and self.executor.has_pending:
                     decision = self.executor.pending_decision
                     execution = self.executor.reconcile(world, deadline=deadline)
@@ -428,10 +426,10 @@ class Runner:
                     status = world["status"]
                 if ready and emergency and not self.executor.has_pending:
                     try:
-                        self.executor.complete_survival_recovery(world, quiet_since=quiet_since,
-                                                                  life_sync=emergency["life_changed"])
-                        emergency = None
-                        self._survival_action_unconfirmed = False
+                        emergency = self.executor.complete_survival_recovery(
+                            world, quiet_since=quiet_since, deadline=deadline, life_sync=emergency["life_changed"])
+                        if not emergency:
+                            self._uncertain_retreat_moves.clear()
                     except MinecraftError:
                         pass
                 inflight = self._planning_inflight is not None and not self._planning_inflight.is_set()
@@ -441,13 +439,13 @@ class Runner:
                     "health": status.get("health"), "food": status.get("food"),
                     "pending_action": self.executor.has_pending, "model_inflight": inflight,
                     "emergency": (emergency or {}).get("code")}})
-                if (ready and self.survival_recovery and not self.executor.has_pending
-                        and not self._survival_action_unconfirmed
-                        and (emergency or {}).get("code") in {"hurt_emergency", "low_health", "nearby_hostile"}
-                        and (new_food or self.clock() >= next_survival_retry)):
-                    self._handle_safety(emergency, self._next_step - 1, deadline)
+                if (ready and self.survival_recovery and (emergency or {}).get("code") == "hurt_emergency"
+                        and (not self.executor.has_pending or self.executor.context.survival.retreat_hazards(world))):
+                    stop = self._handle_safety(emergency, self._next_step - 1, deadline)
                     life_cleared = life_cleared or (self.executor.emergency or {}).get("life_changed", False)
-                    next_survival_retry = self.clock() + self.session_wait_seconds
+                    if stop is None:
+                        self.record({"type": "session_resumed", "why": reason, "step": self._next_step})
+                        return "resume"
                     if self._next_step + self._survival_actions > self.max_steps:
                         return self._end_session("step_budget", reason)
                     continue
@@ -497,8 +495,7 @@ class Runner:
         return None
 
     def _handle_safety(self, emergency, step, deadline, *, snapshot=None, execution=None):
-        if (not self.survival_recovery or emergency["life_changed"] or emergency["code"] not in
-                {"hurt_emergency", "low_health", "nearby_hostile"}):
+        if not self.survival_recovery or emergency["life_changed"] or emergency["code"] != "hurt_emergency":
             return self._stop_for_safety(emergency, step, deadline, snapshot=snapshot, execution=execution)
         self.record({"type": "emergency", "step": step, "error": emergency, "strategy": "survival_recovery",
                      "observation": snapshot, "execution": execution})
@@ -506,32 +503,27 @@ class Runner:
         recovery = SurvivalRecovery(self.executor, clock=self.clock, sleep=self.sleep, max_seconds=recovery_window)
         result = recovery.run(self.world, deadline=deadline,
                               max_actions=max(0, min(6, self.max_steps - step - self._survival_actions)),
+                              uncertain_moves=self._uncertain_retreat_moves,
                               record=lambda row: self.record({"step": step, **row}))
         self._survival_actions += result["actions"]
         self.events_seq = max(self.events_seq, (self.world or {}).get("events", {}).get("last_seq", 0))
         self.record({"type": "survival_recovery", "step": step, "result": result})
-        if result["status"] == "unknown":
-            self._survival_action_unconfirmed = True
         current = self.executor.emergency or emergency
         if result["status"] == "life_changed" or current["life_changed"]:
             return self._stop_for_safety(current, step, deadline, snapshot=snapshot, execution=execution)
         if result["status"] != "recovered":
             return self._stop_for_safety(current, step, deadline, snapshot=snapshot, execution=execution,
                                          record_emergency=False, survival_reason=result["reason"])
-        reason = None
         if self.executor.has_pending:
             reason = "survival_recovered_pending"
-        elif self._planning_inflight is not None and not self._planning_inflight.is_set():
-            reason = "survival_recovered_waiting_model"
-        if reason:
             self.record({"type": "stop", "step": step, "why": reason})
             return reason
         try:
-            self.executor.complete_survival_recovery(self.world, quiet_since=result["quiet_since"])
+            self.executor.complete_survival_recovery(self.world, quiet_since=result["quiet_since"], deadline=deadline)
         except MinecraftError as exc:
             return self._stop_for_safety(current, step, deadline, record_emergency=False,
                                          survival_reason=exc.code)
-        self._planning_inflight = None
+        self._uncertain_retreat_moves.clear()
         self.consecutive_failures = 0
         self.recent.append({"step": step, "action": "survival_recovery", "result": result, "error": None})
         self.recent = self.recent[-8:]
@@ -548,7 +540,7 @@ class Runner:
                          "observation": snapshot, "execution": execution,
                          "pending_decision": pending})
         if emergency["life_changed"]:
-            self._survival_action_unconfirmed = False
+            self._uncertain_retreat_moves.clear()
             self.known_positions.clear()
             self.recent.clear()
             self._exhausted_targets.clear()
@@ -836,8 +828,8 @@ def main(argv=None):
     parser.add_argument("--goal-item", default="crafting_table",
                         help="Inventory item that determines success; empty disables completion check")
     parser.add_argument("--max-steps", type=int, default=60)
-    parser.add_argument("--planning-mode", choices=("hybrid", "llm"), default="llm",
-                        help="默认 llm 逐轮规划；工作台目标可选 hybrid 连续执行技能")
+    parser.add_argument("--planning-mode", choices=("hybrid", "llm"), default="hybrid",
+                        help="默认 hybrid，工作台任务可连续执行技能；llm 为逐轮模型规划")
     parser.add_argument("--model-timeout", type=float, default=None,
                         help="Optional model request timeout; defaults to the model client's setting")
     parser.add_argument("--goal-count", type=int, default=1,
@@ -850,7 +842,7 @@ def main(argv=None):
     parser.add_argument("--stop-on-incomplete", action="store_true",
                         help="兼容旧命令，线上忽略；短测请设置较小的任务预算")
     parser.add_argument("--session-wait-seconds", type=float, default=30,
-                        help="重复尝试补血或撤退的间隔，默认 30 秒")
+                        help="单轮生存恢复时间上限，默认 30 秒")
     parser.add_argument("--log", default=str(DEFAULT_LOG_FILE))
     opts = parser.parse_args(argv)
     keep_connected = not opts.offline_demo

@@ -91,10 +91,10 @@ def main(argv=None):
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--stop-on-incomplete", action="store_true", help="兼容旧命令，线上忽略")
     parser.add_argument("--session-wait-seconds", type=float, default=30,
-                        help="重复尝试补血或撤退的间隔，默认 30 秒")
+                        help="单轮生存恢复时间上限，默认 30 秒")
     parser.add_argument("--llm", action="store_true", help="在线验收时使用既有 B Planner")
-    parser.add_argument("--planning-mode", choices=("hybrid", "llm"), default="llm",
-                        help="开启模型时默认 llm 逐轮规划，可选 hybrid 连续执行技能")
+    parser.add_argument("--planning-mode", choices=("hybrid", "llm"), default="hybrid",
+                        help="开启模型时默认 hybrid 连续执行技能；llm 为逐轮模型规划")
     parser.add_argument("--model-timeout", type=float, default=None, help="可选的模型请求超时，默认沿用模型客户端设置")
     parser.add_argument("--max-steps", type=int, default=12)
     parser.add_argument("--max-seconds", type=int, default=120)
