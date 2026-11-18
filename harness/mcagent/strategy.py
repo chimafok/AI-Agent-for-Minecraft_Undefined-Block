@@ -1455,6 +1455,24 @@ def pillar_decision(world):
     return None
 
 
+def is_actually_trapped(world):
+    """True only when solid blocks are observed on all four sides.
+
+    A slowdown inside a corridor the bot dug itself is not a trap: the sides are
+    open, and breaking the ceiling "to escape" would wreck the mine and can open
+    into something worse.  Requiring all four sides to be observed solid keeps
+    the escape primitives for the closed-in case they were written for.
+    """
+    pos = _pos(world)
+    if pos is None:
+        return False
+    solid = 0
+    for offset in SIDE_OFFSETS:
+        if _neighbor_block(world, offset) is not None:
+            solid += 1
+    return solid == len(SIDE_OFFSETS)
+
+
 def unstick_decision(world):
     """Escape a trap, alternating between the three things that work.
 
@@ -1524,11 +1542,16 @@ def decide(world, *, goal=None, goal_item=None):
     # `target_attempt_exhausted` is the wrapper the runtime reports once the
     # per-target recovery budget runs out; its cause is still path_not_found.
     trapped = (_last_error_code(world) in TRAPPED_CODES or _stuck_moves(world))
-    if trapped:
+    if trapped and is_actually_trapped(world):
         escape = unstick_decision(world)
         if escape is not None:
             escape["reason"] = "[trapped] " + escape["reason"]
             return escape
+    elif trapped:
+        # Boxed in by our own tunnel, not by the world: re-observe instead of
+        # breaking the ceiling or the floor of the corridor.
+        return {"reason": "path stalled in an open corridor; re-observe",
+                "action": "wait", "args": {"seconds": 1}}
 
     # A fight we are confident of winning takes priority: clearing the mob is
     # what unblocks the mining that comes next, and letting it stand there just
