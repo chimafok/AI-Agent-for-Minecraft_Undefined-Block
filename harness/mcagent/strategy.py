@@ -604,6 +604,35 @@ def chat_decision(world):
             "action": "chat", "args": {"message": chat_reply(player, text)}}
 
 
+TORCH_LIGHT_RADIUS = 8
+
+
+def torch_decision(world):
+    """Place a torch when mining somewhere dark.
+
+    A branch mine without light is a mob farm: every corridor past the first
+    eight blocks spawns.  When we carry torches and no torch is observed within
+    TORCH_LIGHT_RADIUS, drop one at the feet.
+    """
+    counts = _counts(world)
+    if counts.get("torch", 0) <= 0:
+        return None
+    home = _pos(world)
+    if home is None:
+        return None
+    # Not underground (or not mining): leave the surface alone.
+    if home[1] > 56:
+        return None
+    for block in (world or {}).get("blocks") or []:
+        if block.get("name") != "torch":
+            continue
+        gap = _distance(home, block.get("pos"))
+        if gap is not None and gap <= TORCH_LIGHT_RADIUS:
+            return None
+    return {"reason": "mine is going dark; place a torch",
+            "action": "place", "args": {"item": "torch"}}
+
+
 def loot_decision(world):
     """Walk onto the drop of the dig we just made.
 
@@ -1635,6 +1664,12 @@ def decide(world, *, goal=None, goal_item=None):
             return escape
         return {"reason": "trapped but nothing safe to break; re-observe",
                 "action": "wait", "args": {"seconds": 1}}
+
+    # Keep the mine lit: a torch in reach is worth more than three more metres
+    # of tunnel, because unlit corridors spawn mobs behind us.
+    torch = torch_decision(world)
+    if torch is not None:
+        return torch
 
     # A fight we are confident of winning takes priority: clearing the mob is
     # what unblocks the mining that comes next, and letting it stand there just

@@ -159,6 +159,12 @@ def quick_action(world, goal_item=None):
         return {"reason": "quick: craft the stone pickaxe",
                 "action": "craft", "args": {"item": "stone_pickaxe", "count": 1}}
 
+    # --- torches (spawn-proofing while mining) --------------------------
+    if (_allows(allowed, "torch") and counts.get("coal", 0) >= 1
+            and counts.get("stick", 0) >= 1 and counts.get("torch", 0) < 8):
+        return {"reason": "quick: craft torches so the mine stays lit",
+                "action": "craft", "args": {"item": "torch", "count": 4}}
+
     # --- furnace --------------------------------------------------------
     furnace_placed = _placed(world, "furnace")
     if (_allows(allowed, "furnace") and counts.get("stone_pickaxe")
