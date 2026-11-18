@@ -260,9 +260,15 @@ SHELTER_BLOCKS = ("dirt", "cobblestone", "cobbled_deepslate", "oak_planks",
 
 
 def _distance(a, b):
+    """True 3D distance.
+
+    This used to be a Chebyshev (max-axis) metric, which understates diagonal
+    and vertical gaps: a block one floor up looks 1 away but is 1.4, and
+    "reachable" checks then send digs to cells the bot cannot touch.
+    """
     if not (isinstance(a, list) and isinstance(b, list) and len(a) == 3 and len(b) == 3):
         return None
-    return max(abs(a[0] - b[0]), abs(a[1] - b[1]), abs(a[2] - b[2]))
+    return math.dist([float(v) for v in a], [float(v) for v in b])
 
 
 def threat_points(world):
@@ -893,8 +899,9 @@ def _candidates(world):
         name = block.get("name")
         if not (isinstance(pos, list) and len(pos) == 3 and isinstance(name, str)):
             continue
-        distance = max(abs(pos[0] - origin[0]), abs(pos[1] - origin[1]),
-                       abs(pos[2] - origin[2]))
+        # True 3D distance, matching member A's ranking: a Chebyshev metric
+        # understates a target one floor up and lets the bot dig out of reach.
+        distance = _distance([pos[0], pos[1], pos[2]], origin)
         out.append({"kind": "block", "name": name, "pos": list(pos),
                     "distance": distance, "score": distance, "risk": 0,
                     "dig": {"pos": list(pos), "collect": True},
@@ -1539,6 +1546,20 @@ def _decide_for(world, objective):
                 return {"reason": f"{prefix}need a furnace in reach to smelt {craft['item']}",
                         "action": "find_blocks",
                         "args": {"types": ["furnace"], "radius": SEARCH_RADIUS, "limit": 4}}
+            # Use true 3D distance: the candidate list ranks by a cheap
+            # Chebyshev metric, which understates gaps across floors.
+            home = _pos(world)
+            furnace_pos = furnace.get("pos")
+            if home is not None and isinstance(furnace_pos, list):
+                gap = _distance(home, furnace_pos)
+            else:
+                gap = furnace.get("distance")
+            if isinstance(gap, (int, float)) and gap > REACH:
+                # The furnace was left behind while we mined; walk back to it,
+                # the window can only be opened from arm's length.
+                return {"reason": f"{prefix}walk back to the furnace to smelt {craft['item']}",
+                        "action": "move_to",
+                        "args": {"pos": [round(v) for v in furnace["pos"]], "range": 2}}
             recipe = tg.RECIPES.get(craft["abstract"]) or {}
             ingredients = [{"op": "put", "from": "inventory", "item": name, "count": amount}
                            for name, amount in (recipe.get("inputs") or {}).items()]
