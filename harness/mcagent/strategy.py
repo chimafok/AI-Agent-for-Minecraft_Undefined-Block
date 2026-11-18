@@ -14,7 +14,11 @@ already ranked) are answered here; open-ended choices fall through to the LLM.
 """
 from __future__ import annotations
 
+import json
+import math
+
 from . import advancements as adv
+from . import quick_actions
 from . import task_graph as tg
 
 # Intent labels, ordered by urgency.
@@ -106,9 +110,15 @@ def _food(status):
 
 
 def _pos(world):
+    """The block cell the bot occupies (floored, not rounded).
+
+    ``round`` is wrong here: a bot at x=-12280.5 stands in cell -12281, and
+    rounding puts every neighbour calculation one block off, which then fails
+    the executor's grounding check.
+    """
     raw = _status(world).get("pos")
     if isinstance(raw, list) and len(raw) == 3:
-        return [round(v) for v in raw]
+        return [math.floor(v) for v in raw]
     return None
 
 
@@ -221,7 +231,11 @@ TARGET_DANGER_RADIUS = 10   # a target this close to a mob is contaminated
 FLEE_TRIGGER_RADIUS = 10    # any hostile this close and we break contact
 FLEE_SAFE_RADIUS = 16       # distance that counts as "got away"
 FLEE_MAX_RADIUS = 32        # keep going this far before hiding
-LONER_RADIUS = 12           # a mob counts as alone when no other is this close
+LONER_RADIUS = 12
+# Error codes that mean the bot cannot walk where it wants (	arget_attempt_exhausted#n# is the runtime's wrapper around a failed path search).
+# Drops sit on the ground and are only collected within about one block.
+PICKUP_RADIUS = 1.2
+TRAPPED_CODES = {'path_not_found', 'stalled', 'out_of_reach', 'target_attempt_exhausted', 'interrupted'}           # a mob counts as alone when no other is this close
 
 FOOD_BLOCKS = ("hay_block", "sweet_berry_bush", "carrots", "potatoes", "wheat", "melon")
 FOOD_ANIMALS = ("cow", "pig", "chicken", "sheep", "rabbit")
@@ -422,7 +436,10 @@ def bunker_step(world):
     counts = _counts(world)
     if pos is None:
         return None
-    below = [pos[0], pos[1] - 1, pos[2]]
+    floor = _neighbor_block(world, (0, -1, 0))
+    if floor is None:
+        return None  # no observed floor to dig into
+    below = [int(v) for v in floor["pos"]]
     sunk = 0
     for entry in reversed(recent_actions(world)):
         args = entry.get("args") or {}
@@ -445,13 +462,33 @@ def bunker_step(world):
 
 
 def flee_decision(world, threat, distance):
-    """Put ``distance`` blocks between us and the threat."""
-    pos = _pos(world)
-    target = _away_from(pos, threat.get("pos"), distance)
-    if target is None:
-        return None
-    return {"reason": f"flee {threat['name']} at {threat.get('dist')}m",
-            "action": "move_to", "args": {"pos": target, "range": 2}}
+    """Move away from the threat using a target the executor will accept.
+
+    The executor only lets ``move_to`` aim at coordinates that were actually
+    observed (``ungrounded_target`` otherwise), so a freshly computed "run 16
+    blocks that way" point is always rejected.  Pick the furthest *observed*
+    block from the mob instead, and only fall back to escaping when there is
+    nothing to walk toward.
+    """
+    threat_pos = threat.get("pos")
+    best = None
+    best_gap = -1
+    for candidate in (world or {}).get("candidates") or []:
+        if candidate.get("kind") != "block":
+            continue
+        pos = candidate.get("pos")
+        if not isinstance(pos, list):
+            continue
+        gap = _distance(pos, threat_pos) if isinstance(threat_pos, list) else 0
+        if gap > best_gap:
+            best, best_gap = candidate, gap
+    if best is not None and best_gap > 0:
+        return {"reason": f"flee {threat['name']} at {threat.get('dist')}m "
+                          f"toward {best.get('name')}",
+                "action": "move_to",
+                "args": {"pos": [round(v) for v in best["pos"]], "range": 2}}
+    # Nothing observed to run toward: dig out or climb instead.
+    return unstick_decision(world)
 
 
 # ---- chat ---------------------------------------------------------------
@@ -510,6 +547,131 @@ def chat_decision(world):
         return None  # mid-fight, stay quiet
     return {"reason": f"reply to {player}: {text[:24]}",
             "action": "chat", "args": {"message": chat_reply(player, text)}}
+
+
+def loot_decision(world):
+    """Walk onto the drop of the dig we just made.
+
+    ``dig`` never picks anything up: the item falls on the ground and has to be
+    collected within about one block.  The dig result reports ``gained``, so an
+    empty ``gained`` means the drop is still out there.
+    """
+    for entry in reversed(recent_actions(world)):
+        if entry.get("action") != "dig":
+            return None
+        result = _entry_result(entry)
+        if result is None:
+            return None
+        if result.get("gained"):
+            return None  # already in the bag
+        args = entry.get("args") or {}
+        pos = args.get("pos")
+        if not (isinstance(pos, list) and len(pos) == 3):
+            return None
+        home = _pos(world)
+        if home is not None and _distance(home, pos) <= PICKUP_RADIUS:
+            return None  # close enough, pickup happens automatically
+        return {"reason": f"pick up the drop of {result.get('dug') or 'the block'}",
+                "action": "move_to",
+                "args": {"pos": [round(v) for v in pos], "range": 1}}
+    return None
+
+
+def climb_decision(world):
+    """After the cell overhead was dug out, step up into it.
+
+    The API has no jump action, so pillar-up is impossible; the only vertical
+    move available is having the pathfinder hop one block into an opened cell.
+    This converts "dug overhead" into "now stand there".
+    """
+    pos = _pos(world)
+    if pos is None:
+        return None
+    below = [math.floor(pos[0]), math.floor(pos[1]), math.floor(pos[2])]
+    for entry in reversed(recent_actions(world)):
+        if entry.get("action") != "dig":
+            return None
+        result = _entry_result(entry)
+        if result is None or result.get("error"):
+            return None
+        args = entry.get("args") or {}
+        dig_pos = args.get("pos")
+        if not (isinstance(dig_pos, list) and len(dig_pos) == 3):
+            return None
+        if [math.floor(v) for v in dig_pos] == [below[0], below[1] + 1, below[2]]:
+            target = [below[0], below[1] + 1, below[2]]
+            return {"reason": f"climb into the opened cell at {target}",
+                    "action": "move_to", "args": {"pos": target, "range": 1}}
+        return None
+    return None
+
+
+def death_loot_decision(world):
+    """After a respawn, try once to walk back and pick up our own drops.
+
+    Dying means mobs were near the corpse, so this is deliberately one attempt:
+    abort if health is still low or more than one hostile is close, and never
+    try twice for the same death.  The point is to save gear when it is cheap,
+    not to feed a second death.
+    """
+    events = ((world or {}).get("events") or {}).get("events") or []
+    death_pos = None
+    for event in reversed(events):
+        if isinstance(event, dict) and event.get("type") == "death":
+            pos = event.get("pos")
+            if isinstance(pos, list) and len(pos) == 3:
+                death_pos = [round(v) for v in pos]
+            break
+    if death_pos is None:
+        return None
+    home = _pos(world)
+    if home is None:
+        return None
+    if _health(_status(world)) < 14:
+        return None
+    # One attempt only: if we already moved toward that spot, stop.
+    for entry in recent_actions(world):
+        if entry.get("action") != "move_to":
+            continue
+        args = entry.get("args") or {}
+        target = args.get("pos")
+        if (isinstance(target, list) and len(target) == 3
+                and _distance(target, death_pos) <= 3):
+            return None
+    hostiles = [t for t in threats(world) if t.get("class") != "animal"]
+    if len(hostiles) > 1:
+        return None
+    return {"reason": f"recover drops at the death spot {death_pos}",
+            "action": "move_to",
+            "args": {"pos": death_pos, "range": 1}}
+
+
+def _block_at(world, pos):
+    """The observed block at exactly ``pos`` (floored), or None.
+
+    Member C grounds every coordinate against member A's observation, so the
+    strategy must never invent a cell: if this returns None the cell was not
+    observed and digging it would be rejected downstream.
+    """
+    if not (isinstance(pos, list) and len(pos) == 3):
+        return None
+    target = [math.floor(v) for v in pos]
+    for block in (world or {}).get("blocks") or []:
+        block_pos = block.get("pos")
+        if (isinstance(block_pos, list) and len(block_pos) == 3
+                and [math.floor(v) for v in block_pos] == target):
+            return block
+    return None
+
+
+def _neighbor_block(world, offset):
+    """Observed block at ``current position + offset``, or None."""
+    pos = _pos(world)
+    if pos is None:
+        return None
+    target = [math.floor(pos[0]) + offset[0], math.floor(pos[1]) + offset[1],
+              math.floor(pos[2]) + offset[2]]
+    return _block_at(world, [float(v) for v in target])
 
 
 def survival_decision(world, allow_fight=False):
@@ -576,7 +738,7 @@ def station_available(world, station, max_distance=None):
     does not count.  This was the cause of an endless "craft pickaxe" loop.
     """
     limit = REACH + 0.5 if max_distance is None else max_distance
-    for candidate in (world or {}).get("candidates") or []:
+    for candidate in _candidates(world):
         if candidate.get("kind") != "block" or candidate.get("name") != station:
             continue
         distance = candidate.get("distance")
@@ -645,14 +807,49 @@ def _abstract_for_concrete(name):
     return None
 
 
-def pick_candidate(world, names, max_risk=2, avoid_mobs=True):
-    """Closest safe candidate whose block name is in ``names``.
+def _candidates(world):
+    """Ranked targets, built locally when member A's ranking is unavailable.
 
-    With ``avoid_mobs`` set, blocks sitting inside a mob's danger radius are
-    skipped so the bot walks to a quiet corner instead of into a fight.
+    ``rank_targets`` grounds every candidate against the raw observation ledger,
+    which the Runner trims out of the snapshot handed to the planner -- so on
+    the live path ``world["candidates"]`` can legitimately be empty even though
+    ``world["blocks"]`` is full.  Falling back to a plain distance ranking keeps
+    the strategy working; execution still validates the coordinates.
+    """
+    given = (world or {}).get("candidates") or []
+    if given:
+        return given
+    origin = _pos(world)
+    if origin is None:
+        return []
+    out = []
+    for block in (world or {}).get("blocks") or []:
+        if not isinstance(block, dict):
+            continue
+        pos = block.get("pos")
+        name = block.get("name")
+        if not (isinstance(pos, list) and len(pos) == 3 and isinstance(name, str)):
+            continue
+        distance = max(abs(pos[0] - origin[0]), abs(pos[1] - origin[1]),
+                       abs(pos[2] - origin[2]))
+        out.append({"kind": "block", "name": name, "pos": list(pos),
+                    "distance": distance, "score": distance, "risk": 0,
+                    "dig": {"pos": list(pos), "collect": True},
+                    "move_to": {"x": pos[0], "z": pos[2], "range": 2}})
+    out.sort(key=lambda c: c["score"])
+    return out
+
+
+def pick_candidate(world, names, max_risk=2, avoid_mobs=True):
+    """Closest acceptable candidate whose block name is in ``names``.
+
+    With ``avoid_mobs`` set, blocks inside a mob's danger radius are avoided --
+    but only as a preference.  When every candidate is contested the closest one
+    is returned anyway: standing still forever is worse than working near a mob.
     """
     best = None
-    for target in (world or {}).get("candidates") or []:
+    fallback = None
+    for target in _candidates(world):
         if target.get("kind") != "block":
             continue
         if target.get("name") not in names:
@@ -661,10 +858,12 @@ def pick_candidate(world, names, max_risk=2, avoid_mobs=True):
         if isinstance(risk, (int, float)) and risk > max_risk:
             continue
         if avoid_mobs and not block_is_safe(world, target.get("pos")):
+            if fallback is None or target.get("score", 0) < fallback.get("score", 0):
+                fallback = target
             continue
         if best is None or target.get("score", 0) < best.get("score", 0):
             best = target
-    return best
+    return best if best is not None else fallback
 
 
 def gather_decision(world, target):
@@ -701,9 +900,13 @@ def descend_decision(world, target_y=52):
         return None
     if pos[1] <= target_y:
         return None
-    below = [pos[0], pos[1] - 1, pos[2]]
-    return {"reason": f"descend toward y={target_y}, dig {below} after checking it is solid",
-            "action": "dig", "args": {"pos": below, "collect": True}}
+    block = _neighbor_block(world, (0, -1, 0))
+    if block is None:
+        return None  # the floor was not observed; do not dig blind
+    return {"reason": f"descend toward y={target_y}, dig observed "
+                      f"{block.get('name')} below",
+            "action": "dig",
+            "args": {"pos": [int(v) for v in block["pos"]], "collect": True}}
 
 
 def choose_objective(world, limit=10, exclude=None):
@@ -723,7 +926,12 @@ def choose_objective(world, limit=10, exclude=None):
     counts = _counts(world)
     skip = set(exclude or ())
     scored = []
-    for advancement_id, meta in adv.ADVANCEMENTS.items():
+    # Only entries with an executable plan can be chosen, so iterate that small
+    # table instead of all 120 achievements -- the loop runs every step.
+    for advancement_id in tg.ADVANCEMENT_PLANS:
+        meta = adv.ADVANCEMENTS.get(advancement_id)
+        if meta is None:
+            continue
         if meta["points"] <= 0 or meta["scored"] == "no":
             continue
         if advancement_id in done or advancement_id in skip:
@@ -733,7 +941,7 @@ def choose_objective(world, limit=10, exclude=None):
         plan = tg.plan_for_advancement(advancement_id, counts)
         if plan is None:
             continue
-        cost = tg.estimate_cost(plan)
+        cost = tg.estimate_cost(plan, counts)
         # A target whose only accessible material sits next to a mob is a
         # detour, not a task: price it out of the running.
         penalty = 40 if objective_contaminated(world, {"plan": plan}) else 0
@@ -749,6 +957,50 @@ def choose_objective(world, limit=10, exclude=None):
     return best
 
 
+def _entry_result(entry):
+    """The action result of a recent entry, whether stored as dict or JSON text."""
+    result = entry.get("result")
+    if isinstance(result, str):
+        try:
+            result = json.loads(result)
+        except (ValueError, TypeError):
+            return None
+    return result if isinstance(result, dict) else None
+
+
+def _stuck_moves(world, threshold=2):
+    """True when the last few moves all ended at the same position.
+
+    The server answers a failed path with a normal result carrying the bot's
+    unchanged position -- no error code at all -- so a trap can only be spotted
+    by comparing where each move actually stopped.  The Runner stores results as
+    compact JSON text, hence the parsing.
+    """
+    positions = []
+    for entry in reversed(recent_actions(world)):
+        if entry.get("action") != "move_to":
+            break
+        result = _entry_result(entry)
+        pos = result.get("pos") if result else None
+        if not (isinstance(pos, list) and len(pos) == 3):
+            return False
+        positions.append(tuple(round(v) for v in pos))
+        if len(positions) >= threshold:
+            break
+    return len(positions) >= threshold and len(set(positions)) == 1
+
+
+def _last_error_code(world):
+    """Error code of the most recent action, or None."""
+    for entry in reversed(recent_actions(world)):
+        error = entry.get("error")
+        if isinstance(error, dict) and error.get("code"):
+            return str(error["code"])
+        if entry.get("action"):
+            return None
+    return None
+
+
 def recent_actions(world, limit=8):
     """The last few action records the Runner attached to the observation."""
     entries = (world or {}).get("recent") or []
@@ -756,19 +1008,47 @@ def recent_actions(world, limit=8):
 
 
 def stuck_on(world, action, args, threshold=3):
-    """True when the same action+args was just attempted repeatedly.
+    """True when the same action *and target* was just attempted repeatedly.
 
     ``decide`` is otherwise stateless, so without this it happily retries the
     exact call that the server keeps rejecting (the craft-pickaxe loop).
+    Comparing ``args`` too matters for movement: the same walk to the same
+    coordinate three times means the pathfinder is not making progress, even
+    though every call reported success.
     """
     streak = 0
     for entry in reversed(recent_actions(world)):
         if entry.get("action") != action:
             break
+        if args is not None and entry.get("args") is not None:
+            if entry.get("args") != args:
+                break
         streak += 1
         if streak >= threshold:
             return True
     return False
+
+
+def completed_stations(world):
+    """Milestones that are already satisfied, from the bag *and* the ground.
+
+    A placed crafting table lives in the world, not in the inventory: after a
+    death the bag is empty while the table is still standing next to the bot.
+    Counting only the inventory makes the plan restart at "make a table" and
+    loop there forever.
+    """
+    counts = _counts(world)
+    done = set()
+    if any(counts.get(tool) for tool in ("stone_pickaxe", "iron_pickaxe",
+                                          "diamond_pickaxe")):
+        done |= {"crafting_table", "wooden_pickaxe"}
+    elif counts.get("wooden_pickaxe"):
+        done.add("crafting_table")
+    if station_available(world, "crafting_table", max_distance=64):
+        done.add("crafting_table")
+    if station_available(world, "furnace", max_distance=64):
+        done.add("furnace")
+    return done
 
 
 def completed_progress(world):
@@ -781,12 +1061,10 @@ def completed_progress(world):
 def path_clear_decision(world, max_distance=2.5):
     """Something is blocking the way: dig it out.
 
-    Used when the same move keeps failing.  Only blocks that are already
-    observed and genuinely in the way qualify.
+    Tried in order: an observed block in the way, then the block underfoot
+    (sinking out of a pit), so a trapped bot always has an exit.
     """
     pos = _pos(world)
-    if pos is None:
-        return None
     for candidate in (world or {}).get("candidates") or []:
         if candidate.get("kind") != "block":
             continue
@@ -798,27 +1076,72 @@ def path_clear_decision(world, max_distance=2.5):
             continue
         return {"reason": f"blocked: dig through {candidate.get('name')}",
                 "action": "dig", "args": dict(dig)}
+    # Only observed cells are diggable; if neither neighbour was observed the
+    # caller should pick another approach instead of sending an ungrounded dig.
+    for offset, label in (((0, 1, 0), "above"), ((0, -1, 0), "below")):
+        block = _neighbor_block(world, offset)
+        if block is not None:
+            return {"reason": f"blocked: dig out {label} through {block.get('name')}",
+                    "action": "dig",
+                    "args": {"pos": [int(v) for v in block["pos"]], "collect": True}}
     return None
 
 
 def pillar_decision(world):
-    """Stack a block under ourselves to get out of a hole or over a wall."""
-    counts = _counts(world)
-    material = shelter_material(counts)
-    pos = _pos(world)
-    if material is None or pos is None:
+    """Stack a block on observed solid ground to climb out of a hole."""
+    material = shelter_material(_counts(world))
+    if material is None:
         return None
-    return {"reason": f"stuck: stack {material} and climb out",
-            "action": "place",
-            "args": {"item": material, "pos": [pos[0], pos[1] + 1, pos[2]]}}
+    # Aim at the top of a block we actually observed, never at a guessed cell.
+    for block in (world or {}).get("blocks") or []:
+        pos = block.get("pos")
+        if isinstance(pos, list) and len(pos) == 3:
+            above = [int(pos[0]), int(pos[1]) + 1, int(pos[2])]
+            return {"reason": f"stuck: stack {material} on observed ground and climb",
+                    "action": "place", "args": {"item": material, "pos": above}}
+    return None
 
 
 def unstick_decision(world):
-    """Try the two escape primitives, digging first then stacking."""
-    return path_clear_decision(world) or pillar_decision(world)
+    """Escape a trap, alternating between the three things that work.
+
+    A bot can be trapped in more than one way, and the previous attempt tells
+    us which one is still failing:
+      * digging down failed with ``nothing_to_dig`` -> the floor is air, so the
+        trap is a roofed pit: dig *upward* instead,
+      * stacking failed -> no blocks to stack, dig again,
+      * otherwise start with digging down.
+    """
+    pos = _pos(world)
+    if pos is None:
+        return None
+    last_action = None
+    for entry in reversed(recent_actions(world)):
+        if entry.get("action") in ("dig", "place"):
+            last_action = entry["action"]
+            break
+    up = _neighbor_block(world, (0, 1, 0))
+    down = _neighbor_block(world, (0, -1, 0))
+    if last_action == "dig" and up is not None:
+        return {"reason": "trapped: floor is open, dig upward out of the pit",
+                "action": "dig",
+                "args": {"pos": [int(v) for v in up["pos"]], "collect": True}}
+    if last_action == "place" and down is not None:
+        return {"reason": "trapped: no material to stack, dig downward",
+                "action": "dig",
+                "args": {"pos": [int(v) for v in down["pos"]], "collect": True}}
+    forward = path_clear_decision(world)
+    if forward is not None:
+        return forward
+    for block in (up, down):
+        if block is not None:
+            return {"reason": "trapped: dig the observed neighbour out",
+                    "action": "dig",
+                    "args": {"pos": [int(v) for v in block["pos"]], "collect": True}}
+    return None
 
 
-def decide(world, *, goal=None):
+def decide(world, *, goal=None, goal_item=None):
     """Deterministic decision for a routine step, or None to defer to the LLM.
 
     Order: non-negotiable survival, then the best-value advancement, then the
@@ -841,10 +1164,56 @@ def decide(world, *, goal=None):
     if urgent is not None:
         return urgent
 
+    # The last move failed to find a path: we are boxed in, so dig out before
+    # trying anything else (a task that needs walking is unreachable).
+    # A silent no-op move (same position twice) counts as trapped as well.
+    # `target_attempt_exhausted` is the wrapper the runtime reports once the
+    # per-target recovery budget runs out; its cause is still path_not_found.
+    trapped = (_last_error_code(world) in TRAPPED_CODES or _stuck_moves(world))
+    if trapped:
+        escape = unstick_decision(world)
+        if escape is not None:
+            escape["reason"] = "[trapped] " + escape["reason"]
+            return escape
+
+    # We just broke a block and its drop is still on the floor.
+    loot = loot_decision(world)
+    if loot is not None:
+        return loot
+
+    # We just opened the cell overhead: step up into it (no jump action exists).
+    climb = climb_decision(world)
+    if climb is not None:
+        return climb
+
+    # Just respawned: one cheap attempt to recover our own drops.
+    respawn_loot = death_loot_decision(world)
+    if respawn_loot is not None:
+        return respawn_loot
+
     # Someone is talking: answer briefly, then get back to work.
     greeting = chat_decision(world)
     if greeting is not None:
         return greeting
+
+    # Known-good next steps run first; anything unusual falls through to the
+    # full plan derivation below.
+    quick = quick_actions.quick_action(world)
+    if quick is not None:
+        return quick
+
+    # A pinned goal item overrides the value ranking: follow exactly that chain
+    # and ignore tempting achievements off to the side.
+    if goal_item is not None:
+        counts = _counts(world)
+        if counts.get(goal_item):
+            return None  # already crafted; nothing left to drive
+        plan = tg.plan_materials(goal_item, 1, counts,
+                                 wood=tg.wood_prefix(counts))
+        if plan is not None:
+            return _decide_for(world, {"id": goal_item, "points": 5,
+                                       "plan": plan})
+        return None
 
     skip = set()
     for _ in range(3):
@@ -854,7 +1223,8 @@ def decide(world, *, goal=None):
             # advancements at all): fall back to the plain tooling route so the
             # bot still builds the basics instead of idling.
             counts = _counts(world)
-            plan = tg.plan_next(counts, wood=tg.wood_prefix(counts))
+            plan = tg.plan_next(counts, completed=completed_stations(world),
+                                 wood=tg.wood_prefix(counts))
             if plan is None:
                 return None
             return _decide_for(world, {"id": "tooling", "points": 0, "plan": plan})
@@ -880,7 +1250,7 @@ def _decide_for(world, objective):
     wood = tg.wood_prefix(counts)
     plan = objective["plan"]
     if plan is None or plan.get("blocked"):
-        plan = tg.plan_next(counts, wood=wood)
+        plan = tg.plan_next(counts, completed=completed_stations(world), wood=wood)
         if plan is None:
             return None
     prefix = f"[{objective['id'].split('/')[-1]} {objective['points']}分] "
@@ -903,6 +1273,25 @@ def _decide_for(world, objective):
 
     station = first_station(plan)
     if station and counts.get(station) and not station_available(world, station):
+        # A placement that failed for lack of ground means we are on a treetop
+        # or a ledge: walk to solid ground first instead of retrying the place.
+        if _last_error_code(world) in ("no_support", "blocked_by_self", "occupied"):
+            solid = pick_candidate(world, ("cobblestone", "stone", "dirt",
+                                           "grass_block", "andesite", "diorite"))
+            if solid:
+                # Aim the placement at a known solid block instead of letting the
+                # server guess a spot on a treetop.
+                pos = solid["pos"]
+                above = [round(pos[0]), round(pos[1]) + 1, round(pos[2])]
+                return {"reason": f"{prefix}place {station} on solid ground",
+                        "action": "place",
+                        "args": {"item": station, "pos": above}}
+            # Nothing solid in sight either: look for ground explicitly rather
+            # than hammering the same rejected placement.
+            return {"reason": f"{prefix}no ground here for {station}; find some",
+                    "action": "find_blocks",
+                    "args": {"types": ["grass_block", "dirt", "stone", "cobblestone"],
+                             "radius": SEARCH_RADIUS, "limit": 8}}
         return {"reason": f"{prefix}place {station} before crafting",
                 "action": "place", "args": {"item": station}}
 
@@ -945,7 +1334,8 @@ def describe(world):
     """Compact strategy context for prompts and JSONL diagnostics."""
     counts = _counts(world)
     objective = choose_objective(world)
-    plan = objective["plan"] if objective else tg.plan_next(counts)
+    plan = (objective["plan"] if objective
+            else tg.plan_next(counts, completed=completed_stations(world)))
     found = threats(world)
     return {
         "danger": danger_level(world),

@@ -18,7 +18,7 @@ import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from . import advancements, strategy
+from . import advancements, escape, strategy
 from . import task_graph as tg
 from .api import validate_action
 
@@ -47,6 +47,9 @@ posture {"sneak":true}, wait {"seconds":1}（wait 是本地 harness 操作）。
 
 先考虑健康、饥饿、危险地形、虚空边界、背包容量。遇到失败先看返回 error。
 一个时刻只能执行一个状态改变动作。坐标和实体 id 只能从工具观察取得。
+move_to 和 dig 的坐标必须来自 world.candidates 或 known_positions；自行推算的新坐标
+会被执行层以 ungrounded_target 拒绝。需要逃跑时，从候选里挑一个离怪物最远的已观察
+方块走过去，不要凭空计算"往哪个方向跑多远"。
 行动前必须核对 world.inventory.counts：背包里没有的物品不要尝试 place 或 craft，
 缺少材料时先采集或合成；只有观察到的候选才能作为 dig/move_to 的目标。
 移动被卡住时的处理顺序：先挖掉正前方挡路的方块开路，再用背包里的方块在脚下垫高
@@ -135,14 +138,37 @@ def strategy_hint(observation):
 
 
 class StrategyPlanner:
-    """Deterministic policy: answers routine steps without touching the model."""
+    """Deterministic policy: answers routine steps without touching the model.
 
-    def __init__(self, goal=None):
+    When an API client is attached, a stuck step is first handled by the
+    emergency escape probe (``mcagent.escape``): it reads the seven blocks
+    around the bot and digs the face that actually opens the trap.
+    """
+
+    def __init__(self, goal=None, api=None, goal_item=None):
         self.goal = goal
+        self.api = api
+        self.goal_item = goal_item
 
     def decide(self, observation):
-        world = (observation or {}).get("world") or {}
-        decision = strategy.decide(world, goal=self.goal)
+        # `recent` and `known_positions` live at the top of the observation,
+        # not inside `world`; the strategy needs them to notice a failed move.
+        world = dict((observation or {}).get("world") or {})
+        world["recent"] = (observation or {}).get("recent") or []
+        world["known_positions"] = (observation or {}).get("known_positions") or []
+        world.setdefault("goal", (observation or {}).get("goal"))
+        world.setdefault("step", (observation or {}).get("step"))
+        trapped = (strategy._last_error_code(world) in strategy.TRAPPED_CODES
+                   or strategy._stuck_moves(world))
+        if trapped and self.api is not None:
+            decision, diagnosis = escape.rescue_decision(self.api, strategy._pos(world))
+            if decision is not None:
+                decision = dict(decision)
+                decision["reason"] = "[rescue] " + str(decision.get("reason", ""))
+                self.last_diagnosis = diagnosis
+                return decode_decision(json.dumps(decision, ensure_ascii=False))
+        decision = strategy.decide(world, goal=self.goal,
+                                   goal_item=self.goal_item)
         if decision is None:
             raise RuntimeError("strategy has no deterministic answer for this step")
         decision = dict(decision)
@@ -175,13 +201,21 @@ class OpenAIPlanner:
 
     @classmethod
     def from_env(cls):
-        """Build from the environment; ``MC_AGENT_HYBRID=1`` enables the hybrid policy."""
-        planner = cls(os.environ.get("LLM_BASE_URL", "https://api.nju-aia.com/v1"),
-                      os.environ["LLM_API_KEY"], os.environ["LLM_MODEL"],
-                      enable_thinking=os.environ.get("LLM_ENABLE_THINKING", "0") == "1")
-        if os.environ.get("MC_AGENT_HYBRID", "0") == "1":
-            return HybridPlanner(planner)
-        return planner
+        """Build the model client from the environment.
+
+        ``LLM_ENABLE_THINKING=1`` shows the model reasoning and gives it a much
+        longer timeout, because thinking models can spend minutes before the
+        first token of the answer.
+
+        Hybrid behaviour lives in ``RuntimePlanner`` (runner side), which owns
+        the model client and falls back to the deterministic skill, so this
+        returns the raw client and nothing wraps it twice.
+        """
+        thinking = os.environ.get("LLM_ENABLE_THINKING", "0") == "1"
+        return cls(os.environ.get("LLM_BASE_URL", "https://api.nju-aia.com/v1"),
+                   os.environ["LLM_API_KEY"], os.environ["LLM_MODEL"],
+                   timeout=600 if thinking else 90,
+                   enable_thinking=thinking)
 
     def build_messages(self, observation):
         """System carries rules + strategy hint; the user turn is the raw observation.
@@ -215,8 +249,11 @@ class OpenAIPlanner:
         raise last
 
     def _decide_once(self, observation):
+        # Thinking models spend most of the budget inside reasoning_content, so
+        # the token ceiling has to be generous or `content` comes back empty.
+        max_tokens = 16384 if self.enable_thinking else 800
         payload = {
-            "model": self.model, "temperature": 0.1, "max_tokens": 800,
+            "model": self.model, "temperature": 0.1, "max_tokens": max_tokens,
             "messages": self.build_messages(observation),
         }
         if self.enable_thinking:
@@ -236,13 +273,35 @@ class OpenAIPlanner:
                 raise RuntimeError(f"LLM server error ({exc.code}): {body}") from exc
             raise RuntimeError(f"LLM HTTP {exc.code}: {body}") from exc
         except (URLError, OSError, ValueError) as exc:
+            if self.enable_thinking:
+                # Thinking ran past the timeout or ate the whole budget.  Drop
+                # back to a plain completion so the run still makes progress.
+                print(json.dumps({"type": "thinking_fallback",
+                                  "why": type(exc).__name__}, ensure_ascii=False),
+                      flush=True)
+                self.enable_thinking = False
+                return self._decide_once(observation)
             raise RuntimeError(f"LLM API unavailable: {exc}") from exc
         try:
-            content = raw["choices"][0]["message"]["content"]
+            message = raw["choices"][0]["message"]
+            content = message.get("content") or ""
             if isinstance(content, list):
                 content = "".join(x.get("text", "") for x in content if isinstance(x, dict))
-            if not content or not str(content).strip():
-                raise ValueError("empty completion")
+            reasoning = message.get("reasoning_content") or message.get("reasoning") or ""
+            if reasoning:
+                # Show the model's reasoning in the live stream; it is never
+                # treated as a decision, only as commentary.
+                snippet = str(reasoning).strip()
+                print(json.dumps({"type": "thinking",
+                                  "chars": len(snippet),
+                                  "text": snippet[:1200]}, ensure_ascii=False), flush=True)
+            if not str(content).strip():
+                # Some thinking endpoints put the answer after the reasoning or
+                # return an empty content when the budget ran out.
+                if reasoning and "{" in str(reasoning):
+                    content = str(reasoning)
+                else:
+                    raise ValueError("empty completion")
             return decode_decision(content)
         except (IndexError, KeyError, TypeError, ValueError) as exc:
             raise RuntimeError("invalid LLM response; check model response format") from exc

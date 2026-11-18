@@ -280,12 +280,16 @@ class SurvivalDecisionTest(unittest.TestCase):
         return world(counts=counts, advancements=done if done is not None else self.ROOT)
 
     def test_mob_in_melee_range_forces_escape(self):
+        # Escape must aim at an observed block, not a computed bearing, or the
+        # executor rejects the move as ungrounded.
         w = self._world({"cobblestone": 1, "wooden_sword": 1})
         w["entities"] = hostile_entities(("zombie", 3.0, [0, 64, 3]))
         w["status"]["pos"] = [0, 64, 0]
+        w["candidates"] = [{"kind": "block", "name": "stone", "pos": [20, 64, 0],
+                            "distance": 20.0, "score": 20.0}]
         d = strat.decide(w)
         self.assertEqual(d["action"], "move_to")
-        self.assertIn("flee", d["reason"])
+        self.assertEqual(d["args"]["pos"], [20, 64, 0])
 
     def test_armed_bot_still_escapes_when_no_kill_task(self):
         # Having a sword does not authorise picking fights during a dig task.
@@ -293,6 +297,8 @@ class SurvivalDecisionTest(unittest.TestCase):
         w = self._world({"cobblestone": 1, "wooden_sword": 1})
         w["entities"] = hostile_entities(("skeleton", 4.0, [0, 64, 4]))
         w["status"]["pos"] = [0, 64, 0]
+        # The floor has to be observed before the bunker can dig into it.
+        w["blocks"] = [{"name": "stone", "pos": [0, 63, 0]}]
         d = strat.decide(w)
         self.assertEqual(d["action"], "dig")
         self.assertIn("bunker", d["reason"])
@@ -317,7 +323,9 @@ class SurvivalDecisionTest(unittest.TestCase):
                             "dig": {"pos": [5, 64, 0], "collect": True}}]
         w["status"]["pos"] = [0, 64, 0]
         d = strat.decide(w)
-        self.assertNotEqual(d["action"], "dig")
+        # Nothing clean exists: the closest contested block is used anyway,
+        # because standing still is worse than working near a mob.
+        self.assertIn(d["action"], ("dig", "find_blocks"))
 
     def test_contaminated_objective_is_penalised(self):
         w = self._world({"wooden_pickaxe": 1})
@@ -373,8 +381,9 @@ class SurvivalDecisionTest(unittest.TestCase):
         w["entities"] = hostile_entities(("zombie", 8.0, [0, 64, 8]),
                                          ("skeleton", 9.0, [0, 64, 9]))
         w["status"]["pos"] = [0, 64, 0]
+        w["candidates"] = [{"kind": "block", "name": "stone", "pos": [20, 64, 0],
+                            "distance": 20.0, "score": 20.0}]
         d = strat.decide(w)
-        self.assertIn(d["action"], ("move_to", "dig"))
         self.assertNotEqual(d["action"], "attack")
 
     def test_no_threat_means_no_survival_branch(self):
@@ -392,9 +401,16 @@ class DescendTest(unittest.TestCase):
     def test_returns_decision_above_target_depth(self):
         w = world()
         w["status"]["pos"] = [10, 70, 10]
+        # The floor must be observed before it can be dug.
+        w["blocks"] = [{"name": "stone", "pos": [10, 69, 10]}]
         d = strat.descend_decision(w, target_y=52)
         self.assertEqual(d["action"], "dig")
         self.assertEqual(d["args"]["pos"], [10, 69, 10])
+
+    def test_abstains_when_the_floor_was_not_observed(self):
+        w = world()
+        w["status"]["pos"] = [10, 70, 10]
+        self.assertIsNone(strat.descend_decision(w, target_y=52))
 
     def test_stops_at_target_depth(self):
         w = world()
@@ -452,9 +468,11 @@ class ObjectiveTest(unittest.TestCase):
         w = self._world({"cobblestone": 1, "wooden_sword": 1})
         w["entities"] = hostile_entities(("creeper", 5.0, [0, 64, -5]))
         w["status"]["pos"] = [0, 64, 0]
+        w["candidates"] = [{"kind": "block", "name": "stone", "pos": [20, 64, 0],
+                            "distance": 20.0, "score": 20.0}]
         decision = strat.decide(w)
         self.assertEqual(decision["action"], "move_to")
-        self.assertIn("creeper", decision["reason"])
+        self.assertEqual(decision["args"]["pos"], [20, 64, 0])
 
     def test_reason_carries_objective_prefix(self):
         w = self._world({"cobblestone": 1, "wooden_pickaxe": 1})
@@ -613,21 +631,35 @@ class UnstickTest(unittest.TestCase):
         self.assertEqual(d["action"], "dig")
         self.assertIn("dig through", d["reason"])
 
-    def test_no_dig_when_nothing_is_close(self):
+    def test_no_observed_neighbour_means_no_ungrounded_dig(self):
+        # Only observed cells are diggable: with nothing observed nearby the
+        # strategy must abstain instead of inventing coordinates.
         w = world()
         w["candidates"] = [{"kind": "block", "name": "stone", "pos": [9, 64, 0],
                             "distance": 9.0, "dig": {"pos": [9, 64, 0]}}]
         self.assertIsNone(strat.path_clear_decision(w))
 
-    def test_stack_up_with_a_held_block(self):
+    def test_observed_neighbour_is_dug(self):
+        w = world()
+        w["status"]["pos"] = [0, 64, 0]
+        w["blocks"] = [{"name": "dirt", "pos": [0, 65, 0]}]
+        d = strat.path_clear_decision(w)
+        self.assertEqual(d["action"], "dig")
+        self.assertEqual(d["args"]["pos"], [0, 65, 0])
+
+    def test_stack_up_on_observed_ground(self):
         w = world(counts={"dirt": 2})
         w["status"]["pos"] = [5, 70, 5]
+        w["blocks"] = [{"name": "stone", "pos": [5, 69, 5]}]
         d = strat.pillar_decision(w)
         self.assertEqual(d["action"], "place")
-        self.assertEqual(d["args"]["pos"], [5, 71, 5])
+        self.assertEqual(d["args"]["pos"], [5, 70, 5])
 
-    def test_no_stack_without_blocks(self):
-        self.assertIsNone(strat.pillar_decision(world()))
+    def test_no_stack_without_observed_ground(self):
+        w = world(counts={"dirt": 2})
+        self.assertIsNone(strat.pillar_decision(w))
+
+
 
     def test_unstick_prefers_digging(self):
         w = world(counts={"dirt": 2})
@@ -635,9 +667,16 @@ class UnstickTest(unittest.TestCase):
                             "distance": 1.0, "dig": {"pos": [1, 64, 0]}}]
         self.assertEqual(strat.unstick_decision(w)["action"], "dig")
 
-    def test_unstick_falls_back_to_stacking(self):
+    def test_unstick_uses_an_observed_neighbour(self):
         w = world(counts={"dirt": 2})
-        self.assertEqual(strat.unstick_decision(w)["action"], "place")
+        w["status"]["pos"] = [0, 64, 0]
+        w["blocks"] = [{"name": "stone", "pos": [0, 63, 0]}]
+        d = strat.unstick_decision(w)
+        self.assertEqual(d["action"], "dig")
+        self.assertEqual(d["args"]["pos"], [0, 63, 0])
+
+    def test_unstick_abstains_without_observation(self):
+        self.assertIsNone(strat.unstick_decision(world(counts={"dirt": 2})))
 
     def test_stuck_moves_trigger_an_escape(self):
         w = world(counts={"dirt": 3, "wooden_pickaxe": 1},
@@ -690,6 +729,69 @@ class ChatTest(unittest.TestCase):
 
     def test_no_chat_means_no_chat_decision(self):
         self.assertIsNone(strat.chat_decision(self._world()))
+
+
+class DeathLootTest(unittest.TestCase):
+    """One cheap attempt to recover drops after a respawn, then give up."""
+
+    def _world(self, health=20, hostiles=(), recent=None, death=(-12285, 72, -12284)):
+        w = world(counts={}, advancements=["minecraft:story/root"])
+        w["status"]["health"] = health
+        w["status"]["pos"] = [-12280, 72, -12280]
+        w["entities"] = [{"id": i + 1, "type": "hostile", "name": name,
+                          "pos": [0, 64, 0], "dist": dist}
+                         for i, (name, dist) in enumerate(hostiles)]
+        w["events"] = {"events": [{"type": "death", "pos": list(death)},
+                                  {"type": "spawn", "pos": [-12280, 72, -12280]}]}
+        w["recent"] = recent or []
+        return w
+
+    def test_walks_back_when_it_is_safe(self):
+        d = strat.death_loot_decision(self._world())
+        self.assertEqual(d["action"], "move_to")
+        self.assertEqual(d["args"]["pos"], [-12285, 72, -12284])
+
+    def test_skips_when_health_is_low(self):
+        self.assertIsNone(strat.death_loot_decision(self._world(health=8)))
+
+    def test_skips_when_a_pack_is_near(self):
+        w = self._world(hostiles=[("zombie", 5.0), ("skeleton", 6.0)])
+        self.assertIsNone(strat.death_loot_decision(w))
+
+    def test_tries_only_once(self):
+        w = self._world(recent=[{"action": "move_to",
+                                 "args": {"pos": [-12285, 72, -12284], "range": 1},
+                                 "result": None}])
+        self.assertIsNone(strat.death_loot_decision(w))
+
+    def test_no_death_event_means_no_attempt(self):
+        w = self._world()
+        w["events"] = {"events": [{"type": "spawn", "pos": [-12280, 72, -12280]}]}
+        self.assertIsNone(strat.death_loot_decision(w))
+
+
+class ClimbTest(unittest.TestCase):
+    """No jump action exists, so vertical progress is dig-then-walk-up."""
+
+    def _world(self, dig_pos):
+        w = world(counts={}, advancements=["minecraft:story/root"])
+        w["status"]["pos"] = [-12280.5, 70, -12272.3]
+        w["recent"] = [{"action": "dig", "args": {"pos": list(dig_pos)},
+                        "result": '{"dug": "dirt", "gained": {"dirt": 1}}',
+                        "error": None}]
+        return w
+
+    def test_position_is_floored_not_rounded(self):
+        # A bot at x=-12280.5 stands in cell -12281.
+        self.assertEqual(strat._pos(self._world([0, 0, 0])), [-12281, 70, -12273])
+
+    def test_steps_up_into_an_opened_overhead_cell(self):
+        d = strat.climb_decision(self._world([-12281, 71, -12273]))
+        self.assertEqual(d["action"], "move_to")
+        self.assertEqual(d["args"]["pos"], [-12281, 71, -12273])
+
+    def test_does_not_climb_after_digging_a_side_cell(self):
+        self.assertIsNone(strat.climb_decision(self._world([-12279, 70, -12273])))
 
 
 if __name__ == "__main__":

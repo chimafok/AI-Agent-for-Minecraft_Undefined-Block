@@ -14,7 +14,8 @@ from uuid import uuid4
 
 from .api import (MinecraftClient, MinecraftError, TransportError, OBSERVE,
                   QUERY_POST, valid_position)
-from .planner import OpenAIPlanner, decode_decision
+from .planner import OpenAIPlanner, StrategyPlanner, decode_decision
+from .direct_executor import DirectExecutor
 from .config import DEFAULT_ENV_FILE, load_env_file
 from .perception import normalize_inventory, observe_world, parse_time, record_observation
 from .exploration import rank_targets
@@ -23,10 +24,26 @@ from .recovery import RecoveryPolicy, sanitize
 from .state import RunnerLease
 from .runtime_planner import PlanningInterrupted, RuntimePlanner, decide_with_safety
 from .skills.crafting import LOGS, WorkbenchSkill
+
+# Stations are placed by us, so they must be watched too: without them in the
+# observation the strategy re-crafts and re-places a table forever, because it
+# can never see the one it just put down.
+STATIONS = ["crafting_table", "furnace"]
+# Blocks the strategy is allowed to dig must be *observed*, otherwise the
+# executor cannot ground the coordinates and rejects every dig.
+DIGGABLE = ["stone", "cobblestone", "dirt", "grass_block", "deepslate",
+            "andesite", "diorite", "granite", "gravel", "sand",
+            "coal_ore", "iron_ore", "deepslate_iron_ore"]
 from .skills.survival import FOODS, SurvivalRecovery
 
 DEFAULT_GOAL = "从空背包开始，通过采集木头，合成并获得 crafting_table；保持存活。"
 DEFAULT_LOG_FILE = Path(__file__).resolve().parents[2] / "test" / "trajectory.jsonl"
+OBSERVE_RADIUS = 48
+OBSERVE_BLOCK_LIMIT = 80
+# Craft/window requests on the live server routinely take several seconds and
+# occasionally tens of seconds; the old 30s client cut them off even though the
+# server had already applied the craft, so the run retried finished work.
+API_TIMEOUT_SECONDS = 150
 LOG_TYPES = {"trace": 1}
 TARGET_FAILURES = {"postcondition_failed", "path_not_found", "stalled", "out_of_reach",
                    "out_of_range", "no_such_entity", "nothing_to_dig", "undiggable", "dig_unconfirmed",
@@ -114,7 +131,7 @@ class Runner:
                  log_file=DEFAULT_LOG_FILE, sleep=time.sleep, live=False,
                  clock=time.monotonic, executor=None, max_failures=8,
                  recovery_max_attempts=3, recovery_max_seconds=30,
-                 goal_count=1, block_types=None, survival_recovery=True,
+                 goal_count=1, block_types=None, survival_recovery=True, initial_events_seq=0,
                  keep_connected=False, session_poll_seconds=5, session_wait_seconds=30):
         if (not isinstance(max_steps, int) or isinstance(max_steps, bool) or max_steps < 1
                 or not isinstance(max_seconds, (int, float)) or isinstance(max_seconds, bool)
@@ -140,6 +157,9 @@ class Runner:
         self.recovery = RecoveryPolicy(max_attempts=recovery_max_attempts,
                                        max_seconds=recovery_max_seconds)
         self.goal_count, self.block_types = goal_count, block_types
+        # Starting cursor matters on a fresh session: sequence numbers restart,
+        # so 0 would replay a stale death from the previous life.
+        self.events_seq = int(initial_events_seq or 0)
         self.run_id = uuid4().hex
         self._running = False
         self.survival_recovery = survival_recovery
@@ -212,10 +232,21 @@ class Runner:
 
     def observe(self, step):
         previous = self.world
+        if self.live:
+            show_progress("observe_begin", step=step)
+        _t_obs = self.clock()
         world = observe_world(self.api, since=self.events_seq,
+                              # The very first observation pays for every query
+                              # at once; keep it small so the run starts moving,
+                              # then widen once the loop is warm.
+                              radius=32 if step <= 1 else OBSERVE_RADIUS,
+                              limit=60 if step <= 1 else OBSERVE_BLOCK_LIMIT,
                               block_types=self.block_types,
                               include_events=self._running or step % 3 == 1,
                               include_advancements=step % 5 == 1)
+        if self.live:
+            show_progress("observe_done", step=step,
+                          seconds=round(self.clock() - _t_obs, 1))
         status = world["status"]
         # 即使 ready/alive 检查失败，也保留本轮事实供紧急分支处理。
         self.world = world
@@ -669,7 +700,21 @@ class Runner:
                     return stop
                 continue
             if self.live:
-                show_progress("decision", step=step, **decision)
+                # Enrich the decision line so an idle-looking step can be told
+                # apart from a missing-information step at a glance.
+                _world = self.world or {}
+                _status = _world.get("status") or {}
+                _inv = (_world.get("inventory") or {}).get("counts") or {}
+                show_progress("decision", step=step,
+                              see_pos=[round(v) for v in (_status.get("pos") or [])],
+                              see_hp=round(_status.get("health") or 0, 1),
+                              see_food=_status.get("food"),
+                              see_bags={k: v for k, v in sorted(_inv.items(),
+                                                                key=lambda kv: -kv[1])[:6]},
+                              see_blocks=len(_world.get("blocks") or []),
+                              see_candidates=len(_world.get("candidates") or []),
+                              see_entities=len(_world.get("entities") or []),
+                              **decision)
             exhausted = self._exhausted_targets.get(self._target_attempt(decision))
             if exhausted:
                 execution = {"status": "failed", "result": None, "skipped": True, "elapsed_ms": 0,
@@ -819,18 +864,53 @@ def main(argv=None):
         if missing:
             raise ValueError("Missing settings: " + ", ".join(missing)
                              + f"; edit {DEFAULT_ENV_FILE} or set process environment variables")
-        api = MinecraftClient(os.getenv("MC_AGENT_API_URL", "https://apiin.nmo.net.cn/api/v1"))
+        api = MinecraftClient(os.getenv("MC_AGENT_API_URL", "https://apiin.nmo.net.cn/api/v1"),
+                          timeout=API_TIMEOUT_SECONDS)
         lease = RunnerLease(os.environ["MC_AGENT_USERNAME"])
         lease.acquire()
         try:
             if opts.live:
                 show_progress("logging_in", api_url=api.base_url)
-            api.login(os.environ["MC_AGENT_USERNAME"], os.environ["MC_AGENT_PASSWORD"])
+            last_login_error = None
+            for login_attempt in range(4):
+                # Login gets a short leash: a hung handshake must not cost two
+                # minutes when a quick retry usually succeeds.
+                saved_timeout = getattr(api, "timeout", None)
+                try:
+                    api.timeout = 30
+                except AttributeError:
+                    pass
+                try:
+                    api.login(os.environ["MC_AGENT_USERNAME"],
+                              os.environ["MC_AGENT_PASSWORD"])
+                    last_login_error = None
+                    break
+                except (MinecraftError, TransportError) as exc:
+                    last_login_error = exc
+                    if opts.live:
+                        show_progress("login_retry", attempt=login_attempt + 1,
+                                      code=getattr(exc, "code", type(exc).__name__))
+                    time.sleep(4)
+                finally:
+                    if saved_timeout is not None:
+                        try:
+                            api.timeout = saved_timeout
+                        except AttributeError:
+                            pass
+            if last_login_error is not None:
+                raise last_login_error
             if opts.live:
                 show_progress("logged_in", ready_timeout=opts.ready_timeout)
             wait_for_session_ready(api, timeout_seconds=opts.ready_timeout, keep_connected=keep_connected,
                                    on_status=(lambda state: show_progress("waiting_ready", **state)) if opts.live else None)
-            skill = WorkbenchSkill() if opts.planning_mode == "hybrid" and opts.goal_item == "crafting_table" else None
+            if opts.planning_mode == "hybrid":
+                # The deterministic skill covers any goal, not just the bench:
+                # the strategy layer answers whatever it can and the model is
+                # only consulted when it cannot.
+                skill = (WorkbenchSkill() if opts.goal_item == "crafting_table"
+                         else StrategyPlanner(api=api, goal_item=opts.goal_item))
+            else:
+                skill = None
             planner = RuntimePlanner(OpenAIPlanner.from_env(), skill=skill, model_timeout=opts.model_timeout)
         except BaseException:
             try:
@@ -838,14 +918,29 @@ def main(argv=None):
             finally:
                 lease.release()
             raise
+    direct = os.environ.get("MC_AGENT_DIRECT_EXEC", "0") == "1"
+    # Prime the event cursor from the live session before the loop starts.
+    initial_seq = 0
+    if not opts.offline_demo:
+        try:
+            initial_seq = int(api.observe("events", {"since": 0, "limit": 1}).get("last_seq") or 0)
+        except (MinecraftError, TransportError):
+            initial_seq = 0
     try:
-        result = Runner(api, planner, goal=opts.goal, goal_item=opts.goal_item,
+        runner = Runner(api, planner, goal=opts.goal, goal_item=opts.goal_item,
+                        initial_events_seq=initial_seq,
                         max_steps=opts.max_steps, max_seconds=opts.max_seconds,
                         log_file=opts.log, live=opts.live, goal_count=opts.goal_count,
                         keep_connected=keep_connected,
                         session_wait_seconds=opts.session_wait_seconds,
-                        block_types=(LOGS + ["fire", "soul_fire", "lava", "water"])
-                        if not opts.offline_demo and skill is not None else None).run()
+                        block_types=LOGS + STATIONS + DIGGABLE
+                        if not opts.offline_demo and skill is not None else None)
+        if direct:
+            # Swapped after construction so test doubles that inject their own
+            # executor are not fought over.
+            runner.executor = DirectExecutor(api, sleep=time.sleep, clock=time.monotonic)
+            runner.survival_recovery = False
+        result = runner.run()
         print(json.dumps({"outcome": result, "trace": opts.log}, ensure_ascii=False))
         return 0 if result == "complete" else 2
     finally:

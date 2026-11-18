@@ -1,4 +1,4 @@
-"""Defensive client for Minecraft HTTP API. Non-idempotent actions are never auto-retried."""
+﻿"""Defensive client for Minecraft HTTP API. Non-idempotent actions are never auto-retried."""
 from __future__ import annotations
 import json, math, time
 from dataclasses import dataclass, field

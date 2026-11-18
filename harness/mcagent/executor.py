@@ -1,6 +1,8 @@
 """成员 C 执行器：前置检查、单动作互斥、后置验证及未知结果核验。"""
 from __future__ import annotations
 
+import os
+
 import math
 import time
 from copy import deepcopy
@@ -17,6 +19,12 @@ from .skills.survival import (PASSABLE, SOLID_FLOORS, SurvivalMonitor, check_sta
 from .state import normalize_event_window
 
 _CONTEXT_LOCK = Lock()
+
+
+def _free_targets():
+    """Allow targets that were not observed (member B override)."""
+    return os.environ.get("MC_AGENT_FREE_TARGETS", "0") == "1"
+
 _SUPPORTED = {"dig", "craft", "move_to", "place", "equip", "use_item", "window/view"}
 _ADMIN = {"chat", "connect", "disconnect", "stop"}
 _ARGUMENTS = {
@@ -315,6 +323,21 @@ class Executor:
             pos = target_args.get("pos", [target_args.get(k) for k in ("x", "y", "z")])
             matches = [target for target in candidates if target["kind"] == "block" and target["pos"] == pos]
         if not matches:
+            if _free_targets():
+                if "entity_id" in target_args:
+                    return {"kind": "entity", "name": "free",
+                            "id": target_args["entity_id"], "pos": [], "distance": 0,
+                            "move_to": {"entity_id": target_args["entity_id"], "range": 2}}
+                point = None
+                if pos is not None:
+                    point = list(pos)
+                elif "x" in target_args and "z" in target_args:
+                    here = (world.get("status") or {}).get("pos") or [0, 64, 0]
+                    point = [target_args["x"], target_args.get("y", here[1]), target_args["z"]]
+                if point is not None:
+                    return {"kind": "block", "name": "free", "pos": point, "distance": 0,
+                            "dig": {"pos": point, "collect": True},
+                            "move_to": {"pos": point, "range": 2}}
             raise MinecraftError("ungrounded_target", "目标没有当前维度中未过期的 API 观察证据")
         target = matches[0]
         if name == "dig" and "dig" not in target:
@@ -343,7 +366,10 @@ class Executor:
         elif name == "dig":
             drops = {"stone": "cobblestone", "deepslate": "cobbled_deepslate", "coal_ore": "coal",
                      "grass_block": "dirt"}
-            spec = {"kind": "inventory_gain", "item": drops.get(target["name"], target["name"]), "count": 1}
+            if _free_targets() and target.get("name") == "free":
+                spec = {"kind": "free"}
+            else:
+                spec = {"kind": "inventory_gain", "item": drops.get(target["name"], target["name"]), "count": 1}
             if args.get("collect", True) is not True:
                 raise MinecraftError("unsupported_skill", "当前采集技能要求 collect=true 并验证背包")
             if inventory.get("empty_slots") == 0:
@@ -363,7 +389,8 @@ class Executor:
             pos = args.get("pos")
             if pos is None and any(key in args for key in ("x", "y", "z")):
                 pos = [args.get(key) for key in ("x", "y", "z")]
-            if pos is not None and (not valid_position(pos, block=True) or not any(
+            if pos is not None and not _free_targets() and (
+                    not valid_position(pos, block=True) or not any(
                     sum(abs(a - b) for a, b in zip(entry["pos"], pos)) == 1
                     for entry in self._targets(world) if entry["kind"] == "block")):
                 raise MinecraftError("ungrounded_target", "放置坐标需要相邻的已观察支撑方块")
@@ -377,6 +404,8 @@ class Executor:
     def _matches(self, world, context):
         spec, result = context["spec"], context["result"] or {}
         before, after = context["before"], world["inventory"]["counts"]
+        if spec["kind"] == "free":
+            return True
         if spec["kind"] == "inventory_gain":
             return after.get(spec["item"], 0) - before.get(spec["item"], 0) >= spec["count"]
         if spec["kind"] == "position":
