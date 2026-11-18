@@ -12,6 +12,7 @@ from mcagent.api import MinecraftError, TransportError
 from mcagent.executor import Executor
 from mcagent.member_c_demo import main as demo_main
 from mcagent.runner import Runner, ScriptedPlanner, main, wait_for_session_ready
+from mcagent.runtime_planner import RuntimePlanner
 from mcagent.skills.crafting import WorkbenchSkill
 from test_survival_recovery import Clock, CountingPlanner, RecoveryAPI
 
@@ -349,24 +350,34 @@ class SessionRuntimeTest(TestCase):
         api.login.assert_not_called()
         api.close.assert_not_called()
 
-    def test_online_entries_default_to_keep_connected_and_allow_explicit_short_test(self):
+    def test_online_entries_default_to_llm_and_allow_hybrid_short_test(self):
         settings = {"MC_AGENT_USERNAME": "test-role", "MC_AGENT_PASSWORD": "synthetic-password",
                     "LLM_API_KEY": "synthetic-key", "LLM_MODEL": "test-model"}
         for entry in (main, demo_main):
             module = entry.__module__
-            for short in (False, True):
+            for hybrid in (False, True):
                 api, runner = Mock(), Mock()
                 api.token = "synthetic-token"
                 api.base_url = "https://example.invalid/api/v1"
                 api.observe.return_value = {"items": []}
                 runner.run.return_value, runner.world = "complete", {"inventory": {"counts": {"crafting_table": 1}}}
-                with self.subTest(entry=module, short=short), patch.dict("os.environ", settings), \
+                with self.subTest(entry=module, hybrid=hybrid), patch.dict("os.environ", settings), \
                         patch(module + ".load_env_file"), patch(module + ".MinecraftClient", return_value=api), \
                         patch(module + ".RunnerLease"), patch(module + ".Runner", return_value=runner) as build, \
                         patch("mcagent.runner.OpenAIPlanner.from_env", return_value=Mock(timeout=90)), \
                         redirect_stdout(StringIO()):
-                    self.assertEqual(entry(["--live"] + (["--stop-on-incomplete"] if short else [])), 0)
-                    self.assertEqual(build.call_args.kwargs["keep_connected"], not short)
+                    args = ["--live"]
+                    if entry is demo_main:
+                        args.append("--llm")
+                    if hybrid:
+                        args.extend(["--stop-on-incomplete", "--planning-mode", "hybrid"])
+                    self.assertEqual(entry(args), 0)
+                    self.assertEqual(build.call_args.kwargs["keep_connected"], not hybrid)
+                    skill = build.call_args.args[1].skill
+                    if hybrid:
+                        self.assertIsInstance(skill, WorkbenchSkill)
+                    else:
+                        self.assertIsNone(skill)
                 api.close.assert_called_once()
 
     def test_online_entries_close_and_release_lease_when_step_budget_expires(self):
@@ -388,6 +399,8 @@ class SessionRuntimeTest(TestCase):
             planner.timeout, planner.api_key = 90, "synthetic-key"
             clock.tick = Mock(side_effect=AssertionError("步数耗尽后不应等待"))
             def build(api, planner, **kwargs):
+                if isinstance(planner, RuntimePlanner):
+                    planner.clock = clock
                 return Runner(api, planner, clock=clock, sleep=clock.sleep,
                               executor=Executor(api, clock=clock, sleep=clock.sleep), **kwargs)
             module = entry.__module__

@@ -783,8 +783,8 @@ def main(argv=None):
     parser.add_argument("--goal-item", default="crafting_table",
                         help="Inventory item that determines success; empty disables completion check")
     parser.add_argument("--max-steps", type=int, default=60)
-    parser.add_argument("--planning-mode", choices=("hybrid", "llm"), default="hybrid",
-                        help="Use continuous workbench skills after the first model decision")
+    parser.add_argument("--planning-mode", choices=("hybrid", "llm"), default="llm",
+                        help="默认 llm 逐轮规划；工作台目标可选 hybrid 连续执行技能")
     parser.add_argument("--model-timeout", type=float, default=None,
                         help="Optional model request timeout; defaults to the model client's setting")
     parser.add_argument("--goal-count", type=int, default=1,

@@ -90,8 +90,8 @@ def main(argv=None):
     parser.add_argument("--stop-on-incomplete", action="store_true", help="短测模式：未完成时立即结束，不进入有界恢复")
     parser.add_argument("--session-wait-seconds", type=float, default=30, help="会话恢复时间上限，默认 30 秒")
     parser.add_argument("--llm", action="store_true", help="在线验收时使用既有 B Planner")
-    parser.add_argument("--planning-mode", choices=("hybrid", "llm"), default="hybrid",
-                        help="hybrid 首次模型后连续执行技能；llm 每步调用模型用于诊断")
+    parser.add_argument("--planning-mode", choices=("hybrid", "llm"), default="llm",
+                        help="开启模型时默认 llm 逐轮规划，可选 hybrid 连续执行技能")
     parser.add_argument("--model-timeout", type=float, default=None, help="可选的模型请求超时，默认沿用模型客户端设置")
     parser.add_argument("--max-steps", type=int, default=12)
     parser.add_argument("--max-seconds", type=int, default=120)

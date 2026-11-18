@@ -33,7 +33,7 @@ cd harness
 python -B -m mcagent.runner --goal "采集木头并制作工作台" --goal-item crafting_table --log ..\test\bot-run.jsonl
 ```
 
-默认目标是采集原木、合成木板并获得工作台，最多 60 轮、900 秒。获得目标物品后退出；按 Ctrl+C 可以停止。真实模式退出时会尝试断开 Bot 并注销。一个角色同一时间只运行一个控制程序。
+默认目标是采集原木、合成木板并获得工作台，最多 60 轮、900 秒。真实模式默认使用 `--planning-mode llm` 逐轮规划，工作台任务可显式选择 `--planning-mode hybrid`。获得目标物品后退出，按 Ctrl+C 可以停止。真实模式退出时会尝试断开 Bot 并注销。一个角色同一时间只运行一个控制程序。
 
 游戏 API 默认是校内端点 `https://apiin.nmo.net.cn/api/v1`。校外运行前设置 `MC_AGENT_API_URL=https://mc-api.windywindie.top/api/v1`。模型 API 默认使用 `https://api.nju-aia.com/v1`，也可通过 `LLM_BASE_URL` 指定兼容 Chat Completions 的服务地址。
 
@@ -47,8 +47,8 @@ PowerShell 测试脚本、临时日志、缓存和整合备份集中放在根目
 
 主程序默认通过成员 A 的 `observe_world` 获取观察，并用 `rank_targets` 提供
 `world.blocks/entities/candidates`、来源时间及 `issues/errors`。原始观察账本保存在
-当前 `runner.world`，不会整份发送给模型。现有启动命令、决策格式和执行流程保持不变；
-接入详情见 [成员 A 说明](docs/MEMBER_A_README.md)。
+当前 `runner.world`，不会整份发送给模型。现有启动命令和决策格式继续兼容。
+感知接入见 [成员 A 说明](docs/MEMBER_A_README.md)，执行、恢复和日志接口见 [成员 C 接口参考](docs/MEMBER_C_INTERFACES.md)。
 
 游戏 API 和模型 API 请求均发送 `mcagent-harness/1.0` 客户端标识。游戏 API 的网关错误会显示 HTTP 状态及错误信息。状态改变请求在超时后不会自动重放。
 

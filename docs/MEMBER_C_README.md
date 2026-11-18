@@ -6,6 +6,9 @@
 受伤紧急分支、补血/撤退恢复、连续技能调度与有界会话恢复。
 沿用 A 的 Client、完整 world 观察账本和 B 的 `reason/action/args` 决策格式。
 
+- [接口参考](MEMBER_C_INTERFACES.md)列出 Python 接口、两个 CLI 入口的参数差异、执行结果和 JSONL 字段。
+- [待修问题与验收](MEMBER_C_ISSUES.md)记录石镐卡点、分工、已知限制和验收条件。
+
 ## 模块与调用方式
 
 | 文件 | 责任 |
@@ -102,9 +105,9 @@ survival_recovery 和 survival_resumed。任务结束时的 stop 记录中，sur
 
 ## 连续技能与模型等待
 
-正常命令行入口默认 planning-mode=hybrid，一般任务不额外施加 5 秒短超时，
-沿用模型客户端原有网络 timeout（当前默认 90 秒）与整体任务预算。
-工作台任务首次使用模型决策，后续采木、木板和工作台步骤由确定性技能依据最新状态连续执行。
+两种入口启用模型时均默认 `--planning-mode llm`，使用模型逐轮规划。
+模型请求沿用客户端网络 timeout（当前默认 90 秒）与整体任务预算。
+工作台任务显式指定 `--planning-mode hybrid` 时，先使用模型决策，再由确定性技能依据最新状态执行后续步骤。
 网络请求出错或返回格式错误时，可以回退到同一技能；不会为每个固定动作再次请求模型。
 已有材料优先加工；失败的原木目标在技能内冷却 30 秒，再选择其它有观察依据的候选。
 每个动作的前后安全检查与效果验证仍然保留。
@@ -121,7 +124,7 @@ elapsed_ms、model_calls 和实际模型 timeout，便于区分模型等待与�
 轮询请求本身仍受游戏 API 的网络延迟影响，0.5 秒不是端到端反应时间保证。
 客户端退出不代表服务端推理立即取消。其它尚未覆盖的目标仍由模型逐步决策，
 可选的 --model-timeout 仅供主动指定网络 timeout，不是紧急处理机制。
-需要对照逐动作模型行为时，可显式选择 `--planning-mode llm`。
+需要恢复此前的工作台混合模式时，添加 `--planning-mode hybrid`。
 
 ## 技能与验证范围
 
@@ -213,15 +216,14 @@ python -B -m mcagent.member_c_demo --max-steps 10 --max-seconds 30
 python -B -m mcagent.member_c_demo --live --max-steps 8 --max-seconds 90 --log ../test/cache/member-c-scripted-live.jsonl
 ```
 
-真模型验收入口为 `--live --llm`，会向本机配置的模型服务发送任务摘要，并限制为
+工作台演示 `mcagent.member_c_demo --live --llm` 会向本机配置的模型服务发送任务摘要，动作限制为
 已观察原木的移动/采集、具体木板/工作台合成、观察和等待。摘要不包含账号名称、
-聊天原文、原始观察账本、凭据、进度记录或完整动作结果。本次已明确授权使用
-`https://api.nju-aia.com/v1` 的 `qwen3.6-35b-a3b`，最多 8 步、90 秒，目标为新增一个工作台。
+聊天原文、原始观察账本、凭据、进度记录或完整动作结果。以下命令最多 8 步、90 秒，目标为新增一个工作台。
 
-用户执行连续技能模式的命令：
+默认逐轮模型验收命令如下。需要对照连续技能模式时，额外添加 `--planning-mode hybrid`。
 
 ```powershell
-python -B -m mcagent.member_c_demo --live --llm --planning-mode hybrid --max-steps 8 --max-seconds 90 --log ../test/cache/member-c-recovery-live.jsonl
+python -B -m mcagent.member_c_demo --live --llm --max-steps 8 --max-seconds 90 --log ../test/cache/member-c-llm-default-live.jsonl
 ```
 
 恢复测试前确认角色背包已有安全食物（例如面包、熟肉）。先在可操作、脚下实心的环境测试；
@@ -230,14 +232,15 @@ survival_recovery.result.health_before/health_after 以及 survival_resumed；�
 只能验收普通流程，不能证明撤退或补血分支经过线上验证。
 恢复动作占用同一 8 步预算，可能出现已经保命但工作台任务因步数耗尽未完成。
 
-仅诊断每步模型决策时，将 planning-mode 改为 llm。紧急停止通常早于步数或时间预算，
-outcome 为 hurt_emergency、death_detected、respawn_detected 等时，表示保护分支终止任务，
-不代表工作台制作通过。
+`outcome` 为 `hurt_emergency`、`death_detected` 或 `respawn_detected` 等时，表示保护分支终止任务。
+验收成功以 `outcome=complete` 和实际工作台增量为准。
 
-可恢复的故障会显示 session_paused/session_wait，窗口用完时输出最终停止原因。石镐测试使用通用 Runner：
+可恢复的故障会显示 `session_paused` / `session_wait`，窗口用完时输出最终停止原因。
+石镐测试使用通用 Runner。此入口的 `--live` 仅用于显示进度，模型使用常规 Observation，
+其中可能包含角色标识和聊天事件。线上验收使用自己的配置和授权测试环境。
 
 ```powershell
-python -B -m mcagent.runner --live --planning-mode llm --goal "保持存活。缺木材时先用 find_blocks 查找原木，只采集观测确认的原木。按需合成木板、木棍和木镐，制作或使用已观察的工作台。取得镐后采集三块圆石，再合成 stone_pickaxe。动作失败时结合 recent 更换目标或方案。" --goal-item stone_pickaxe --goal-count 1 --max-steps 40 --max-seconds 600 --ready-timeout 60 --session-wait-seconds 30 --log ../test/cache/member-c-stone-pickaxe-search-carry-live.jsonl
+python -B -m mcagent.runner --live --goal "保持存活。缺木材时先用 find_blocks 查找原木，只采集观测确认的原木。按需合成木板、木棍和木镐，制作或使用已观察的工作台。取得镐后采集三块圆石，再合成 stone_pickaxe。动作失败时结合 recent 更换目标或方案。" --goal-item stone_pickaxe --goal-count 1 --max-steps 40 --max-seconds 600 --ready-timeout 60 --session-wait-seconds 30 --log ../test/cache/member-c-stone-pickaxe-llm-default-live.jsonl
 ```
 
 背包已有一把石镐时，把 goal-count 改为 2 才能验收新增石镐。本轮没有改写 B 的石镐规划。
@@ -246,6 +249,7 @@ python -B -m mcagent.runner --live --planning-mode llm --goal "保持存活。�
 
 - 完整离线回归：237 项测试通过。新增场景覆盖跨轮搜索证据和失效检查、缺目标证据
   超过恢复窗口后继续规划，以及缺材料反复失败时用完总步数预算。
+- 两个 CLI 入口均覆盖默认 `llm` 和显式 `hybrid` 的选择，使用模拟 Client 和 Planner 验证。
 - 离线新增工作台：完成原木 → 木板 → 工作台，包含已有工作台情况下的增量验收。
 - 新增回归覆盖：alive=true 但出现 death→spawn、规划期间重生、生命周期同步失败、
   采集成功但同时受伤、未知动作期间低血量/死亡、近身敌对实体、网络错误回退与目标冷却。
@@ -259,7 +263,9 @@ python -B -m mcagent.runner --live --planning-mode llm --goal "保持存活。�
   覆盖旧模型请求超过 30 秒后用新观察续跑，模型连续五次故障后成功，以及模型重试耗尽任务时间。
 - 混合模式模拟验证：完整 dig → craft → craft 只调用模型 1 次，后两步由技能执行；
   模拟模型超时后同样完成离线任务，无后续模型请求。
-- 本轮新增生存恢复、安全及连续技能功能只进行了离线验证，线上测试由用户执行。
+- 最新石镐线上轨迹验证了跨轮搜索证据及动作超出恢复额度后继续执行。第 27 轮放置工作台，
+  第 28 轮制作木镐，第 31 轮采得一块圆石。第 40 轮后以 `step_budget` 结束，尚未取得石镐。
+- 补血、撤退以及等待迟到模型结果后的分支目前以离线回归作为主要验证；线上只据已有轨迹报告通过的步骤。
 - 基础版本的固定规划器线上验收曾在授权环境通过。依次采集 birch_log、合成 4 块
   birch_planks、合成 1 个 crafting_table；3 步全部通过背包增量验证，工作台 0 → 1。
 - 首次线上尝试在显示简体中文决策时遇到 cp950 编码错误，尚未发出游戏动作；
@@ -280,9 +286,7 @@ python -B -m mcagent.runner --live --planning-mode llm --goal "保持存活。�
 ## 与完整成员 C 分工的差距
 
 本次完成 C1、C4、C5 的基础执行与恢复闭环，并实现 C2 的基础合成和生存检查。
-后续继续完成：容器/熔炉 GUI 技能、自动补捡与更完整的生存策略、带来源和新鲜度的
-长期任务状态、checkpoint 及重启同步、独立 metrics/p50/p95、工具/GUI 的真服验收和
-长时间故障注入测试。当前执行耗时已写入每轮 execution，但尚未提供完整指标报表。
+待修问题、负责人和验收见 [成员 C 待修问题与验收](MEMBER_C_ISSUES.md)。
 
 现场使用前优先保留已验证的短任务、脱敏日志和可重现命令。游戏计分仍以服务端
 Advancement 裁判记录为准。
