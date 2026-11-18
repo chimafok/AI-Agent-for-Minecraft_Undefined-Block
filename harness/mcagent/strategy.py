@@ -1,4 +1,4 @@
-﻿"""Member B: goal selection, task scoring and strategy switching.
+"""Member B: goal selection, task scoring and strategy switching.
 
 This is the "what should I do now" layer.  It consumes the observation that
 member A produces (``world.candidates`` and ``world.entities`` included) and
@@ -46,13 +46,10 @@ SEARCH_RADIUS = 64
 SEARCH_STAGES = (24, 48, 64, 96)
 SEARCH_LIMITS = {24: 16, 48: 24, 64: 32, 96: 48}
 
-GATHER_BLOCKS = {
-    "log": tuple(p + "_log" for p in tg.WOOD_PREFIXES),
-    "cobblestone": ("stone", "cobblestone", "andesite", "granite", "diorite"),
-    "coal": ("coal_ore", "deepslate_coal_ore"),
-    "iron_ore": ("iron_ore", "deepslate_iron_ore"),
-    "stone": ("stone", "andesite", "granite", "diorite"),
-}
+# One table, owned by task_graph: keeping a second copy here silently drifted
+# out of sync (raw_iron, diamond, obsidian were missing) and made plans that
+# named those materials unexecutable.
+GATHER_BLOCKS = dict(tg.GATHER_BLOCKS)
 
 AIR_BLOCKS = ("air", "cave_air", "void_air")
 DANGER_BLOCKS = ("lava", "water", "bedrock", "fire", "soul_fire", "magma_block")
@@ -850,9 +847,12 @@ def needed_gather(plan, counts):
     if not plan:
         return []
     wanted = []
-    for concrete, _count in plan.get("gather", {}).items():
+    for concrete, want in plan.get("gather", {}).items():
         abstract = _abstract_for_concrete(concrete)
-        if abstract and tg.count_of(counts, abstract) <= 0:
+        # `want` is already net of what we carry: the plan subtracted the bag
+        # before writing this line, so any positive amount still has to be
+        # gathered (and owning one of eight must not read as "done").
+        if abstract and int(want or 0) > 0:
             wanted.append((abstract, concrete))
     # Kill drops are gathered too, just with a sword instead of a pickaxe.
     for item, _count in (plan.get("kill") or {}).items():
@@ -1432,7 +1432,8 @@ def decide(world, *, goal=None, goal_item=None):
         if counts.get(goal_item):
             return None  # already crafted; nothing left to drive
         plan = tg.plan_materials(goal_item, 1, counts,
-                                 wood=tg.wood_prefix(counts))
+                                 wood=tg.wood_prefix(counts),
+                                 stations_placed=completed_stations(world))
         if plan is not None:
             return _decide_for(world, {"id": goal_item, "points": 5,
                                        "plan": plan})
@@ -1447,7 +1448,8 @@ def decide(world, *, goal=None, goal_item=None):
             # bot still builds the basics instead of idling.
             counts = _counts(world)
             plan = tg.plan_next(counts, completed=completed_stations(world),
-                                 wood=tg.wood_prefix(counts))
+                                 wood=tg.wood_prefix(counts),
+                                 stations_placed=completed_stations(world))
             if plan is None:
                 return None
             return _decide_for(world, {"id": "tooling", "points": 0, "plan": plan})
@@ -1473,7 +1475,8 @@ def _decide_for(world, objective):
     wood = tg.wood_prefix(counts)
     plan = objective["plan"]
     if plan is None or plan.get("blocked"):
-        plan = tg.plan_next(counts, completed=completed_stations(world), wood=wood)
+        plan = tg.plan_next(counts, completed=completed_stations(world), wood=wood,
+                                 stations_placed=completed_stations(world))
         if plan is None:
             return None
     prefix = f"[{objective['id'].split('/')[-1]} {objective['points']}分] "
@@ -1542,7 +1545,8 @@ def _decide_for(world, objective):
             return {"reason": f"{prefix}smelt {craft['item']} in the furnace",
                     "action": "window/act",
                     "args": {"target": {"pos": [round(v) for v in furnace["pos"]]},
-                             "ops": ingredients + [{"op": "take", "from": "output", "count": 1}]}}
+                             "ops": ingredients + [{"op": "take", "from": "output",
+                                                    "item": craft["item"], "count": 1}]}}
         return {"reason": f"{prefix}craft {craft['item']} for {plan['goal']}",
                 "action": "craft",
                 "args": {"item": craft["item"], "count": craft.get("count", 1)}}
@@ -1591,7 +1595,8 @@ def describe(world):
     counts = _counts(world)
     objective = choose_objective(world)
     plan = (objective["plan"] if objective
-            else tg.plan_next(counts, completed=completed_stations(world)))
+            else tg.plan_next(counts, completed=completed_stations(world),
+                                stations_placed=completed_stations(world)))
     found = threats(world)
     return {
         "danger": danger_level(world),

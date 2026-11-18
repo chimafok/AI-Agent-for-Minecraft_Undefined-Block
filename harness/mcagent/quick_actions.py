@@ -160,8 +160,9 @@ def quick_action(world, goal_item=None):
                 "action": "craft", "args": {"item": "stone_pickaxe", "count": 1}}
 
     # --- furnace --------------------------------------------------------
+    furnace_placed = _placed(world, "furnace")
     if (_allows(allowed, "furnace") and counts.get("stone_pickaxe")
-            and not counts.get("furnace")
+            and not counts.get("furnace") and not furnace_placed
             and counts.get("cobblestone", 0) >= 8 and table_placed):
         return {"reason": "quick: craft the furnace",
                 "action": "craft", "args": {"item": "furnace", "count": 1}}

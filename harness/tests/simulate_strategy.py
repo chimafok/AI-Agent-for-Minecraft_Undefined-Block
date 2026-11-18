@@ -84,7 +84,11 @@ def apply(world, decision, *, rng, stuck=False):
         if stuck:
             note(world, action, args, result={"pos": world["status"]["pos"]})
         else:
-            target = args.get("pos") or [0, 64, 0]
+            target = args.get("pos")
+            if target is None:
+                home = world["status"]["pos"]
+                target = [args.get("x", home[0]), args.get("y", home[1]),
+                          args.get("z", home[2])]
             world["status"]["pos"] = [float(v) for v in target]
             note(world, action, args, result={"pos": world["status"]["pos"]})
         return world
@@ -101,7 +105,11 @@ def apply(world, decision, *, rng, stuck=False):
         name = block["name"]
         world["blocks"] = [b for b in world["blocks"] if b.get("pos") != list(pos)]
         gain = {"stone": "cobblestone", "grass_block": "dirt",
-                "dirt": "dirt", "birch_log": "birch_log"}.get(name, name)
+                "dirt": "dirt", "birch_log": "birch_log",
+                "oak_log": "oak_log", "iron_ore": "raw_iron",
+                "deepslate_iron_ore": "raw_iron", "coal_ore": "coal",
+                "deepslate_coal_ore": "coal",
+                "gold_ore": "raw_gold"}.get(name, name)
         # Digging the cell underfoot makes the bot fall into it.
         home = [math.floor(v) for v in world["status"]["pos"]]
         if [math.floor(v) for v in pos] == [home[0], home[1] - 1, home[2]]:
@@ -145,6 +153,29 @@ def apply(world, decision, *, rng, stuck=False):
                                     "pos": [home[0] + 1, home[1], home[2]]})
         note(world, action, args, result={"placed": item},
              error=None if not stuck else {"code": "no_support"})
+        return world
+
+    if action == "window/act":
+        ops = args.get("ops") or []
+        inputs = [(op.get("item"), op.get("count", 1))
+                  for op in ops if op.get("op") == "put"]
+        produced = False
+        for item, count in inputs:
+            if counts.get(item, 0) >= count:
+                counts[item] -= count
+                produced = True
+        if produced and not stuck:
+            out = next((op.get("item") for op in ops if op.get("op") == "take"), None)
+            if out is None and inputs:
+                out = {"raw_iron": "iron_ingot",
+                       "raw_gold": "gold_ingot"}.get(inputs[0][0])
+            if out:
+                counts[out] = counts.get(out, 0) + 1
+            note(world, action, args, result={"window": "furnace"})
+        elif produced:
+            note(world, action, args, error={"code": "window_failed"})
+        else:
+            note(world, action, args, error={"code": "missing_ingredients"})
         return world
 
     if action == "wait":

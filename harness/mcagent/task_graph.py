@@ -46,9 +46,9 @@ RECIPES = {
     "iron_leggings": {"inputs": {"iron_ingot": 7}, "output": 1, "station": "crafting_table"},
     "iron_boots": {"inputs": {"iron_ingot": 4}, "output": 1, "station": "crafting_table"},
     # Smelting happens in a furnace window, not the crafting grid.
-    "iron_ingot": {"inputs": {"iron_ore": 1, "coal": 1}, "output": 1,
+    "iron_ingot": {"inputs": {"raw_iron": 1, "coal": 1}, "output": 1,
                    "station": "furnace", "kind": "smelt"},
-    "gold_ingot": {"inputs": {"gold_ore": 1, "coal": 1}, "output": 1,
+    "gold_ingot": {"inputs": {"raw_gold": 1, "coal": 1}, "output": 1,
                    "station": "furnace", "kind": "smelt"},
     "furnace": {"inputs": {"cobblestone": 8}, "output": 1, "station": "crafting_table"},
     "chest": {"inputs": {"planks": 8}, "output": 1, "station": "crafting_table"},
@@ -115,6 +115,8 @@ TOOL_FOR_GATHER = {
     "stone": "wooden_pickaxe",
     "lapis_ore": "stone_pickaxe",
     "iron_ore": "stone_pickaxe",
+    "raw_iron": "stone_pickaxe",
+    "raw_gold": "iron_pickaxe",
     "copper_ore": "stone_pickaxe",
     "diamond_ore": "iron_pickaxe",
     "diamond": "iron_pickaxe",
@@ -136,6 +138,9 @@ GATHER_BLOCKS = {
     "cobblestone": ("stone", "andesite", "granite", "diorite"),
     "coal": ("coal_ore", "deepslate_coal_ore"),
     "iron_ore": ("iron_ore", "deepslate_iron_ore"),
+    "raw_iron": ("iron_ore", "deepslate_iron_ore"),
+    "raw_gold": ("gold_ore", "deepslate_gold_ore"),
+    "coal": ("coal_ore", "deepslate_coal_ore"),
     "diamond_ore": ("diamond_ore", "deepslate_diamond_ore"),
     "gold_ore": ("gold_ore", "deepslate_gold_ore"),
     "redstone_ore": ("redstone_ore", "deepslate_redstone_ore"),
@@ -238,7 +243,7 @@ def station_needed(item, counts, wood=DEFAULT_WOOD):
     return None if count_of(counts, recipe["station"]) > 0 else recipe["station"]
 
 
-def plan_materials(goal, need=1, counts=None, wood=None):
+def plan_materials(goal, need=1, counts=None, wood=None, stations_placed=None):
     """Expand a goal item into the crafts and raw materials still missing.
 
     Returns::
@@ -259,6 +264,7 @@ def plan_materials(goal, need=1, counts=None, wood=None):
     """
     counts = dict(counts or {})
     wood = wood or wood_prefix(counts)
+    placed = set(stations_placed or ())
     remaining = dict(counts)
     crafts, gather, stations, blocked = [], {}, [], []
     kill_needed = {}
@@ -295,6 +301,9 @@ def plan_materials(goal, need=1, counts=None, wood=None):
                 add_blocked(tool)
             return
         station = recipe["station"]
+        if station in placed:
+            # Already standing in the world: crafting it again is waste.
+            station = None
         if station and count_of(remaining, station) == 0:
             if station not in stations:
                 stations.append(station)
@@ -340,12 +349,12 @@ def next_task(counts, completed=(), wood=None):
     return None
 
 
-def plan_next(counts, completed=(), wood=None):
+def plan_next(counts, completed=(), wood=None, stations_placed=None):
     """Material plan for the next unfinished milestone."""
     task = next_task(counts, completed, wood)
     if task is None:
         return None
-    return plan_materials(task, 1, counts, wood)
+    return plan_materials(task, 1, counts, wood, stations_placed)
 
 
 def describe_plan(plan):
