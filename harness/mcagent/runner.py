@@ -281,7 +281,7 @@ class Runner:
             # but member A's contract says the planner snapshot has no
             # "observations" key -- so carry it under another name inside world.
             "world": _planner_world(world),
-            "recent": self.recent[-6:], "known_positions": [list(p) for p in sorted(self.known_positions)[-30:]],
+            "recent": self.recent[-20:], "known_positions": [list(p) for p in sorted(self.known_positions)[-30:]],
         }
 
     def _call(self, name, args):

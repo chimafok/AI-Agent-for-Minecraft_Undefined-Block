@@ -880,18 +880,59 @@ def search_radius(world, names):
     return stage, SEARCH_LIMITS.get(stage, 12)
 
 
-WANDER_STEPS = ((16, 0), (-16, 0), (0, 16), (0, -16),
-                (12, 12), (-12, 12), (12, -12), (-12, -12))
+# Wander far, not in hops: each step covers WANDER_STRIDE blocks, and the
+# direction is derived from the current cell so repeated wanders keep going the
+# same way instead of oscillating around the origin.
+WANDER_STRIDE = 32
+WANDER_STEPS = ((WANDER_STRIDE, 0), (-WANDER_STRIDE, 0),
+                (0, WANDER_STRIDE), (0, -WANDER_STRIDE),
+                (WANDER_STRIDE // 2 * 3 // 2, WANDER_STRIDE // 2 * 3 // 2),
+                (-WANDER_STRIDE // 2 * 3 // 2, WANDER_STRIDE // 2 * 3 // 2),
+                (WANDER_STRIDE // 2 * 3 // 2, -WANDER_STRIDE // 2 * 3 // 2),
+                (-WANDER_STRIDE // 2 * 3 // 2, -WANDER_STRIDE // 2 * 3 // 2))
+
+
+def _wander_failures(world, tries=3):
+    """How many recent wanders made no progress."""
+    failures = 0
+    for entry in reversed(recent_actions(world)):
+        if entry.get("action") == "find_blocks":
+            continue        # searches sit between wanders; skip over them
+        if entry.get("action") != "move_to":
+            break
+        result = _entry_result(entry)
+        home = _pos(world)
+        if result is None or home is None or not isinstance(result.get("pos"), list):
+            break
+        moved = _distance([math.floor(v) for v in result["pos"]], home)
+        if moved < 1:
+            failures += 1
+        if failures >= tries:
+            break
+    return failures
 
 
 def wander_decision(world):
-    """Nothing within the widest search: walk somewhere new."""
+    """Nothing within the widest search: head a long way in one direction."""
     pos = _pos(world)
     if pos is None:
         return None
-    dx, dz = random.choice(WANDER_STEPS)
+    failures = _wander_failures(world)
+    if failures >= 3:
+        # Every heading is blocked.  Stop throwing moves at a world that is not
+        # changing and let the runtime re-observe (the environment may be
+        # loading, or the bot is physically wedged).
+        return {"reason": "wander blocked in every direction; rest and re-observe",
+                "action": "wait", "args": {"seconds": 2}}
+    # Same cell region -> same direction, so successive wanders extend the same
+    # trip.  A wander that failed to move the bot means that heading is blocked,
+    # so rotate to the next one instead of retrying the same rejected move.
+    index = (pos[0] // WANDER_STRIDE + pos[2] // WANDER_STRIDE
+             + failures) % len(WANDER_STEPS)
+    dx, dz = WANDER_STEPS[index]
     target = [pos[0] + dx, pos[1], pos[2] + dz]
-    return {"reason": f"nothing found within {SEARCH_STAGES[-1]}; wander toward {target}",
+    return {"reason": f"nothing found within {SEARCH_STAGES[-1]}; "
+                      f"wander {dx:+d}/{dz:+d} toward {target}",
             "action": "move_to", "args": {"pos": target, "range": 2}}
 
 
@@ -1116,7 +1157,7 @@ def _last_error_code(world):
     return None
 
 
-def recent_actions(world, limit=8):
+def recent_actions(world, limit=24):
     """The last few action records the Runner attached to the observation."""
     entries = (world or {}).get("recent") or []
     return [e for e in entries[-limit:] if isinstance(e, dict)]
