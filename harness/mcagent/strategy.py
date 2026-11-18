@@ -1474,6 +1474,18 @@ def pillar_decision(world):
     return None
 
 
+def path_failed(world):
+    """True when navigation failed, however the runtime reported it.
+
+    Two signals mean the same thing: an explicit failure code, or a move that
+    reported success but left the bot in the same cell (the pathfinder silently
+    stalled).  Being trapped is just "navigation keeps failing", so this single
+    predicate drives the dig-out logic.
+    """
+    return (_last_error_code(world) in TRAPPED_CODES
+            or _stuck_moves(world))
+
+
 def last_move_target(world):
     """Where the last move was trying to go, as a cell, or None."""
     for entry in recent_actions(world):
@@ -1575,10 +1587,10 @@ def decide(world, *, goal=None, goal_item=None):
     # A silent no-op move (same position twice) counts as trapped as well.
     # `target_attempt_exhausted` is the wrapper the runtime reports once the
     # per-target recovery budget runs out; its cause is still path_not_found.
-    # Being unable to move is the trap, whether or not the walls are closed:
-    # a two-high corridor with an open side can still refuse the pathfinder.
-    trapped = (_last_error_code(world) in TRAPPED_CODES or _stuck_moves(world))
-    if trapped:
+    # Navigation failing *is* being trapped: there is no separate "stuck"
+    # concept, whether the cause is a wall, a drop or a corridor the pathfinder
+    # refuses.  The response is the same -- dig toward where we were going.
+    if path_failed(world):
         # First, break toward where we were going: in a corridor that simply
         # extends the tunnel, instead of tearing up its ceiling.
         goal = last_move_target(world) or _pos(world)
