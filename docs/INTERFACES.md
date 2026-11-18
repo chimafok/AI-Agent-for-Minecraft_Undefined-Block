@@ -4,6 +4,9 @@
 现有 Client 方法、Planner 的 `reason/action/args` 格式及 Observation 外层保持兼容。
 主程序的 `Runner.observe()` 已调用 A 的观察和排序接口；仅接入数据，不改决策及执行逻辑。
 
+本文第 5 节保留成员 A 交付时的集成状态。成员 C 已在其分支接入执行器、每轮安全事件查询、
+跨轮方块证据和有界恢复。当前接口增量与兼容方式见 [成员 C 接口参考](MEMBER_C_INTERFACES.md)。
+
 ## 1. Client
 
 ```python
