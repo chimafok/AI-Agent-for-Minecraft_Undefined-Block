@@ -1,4 +1,4 @@
-"""成员 C 执行器：前置检查、单动作互斥、后置验证及未知结果核验。"""
+﻿"""成员 C 执行器：前置检查、单动作互斥、后置验证及未知结果核验。"""
 from __future__ import annotations
 
 import os
@@ -304,11 +304,40 @@ class Executor:
             raise MinecraftError("survival_recovered_pending", "原动作仍未确认，不能恢复普通任务")
         self.context.survival.complete_recovery(world, quiet_since=quiet_since, life_sync=life_sync)
 
+    @staticmethod
+    def _evidence_target(world, name, target_args, evidence):
+        """Build a target from a live get_block proof, or None if invalid."""
+        if not isinstance(evidence, dict):
+            return None
+        if evidence.get("endpoint") != "get_block":
+            return None
+        block_name = evidence.get("name")
+        proof_pos = evidence.get("pos")
+        if not (isinstance(block_name, str) and block_name
+                and block_name not in {"air", "cave_air", "void_air"}):
+            return None
+        if not (isinstance(proof_pos, list) and len(proof_pos) == 3):
+            return None
+        pos = target_args.get("pos")
+        if pos is None:
+            pos = [target_args.get("x"), target_args.get("y"), target_args.get("z")]
+        if not (isinstance(pos, list) and len(pos) == 3
+                and all(isinstance(v, (int, float)) for v in pos)):
+            return None
+        if [math.floor(v) for v in pos] != [math.floor(v) for v in proof_pos]:
+            return None
+        cell = [int(math.floor(v)) for v in pos]
+        return {"kind": "block", "name": block_name, "pos": cell, "distance": 0,
+                "dig": {"pos": cell, "collect": True},
+                "move_to": {"pos": cell, "range": 2}}
+
     def _targets(self, world):
         return rank_targets(world, limit=max(1, len(world.get("blocks", [])) + len(world.get("entities", []))))
 
-    def _target(self, world, name, args):
+    def _target(self, world, name, args, evidence=None):
         target_args = args.get("target", args)
+        if evidence is None:
+            evidence = target_args.get("evidence")
         candidates = self._targets(world)
         if "entity_id" in target_args:
             matches = [target for target in candidates if target["kind"] == "entity"
@@ -323,6 +352,12 @@ class Executor:
             pos = target_args.get("pos", [target_args.get(k) for k in ("x", "y", "z")])
             matches = [target for target in candidates if target["kind"] == "block" and target["pos"] == pos]
         if not matches:
+            # The strategy may compute a cell itself, but only after verifying
+            # it live with get_block and shipping the proof: that keeps the
+            # grounding guarantee while allowing computed targets.
+            proof = self._evidence_target(world, name, target_args, evidence)
+            if proof is not None:
+                return proof
             if _free_targets():
                 if "entity_id" in target_args:
                     return {"kind": "entity", "name": "free",
@@ -356,7 +391,8 @@ class Executor:
 
     def _prepare(self, world, name, args):
         inventory = world["inventory"]
-        target = self._target(world, name, args) if name in {"dig", "move_to", "window/view"} else None
+        target = (self._target(world, name, args, evidence=args.get("evidence"))
+                  if name in {"dig", "move_to", "window/view"} else None)
         check_survival(name, world["status"], inventory, target)
         if name == "craft":
             spec = prepare_craft(args, inventory)

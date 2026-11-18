@@ -905,12 +905,15 @@ def descend_decision(world, target_y=52):
     if pos[1] <= target_y:
         return None
     block = _neighbor_block(world, (0, -1, 0))
-    if block is None:
-        return None  # the floor was not observed; do not dig blind
-    return {"reason": f"descend toward y={target_y}, dig observed "
-                      f"{block.get('name')} below",
+    if block is not None:
+        return {"reason": f"descend toward y={target_y}, dig observed "
+                          f"{block.get('name')} below",
+                "action": "dig",
+                "args": {"pos": [int(v) for v in block["pos"]], "collect": True}}
+    # Unobserved floor: compute it; the planner proves it with get_block.
+    return {"reason": f"descend toward y={target_y}, dig {pos[1] - 1} below",
             "action": "dig",
-            "args": {"pos": [int(v) for v in block["pos"]], "collect": True}}
+            "args": {"pos": [pos[0], pos[1] - 1, pos[2]], "collect": True}}
 
 
 # The scoring table prices every achievement alike.  Story progress is worth
@@ -1145,6 +1148,13 @@ def path_clear_decision(world, max_distance=2.5):
             return {"reason": f"blocked: dig out {label} through {block.get('name')}",
                     "action": "dig",
                     "args": {"pos": [int(v) for v in block["pos"]], "collect": True}}
+    # Not observed: compute the cell anyway.  StrategyPlanner verifies it with
+    # get_block and ships the proof, so the executor still gets a grounded cell.
+    home = _pos(world)
+    if home is not None:
+        below = [home[0], home[1] - 1, home[2]]
+        return {"reason": f"blocked: dig out downward at {below}",
+                "action": "dig", "args": {"pos": below, "collect": True}}
     return None
 
 
@@ -1194,11 +1204,11 @@ def unstick_decision(world):
     forward = path_clear_decision(world)
     if forward is not None:
         return forward
-    for block in (up, down):
-        if block is not None:
-            return {"reason": "trapped: dig the observed neighbour out",
-                    "action": "dig",
-                    "args": {"pos": [int(v) for v in block["pos"]], "collect": True}}
+    if pos is not None:
+        # Nothing observed: compute and let the planner prove it live.
+        cell = [pos[0], pos[1] + 1, pos[2]] if last_action == "dig" else [pos[0], pos[1] - 1, pos[2]]
+        return {"reason": "trapped: dig the computed neighbour out",
+                "action": "dig", "args": {"pos": cell, "collect": True}}
     return None
 
 

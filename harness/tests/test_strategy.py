@@ -411,10 +411,12 @@ class DescendTest(unittest.TestCase):
         self.assertEqual(d["action"], "dig")
         self.assertEqual(d["args"]["pos"], [10, 69, 10])
 
-    def test_abstains_when_the_floor_was_not_observed(self):
+    def test_computes_the_floor_when_it_was_not_observed(self):
         w = world()
         w["status"]["pos"] = [10, 70, 10]
-        self.assertIsNone(strat.descend_decision(w, target_y=52))
+        d = strat.descend_decision(w, target_y=52)
+        self.assertEqual(d["action"], "dig")
+        self.assertEqual(d["args"]["pos"], [10, 69, 10])
 
     def test_stops_at_target_depth(self):
         w = world()
@@ -635,13 +637,16 @@ class UnstickTest(unittest.TestCase):
         self.assertEqual(d["action"], "dig")
         self.assertIn("dig through", d["reason"])
 
-    def test_no_observed_neighbour_means_no_ungrounded_dig(self):
-        # Only observed cells are diggable: with nothing observed nearby the
-        # strategy must abstain instead of inventing coordinates.
+    def test_unobserved_neighbour_falls_back_to_a_computed_cell(self):
+        # The strategy may compute the cell; StrategyPlanner proves it live
+        # with get_block and the executor accepts that proof.
         w = world()
+        w["status"]["pos"] = [0, 64, 0]
         w["candidates"] = [{"kind": "block", "name": "stone", "pos": [9, 64, 0],
                             "distance": 9.0, "dig": {"pos": [9, 64, 0]}}]
-        self.assertIsNone(strat.path_clear_decision(w))
+        d = strat.path_clear_decision(w)
+        self.assertEqual(d["action"], "dig")
+        self.assertEqual(d["args"]["pos"], [0, 63, 0])
 
     def test_observed_neighbour_is_dug(self):
         w = world()
@@ -679,8 +684,9 @@ class UnstickTest(unittest.TestCase):
         self.assertEqual(d["action"], "dig")
         self.assertEqual(d["args"]["pos"], [0, 63, 0])
 
-    def test_unstick_abstains_without_observation(self):
-        self.assertIsNone(strat.unstick_decision(world(counts={"dirt": 2})))
+    def test_unstick_computes_a_cell_without_observation(self):
+        d = strat.unstick_decision(world(counts={"dirt": 2}))
+        self.assertEqual(d["action"], "dig")
 
     def test_stuck_moves_trigger_an_escape(self):
         w = world(counts={"dirt": 3, "wooden_pickaxe": 1},

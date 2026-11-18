@@ -13,6 +13,7 @@ call when the situation is genuinely open-ended.
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from urllib.error import HTTPError, URLError
@@ -171,6 +172,7 @@ class StrategyPlanner:
                 decision = dict(decision)
                 decision["reason"] = "[rescue] " + str(decision.get("reason", ""))
                 self.last_diagnosis = diagnosis
+                decision = self._attach_evidence(decision)
                 return decode_decision(json.dumps(decision, ensure_ascii=False))
         decision = strategy.decide(world, goal=self.goal,
                                    goal_item=self.goal_item)
@@ -178,7 +180,34 @@ class StrategyPlanner:
             raise RuntimeError("strategy has no deterministic answer for this step")
         decision = dict(decision)
         decision["reason"] = "[strategy] " + str(decision.get("reason", ""))
+        decision = self._attach_evidence(decision)
         return decode_decision(json.dumps(decision, ensure_ascii=False))
+
+    def _attach_evidence(self, decision):
+        """Verify a computed coordinate live and ship the proof with it.
+
+        The strategy is allowed to compute cells (underfoot, overhead, a step
+        away) as long as it proves them first; the executor accepts either an
+        observed block or a get_block proof attached here.
+        """
+        if self.api is None:
+            return decision
+        args = decision.get("args")
+        if not isinstance(args, dict):
+            return decision
+        pos = args.get("pos")
+        if not (isinstance(pos, list) and len(pos) == 3):
+            return decision
+        cell = [math.floor(v) for v in pos]
+        try:
+            result = self.api.observe("get_block", {"pos": cell})
+        except (RuntimeError, OSError, ValueError):
+            return decision
+        name = result.get("name") if isinstance(result, dict) else None
+        if isinstance(name, str) and name and name not in {"air", "cave_air", "void_air"}:
+            args["evidence"] = {"endpoint": "get_block", "name": name,
+                                "pos": cell}
+        return decision
 
 
 class HybridPlanner:
