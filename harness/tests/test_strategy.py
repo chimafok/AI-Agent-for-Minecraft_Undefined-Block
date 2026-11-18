@@ -649,5 +649,48 @@ class UnstickTest(unittest.TestCase):
         self.assertIn(decision["action"], ("dig", "place", "find_blocks"))
 
 
+class ChatTest(unittest.TestCase):
+    """Chat is answered by rule, after survival and without spamming."""
+
+    def _world(self, chat=None, recent=None, hostile=None, counts=None):
+        w = world(counts=counts or {"wooden_pickaxe": 1},
+                  advancements=["minecraft:story/root"])
+        w["events"] = {"events": chat or [], "last_seq": 1}
+        w["recent"] = recent or []
+        if hostile:
+            w["status"]["nearest_hostile"] = hostile
+        return w
+
+    def test_admin_gets_a_request(self):
+        w = self._world([{"type": "chat", "player": "AlsyaC", "message": "在干嘛"}])
+        d = strat.decide(w)
+        self.assertEqual(d["action"], "chat")
+        self.assertIn("支援", d["args"]["message"])
+
+    def test_other_players_get_a_short_polite_reply(self):
+        w = self._world([{"type": "chat", "player": "Yuzq", "message": "一起玩"}])
+        d = strat.decide(w)
+        self.assertEqual(d["action"], "chat")
+        self.assertIn("任务", d["args"]["message"])
+        self.assertNotIn("支援", d["args"]["message"])
+
+    def test_does_not_reply_twice_in_a_row(self):
+        w = self._world([{"type": "chat", "player": "AlsyaC", "message": "在干嘛"}],
+                        recent=[{"action": "chat", "args": {"message": "x"}}])
+        self.assertIsNone(strat.chat_decision(w))
+
+    def test_stays_quiet_when_a_mob_is_close(self):
+        w = self._world([{"type": "chat", "player": "AlsyaC", "message": "在干嘛"}],
+                        hostile={"id": 1, "name": "zombie", "dist": 4.0})
+        self.assertIsNone(strat.chat_decision(w))
+
+    def test_ignores_own_messages(self):
+        w = self._world([{"type": "chat", "player": "Test_Bot", "message": "hi"}])
+        self.assertIsNone(strat.chat_decision(w))
+
+    def test_no_chat_means_no_chat_decision(self):
+        self.assertIsNone(strat.chat_decision(self._world()))
+
+
 if __name__ == "__main__":
     unittest.main()
