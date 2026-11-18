@@ -880,16 +880,11 @@ def search_radius(world, names):
     return stage, SEARCH_LIMITS.get(stage, 12)
 
 
-# Wander far, not in hops: each step covers WANDER_STRIDE blocks, and the
-# direction is derived from the current cell so repeated wanders keep going the
-# same way instead of oscillating around the origin.
+# Wander far, and keep going: each step covers WANDER_STRIDE blocks outward
+# from the origin.  Deriving the heading from the current position means the
+# trip keeps extending instead of turning back, which is what "walk until you
+# find something" has to look like when the bot has no memory between steps.
 WANDER_STRIDE = 32
-WANDER_STEPS = ((WANDER_STRIDE, 0), (-WANDER_STRIDE, 0),
-                (0, WANDER_STRIDE), (0, -WANDER_STRIDE),
-                (WANDER_STRIDE // 2 * 3 // 2, WANDER_STRIDE // 2 * 3 // 2),
-                (-WANDER_STRIDE // 2 * 3 // 2, WANDER_STRIDE // 2 * 3 // 2),
-                (WANDER_STRIDE // 2 * 3 // 2, -WANDER_STRIDE // 2 * 3 // 2),
-                (-WANDER_STRIDE // 2 * 3 // 2, -WANDER_STRIDE // 2 * 3 // 2))
 
 
 def _wander_failures(world, tries=3):
@@ -924,12 +919,16 @@ def wander_decision(world):
         # loading, or the bot is physically wedged).
         return {"reason": "wander blocked in every direction; rest and re-observe",
                 "action": "wait", "args": {"seconds": 2}}
-    # Same cell region -> same direction, so successive wanders extend the same
-    # trip.  A wander that failed to move the bot means that heading is blocked,
-    # so rotate to the next one instead of retrying the same rejected move.
-    index = (pos[0] // WANDER_STRIDE + pos[2] // WANDER_STRIDE
-             + failures) % len(WANDER_STEPS)
-    dx, dz = WANDER_STEPS[index]
+    # Keep heading away from where we started: the sign of the current cell
+    # decides, so the trip grows instead of doubling back.  A blocked heading
+    # swaps the axis or mirrors once, and only as a last resort before resting.
+    step = WANDER_STRIDE
+    ax = step if pos[0] >= 0 else -step     # outward along x
+    az = step if pos[2] >= 0 else -step     # outward along z
+    # Each failed heading tries a genuinely different one: diagonal, then pure
+    # x, then pure z, before giving up and resting.
+    candidates = ((ax, az), (ax, 0), (0, az))
+    dx, dz = candidates[failures % len(candidates)]
     target = [pos[0] + dx, pos[1], pos[2] + dz]
     return {"reason": f"nothing found within {SEARCH_STAGES[-1]}; "
                       f"wander {dx:+d}/{dz:+d} toward {target}",
