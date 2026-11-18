@@ -1011,7 +1011,14 @@ def pick_candidate(world, names, max_risk=2, avoid_mobs=True):
             continue
         if best is None or target.get("score", 0) < best.get("score", 0):
             best = target
-    return best if best is not None else fallback
+    if best is not None:
+        return best
+    # Every candidate is contested.  With an iron kit the closest one is still
+    # worth taking; unarmed, a wide berth is worth more than the wood, so the
+    # caller searches or wanders on to another grove instead.
+    if gear_stage(_counts(world)) < 2:
+        return None
+    return fallback
 
 
 def gather_decision(world, target):

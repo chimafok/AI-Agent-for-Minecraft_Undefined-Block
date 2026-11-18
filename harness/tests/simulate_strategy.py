@@ -41,6 +41,15 @@ def note(world, action, args, result=None, error=None):
     world["recent"] = world["recent"][-24:]
 
 
+def refresh_distances(world):
+    """Recompute entity distances after the bot moved."""
+    home = world["status"]["pos"]
+    for entity in world.get("entities") or []:
+        pos = entity.get("pos")
+        if isinstance(pos, list) and len(pos) == 3:
+            entity["dist"] = round(math.dist(home, pos), 2)
+
+
 def apply(world, decision, *, rng, stuck=False):
     """Apply a plausible outcome for the decision and return the new world."""
     action = decision.get("action")
@@ -58,7 +67,16 @@ def apply(world, decision, *, rng, stuck=False):
             if found:
                 found[0]["pos"] = [rng.randint(-8, 8), 64, rng.randint(-8, 8)]
             result = {"total": len(found), "blocks": found}
-            world["blocks"] = [{"name": b["name"], "pos": b["pos"]} for b in found]
+            # Merge rather than replace: previously placed stations must stay
+            # observed, exactly like the real ledgers.
+            seen = {(b.get("name"), tuple(b.get("pos") or []))
+                    for b in world["blocks"]}
+            for block in found:
+                key = (block["name"], tuple(block["pos"]))
+                if key not in seen:
+                    world["blocks"].append({"name": block["name"],
+                                            "pos": block["pos"]})
+                    seen.add(key)
         note(world, action, args, result=result)
         return world
 
@@ -121,7 +139,10 @@ def apply(world, decision, *, rng, stuck=False):
         item = args.get("item") or "crafting_table"
         counts[item] = max(0, counts.get(item, 0) - 1)
         if not stuck:
-            world["blocks"].append({"name": item, "pos": [1, 64, 0]})
+            # Place it right next to the bot, the way the server does.
+            home = [math.floor(v) for v in world["status"]["pos"]]
+            world["blocks"].append({"name": item,
+                                    "pos": [home[0] + 1, home[1], home[2]]})
         note(world, action, args, result={"placed": item},
              error=None if not stuck else {"code": "no_support"})
         return world
@@ -139,6 +160,7 @@ def apply(world, decision, *, rng, stuck=False):
         return world
 
     note(world, action, args)
+    refresh_distances(world)
     return world
 
 
@@ -182,6 +204,7 @@ def run(name, world, *, steps=60, stuck=False, seed=0, verbose=False):
         if cycle:
             return name, f"LOOP(cycle={cycle})", trail, decision
         apply(world, decision, rng=rng, stuck=stuck)
+        refresh_distances(world)
         if verbose:
             print(f"  {step:03d} {decision.get('action')} {str(decision.get('args'))[:90]}")
     return name, "ok", trail, None
