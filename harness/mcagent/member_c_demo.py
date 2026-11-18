@@ -11,7 +11,7 @@ from .api import MinecraftClient
 from .config import load_env_file
 from .perception import normalize_inventory
 from .recovery import sanitize
-from .runner import DEFAULT_LOG_FILE, FakeAPI, Runner, configure_output
+from .runner import DEFAULT_LOG_FILE, FakeAPI, Runner, configure_output, wait_for_session_ready
 from .runtime_planner import RuntimePlanner
 from .skills.crafting import LOGS, WOOD_TYPES, WorkbenchSkill
 from .state import RunnerLease
@@ -87,6 +87,7 @@ def main(argv=None):
     configure_output()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true")
+    parser.add_argument("--stop-on-incomplete", action="store_true", help="短测模式：未完成时也下线；默认保持连接监看")
     parser.add_argument("--llm", action="store_true", help="在线验收时使用既有 B Planner")
     parser.add_argument("--planning-mode", choices=("hybrid", "llm"), default="hybrid",
                         help="hybrid 首次模型后连续执行技能；llm 每步调用模型用于诊断")
@@ -95,6 +96,7 @@ def main(argv=None):
     parser.add_argument("--max-seconds", type=int, default=120)
     parser.add_argument("--log", type=Path, default=DEFAULT_LOG_FILE.parent / "cache" / "member-c-demo.jsonl")
     opts = parser.parse_args(argv)
+    keep_connected = opts.live and not opts.stop_on_incomplete
     if (opts.max_steps < 1 or not 1 <= opts.max_seconds <= 28800
             or (opts.model_timeout is not None and not 0 < opts.model_timeout < float("inf"))):
         parser.error("步数和时间预算无效")
@@ -112,16 +114,19 @@ def main(argv=None):
             lease.acquire()
             api = MinecraftClient(os.getenv("MC_AGENT_API_URL", "https://apiin.nmo.net.cn/api/v1"), timeout=15)
             api.login(os.environ["MC_AGENT_USERNAME"], os.environ["MC_AGENT_PASSWORD"])
-            api.ready(timeout_seconds=30)
+            starting_inventory = wait_for_session_ready(api, timeout_seconds=30, keep_connected=keep_connected,
+                                                        read_inventory=True)
             if opts.llm:
                 from .planner import OpenAIPlanner
                 planner = RuntimePlanner(WorkbenchModelPlanner(OpenAIPlanner.from_env()),
                                          skill=WorkbenchSkill() if opts.planning_mode == "hybrid" else None,
                                          model_timeout=opts.model_timeout)
-        initial = normalize_inventory(api.observe("inventory"))["counts"].get("crafting_table", 0)
+        if not opts.live:
+            starting_inventory = normalize_inventory(api.observe("inventory"))
+        initial = starting_inventory["counts"].get("crafting_table", 0)
         runner = Runner(api, planner, goal=f"本次制作一个新工作台，使背包数量达到 {initial + 1}",
                         goal_count=initial + 1, max_steps=opts.max_steps, max_seconds=opts.max_seconds,
-                        log_file=opts.log, block_types=LOGS, live=opts.live)
+                        log_file=opts.log, block_types=LOGS, live=opts.live, keep_connected=keep_connected)
         result = runner.run()
         final = (runner.world or {}).get("inventory", {}).get("counts", {}).get("crafting_table", initial)
         if "inventory" in (runner.world or {}).get("errors", {}):

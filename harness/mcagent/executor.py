@@ -291,10 +291,10 @@ class Executor:
         outcome["action_sent"] = sent
         return outcome
 
-    def complete_survival_recovery(self, world, *, quiet_since):
+    def complete_survival_recovery(self, world, *, quiet_since, life_sync=False):
         if self.has_pending:
             raise MinecraftError("survival_recovered_pending", "原动作仍未确认，不能恢复普通任务")
-        self.context.survival.complete_recovery(world, quiet_since=quiet_since)
+        self.context.survival.complete_recovery(world, quiet_since=quiet_since, life_sync=life_sync)
 
     def _targets(self, world):
         return rank_targets(world, limit=max(1, len(world.get("blocks", [])) + len(world.get("entities", []))))
@@ -419,7 +419,7 @@ class Executor:
                 if not (emergency or {}).get("life_changed"):
                     emergency = self._refresh_safety(world)
                 if emergency:
-                    # 获得物品与受伤可以同时发生；保留效果证据，但立即结束任务。
+                    # 获得物品与受伤可以同时发生；保留效果证据，但立即暂停普通动作。
                     verified = (not emergency["life_changed"] and status.get("ready") is True
                                 and status.get("alive") is True and not status.get("busy")
                                 and status.get("dimension") == context["dimension"]

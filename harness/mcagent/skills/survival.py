@@ -37,6 +37,7 @@ class SurvivalMonitor:
         self.emergency = None
         self.clock = clock
         self.last_damage_at = None
+        self.last_life_change_at = None
 
     def inspect(self, world, *, interruption=None):
         status = world.get("status", {})
@@ -74,6 +75,7 @@ class SurvivalMonitor:
         if damaged or hint.get("interrupted_by") == "hurt" or cause == "hurt":
             self.last_damage_at = self.clock()
         if status.get("alive") is False or reported_dead or death or respawn:
+            self.last_life_change_at = self.clock()
             code = "dead" if status.get("alive") is False or reported_dead else "death_detected" if death else "respawn_detected"
             self.emergency = {"code": code, "message": "检测到死亡或重生，停止本轮并废弃旧任务上下文",
                               "life_changed": True, "details": {"events": death + respawn}}
@@ -103,16 +105,20 @@ class SurvivalMonitor:
                                   "life_changed": False, "details": details}
         return deepcopy(self.emergency)
 
-    def complete_recovery(self, world, *, quiet_since):
+    def complete_recovery(self, world, *, quiet_since, life_sync=False):
         status = world.get("status", {})
-        if (not self.emergency or self.emergency["life_changed"]
-                or self.emergency["code"] not in {"hurt_emergency", "low_health", "nearby_hostile"}):
+        if (not self.emergency or self.emergency["life_changed"] != life_sync
+                or (not life_sync and self.emergency["code"] not in {
+                    "hurt_emergency", "low_health", "nearby_hostile", "safety_history_incomplete"})):
             raise MinecraftError("survival_not_recoverable", "当前状态不能自动解除紧急处理")
+        if life_sync and any(key in world.get("errors", {}) for key in ("status", "inventory", "advancements", "events")):
+            raise MinecraftError("life_sync_incomplete", "生命阶段改变后尚未取得完整新状态")
         check_status(status)
         if (not _number(status.get("health")) or status["health"] < 8
                 or not _number(status.get("food")) or status["food"] < 6
                 or world.get("events", {}).get("has_more")
                 or self.clock() - max(quiet_since, self.last_damage_at or quiet_since) < 2
+                or (life_sync and self.clock() - (self.last_life_change_at or quiet_since) < 2)
                 or rank_targets(world, ["hostile"], radius=6, max_age_seconds=5,
                                 limit=max(1, len(world.get("entities", []))))):
             raise MinecraftError("survival_not_recovered", "血量、安全距离或无伤观察期尚未满足")
