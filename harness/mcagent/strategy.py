@@ -1119,6 +1119,25 @@ def has_support(world, cell, depth=3):
     return False
 
 
+def path_ahead_open(world, goal_pos):
+    """True when no observed block blocks the first step toward the goal."""
+    home = _pos(world)
+    if home is None or not (isinstance(goal_pos, list) and len(goal_pos) == 3):
+        return False
+    dx = (goal_pos[0] > home[0]) - (goal_pos[0] < home[0])
+    dz = (goal_pos[2] > home[2]) - (goal_pos[2] < home[2])
+    steps = [[home[0] + dx, home[1], home[2]] if dx else None,
+             [home[0], home[1], home[2] + dz] if dz else None]
+    checked = 0
+    for cell in steps:
+        if cell is None:
+            continue
+        checked += 1
+        if _block_at(world, [float(v) for v in cell]) is not None:
+            return False
+    return checked > 0
+
+
 def approach_dig(world, goal_pos):
     """Dig one step toward ``goal_pos`` when walking there is blocked.
 
@@ -1455,6 +1474,21 @@ def pillar_decision(world):
     return None
 
 
+def last_move_target(world):
+    """Where the last move was trying to go, as a cell, or None."""
+    for entry in recent_actions(world):
+        if entry.get("action") != "move_to":
+            continue
+        args = entry.get("args") or {}
+        pos = args.get("pos")
+        if isinstance(pos, list) and len(pos) == 3:
+            return [int(v) for v in pos]
+        if args.get("x") is not None and args.get("z") is not None:
+            home = _pos(world) or [0, 0, 0]
+            return [int(args["x"]), int(home[1]), int(args["z"])]
+    return None
+
+
 def is_actually_trapped(world):
     """True only when solid blocks are observed on all four sides.
 
@@ -1541,16 +1575,27 @@ def decide(world, *, goal=None, goal_item=None):
     # A silent no-op move (same position twice) counts as trapped as well.
     # `target_attempt_exhausted` is the wrapper the runtime reports once the
     # per-target recovery budget runs out; its cause is still path_not_found.
+    # Being unable to move is the trap, whether or not the walls are closed:
+    # a two-high corridor with an open side can still refuse the pathfinder.
     trapped = (_last_error_code(world) in TRAPPED_CODES or _stuck_moves(world))
-    if trapped and is_actually_trapped(world):
+    if trapped:
+        # First, break toward where we were going: in a corridor that simply
+        # extends the tunnel, instead of tearing up its ceiling.
+        goal = last_move_target(world) or _pos(world)
+        tunnel = approach_dig(world, goal)
+        if tunnel is not None:
+            tunnel["reason"] = "[trapped] " + tunnel["reason"]
+            return tunnel
+        if path_ahead_open(world, goal):
+            # Nothing to break toward the goal: the corridor is fine, the
+            # pathfinder just stalled.  Do not tear up our own mine over it.
+            return {"reason": "path stalled but the way ahead is open; re-observe",
+                    "action": "wait", "args": {"seconds": 1}}
         escape = unstick_decision(world)
         if escape is not None:
             escape["reason"] = "[trapped] " + escape["reason"]
             return escape
-    elif trapped:
-        # Boxed in by our own tunnel, not by the world: re-observe instead of
-        # breaking the ceiling or the floor of the corridor.
-        return {"reason": "path stalled in an open corridor; re-observe",
+        return {"reason": "trapped but nothing safe to break; re-observe",
                 "action": "wait", "args": {"seconds": 1}}
 
     # A fight we are confident of winning takes priority: clearing the mob is
