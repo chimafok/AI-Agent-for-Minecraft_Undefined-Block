@@ -1,4 +1,4 @@
-﻿"""Member B: goal selection, task scoring and strategy switching.
+"""Member B: goal selection, task scoring and strategy switching.
 
 This is the "what should I do now" layer.  It consumes the observation that
 member A produces (``world.candidates`` and ``world.entities`` included) and
@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import math
+import random
 
 from . import advancements as adv
 from . import quick_actions
@@ -39,6 +40,11 @@ SWORDS = ("netherite_sword", "diamond_sword", "iron_sword", "stone_sword", "wood
 # Candidate names we treat as diggable for a recipe input.
 # Island materials can sit beyond the old 32-block search window.
 SEARCH_RADIUS = 64
+# Search widens step by step instead of jumping straight to the maximum: a tree
+# at 20 blocks should not cost a 64-block query, but a target that is genuinely
+# far still gets found.
+SEARCH_STAGES = (24, 48, 64, 96)
+SEARCH_LIMITS = {24: 16, 48: 24, 64: 32, 96: 48}
 
 GATHER_BLOCKS = {
     "log": tuple(p + "_log" for p in tg.WOOD_PREFIXES),
@@ -844,6 +850,51 @@ def _candidates(world):
     return out
 
 
+def search_radius(world, names):
+    """Next radius to try for ``names``: (radius, limit), or (None, None).
+
+    Walks SEARCH_STAGES upward while the same query keeps coming back empty;
+    (None, None) means even the widest stage found nothing and the caller
+    should wander instead of asking again.
+    """
+    key = frozenset(names or ())
+    stage = SEARCH_STAGES[0]
+    for entry in reversed(recent_actions(world)):
+        if entry.get("action") != "find_blocks":
+            break
+        args = entry.get("args") or {}
+        if frozenset(args.get("types") or ()) != key:
+            continue
+        result = _entry_result(entry)
+        if result is None:
+            break
+        total = result.get("total") or len(result.get("blocks") or [])
+        previous = args.get("radius") or stage
+        if total:
+            return previous, SEARCH_LIMITS.get(previous, 12)
+        index = SEARCH_STAGES.index(previous) if previous in SEARCH_STAGES else 0
+        if index >= len(SEARCH_STAGES) - 1:
+            return None, None   # already at the maximum and still nothing
+        stage = SEARCH_STAGES[index + 1]
+        break
+    return stage, SEARCH_LIMITS.get(stage, 12)
+
+
+WANDER_STEPS = ((16, 0), (-16, 0), (0, 16), (0, -16),
+                (12, 12), (-12, 12), (12, -12), (-12, -12))
+
+
+def wander_decision(world):
+    """Nothing within the widest search: walk somewhere new."""
+    pos = _pos(world)
+    if pos is None:
+        return None
+    dx, dz = random.choice(WANDER_STEPS)
+    target = [pos[0] + dx, pos[1], pos[2] + dz]
+    return {"reason": f"nothing found within {SEARCH_STAGES[-1]}; wander toward {target}",
+            "action": "move_to", "args": {"pos": target, "range": 2}}
+
+
 def pick_candidate(world, names, max_risk=2, avoid_mobs=True):
     """Closest acceptable candidate whose block name is in ``names``.
 
@@ -1420,9 +1471,16 @@ def _decide_for(world, objective):
             if decision:
                 decision["reason"] = prefix + decision["reason"]
                 return decision
+        radius, limit = search_radius(world, names)
+        if radius is None:
+            wander = wander_decision(world)
+            if wander is not None:
+                wander["reason"] = prefix + wander["reason"]
+                return wander
+            radius, limit = SEARCH_RADIUS, 12
         return {"reason": f"{prefix}need {concrete}; search a quieter area",
                 "action": "find_blocks",
-                "args": {"types": list(names), "radius": SEARCH_RADIUS, "limit": 12}}
+                "args": {"types": list(names), "radius": radius, "limit": limit}}
 
     return None
 

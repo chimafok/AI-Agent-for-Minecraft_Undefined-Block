@@ -313,8 +313,12 @@ class Executor:
             return None
         block_name = evidence.get("name")
         proof_pos = evidence.get("pos")
-        if not (isinstance(block_name, str) and block_name
-                and block_name not in {"air", "cave_air", "void_air"}):
+        if not (isinstance(block_name, str) and block_name):
+            return None
+        is_air = block_name in {"air", "cave_air", "void_air"}
+        # Walking into open air is legitimate (and is how wandering works);
+        # digging it never is.
+        if is_air and name != "move_to":
             return None
         if not (isinstance(proof_pos, list) and len(proof_pos) == 3):
             return None
