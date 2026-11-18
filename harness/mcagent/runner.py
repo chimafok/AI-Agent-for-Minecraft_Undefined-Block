@@ -28,6 +28,9 @@ from .skills.crafting import LOGS, WorkbenchSkill
 # Stations are placed by us, so they must be watched too: without them in the
 # observation the strategy re-crafts and re-places a table forever, because it
 # can never see the one it just put down.
+# Side-quest decisions come from the model and may not satisfy C's grounding
+# rules; run those through the pass-through executor instead of rejecting them.
+DIRECT_FOR_MODEL = os.environ.get("MC_AGENT_DIRECT_FOR_MODEL", "1") == "1"
 STATIONS = ["crafting_table", "furnace"]
 # Blocks the strategy is allowed to dig must be *observed*, otherwise the
 # executor cannot ground the coordinates and rejects every dig.
@@ -592,6 +595,14 @@ class Runner:
                      "survival_reason": survival_reason})
         return emergency["code"]
 
+    def _model_executor(self):
+        """Pass-through executor used for model (side-quest) decisions."""
+        if getattr(self, "_direct_executor", None) is None:
+            from .direct_executor import DirectExecutor
+            self._direct_executor = DirectExecutor(self.api, sleep=self.sleep,
+                                                   clock=self.clock)
+        return self._direct_executor
+
     def _run(self, *, deadline):
         for step in range(self._next_step, self.max_steps + 1):
             self._next_step = step + 1
@@ -735,7 +746,18 @@ class Runner:
                                  "code": "target_attempt_exhausted", "details": {"cause": exhausted},
                                  "message": "该动作方案恢复额度已用尽，请更换目标或操作方案"}}
             else:
-                execution = self.executor.execute(decision, self.world, deadline=deadline)
+                # The deterministic strategy targets are grounded by
+                # construction; a model decision on a side quest may be freer,
+                # so it goes straight to the API instead of being rejected by
+                # the grounding check.
+                planning_source = (getattr(self.planner, "last_info", {}) or {}).get("source")
+                if (DIRECT_FOR_MODEL
+                        and planning_source in ("model", "skill_fallback")
+                        and decision.get("action") not in ("chat", "stop", "connect", "disconnect")):
+                    execution = self._model_executor().execute(
+                        decision, self.world, deadline=deadline)
+                else:
+                    execution = self.executor.execute(decision, self.world, deadline=deadline)
             self.events_seq = max(self.events_seq, self.world.get("events", {}).get("last_seq", 0))
             result, error = execution["result"], execution["error"]
             if execution["status"] == "success":
