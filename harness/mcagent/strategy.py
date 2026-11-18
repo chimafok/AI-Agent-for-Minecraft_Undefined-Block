@@ -1107,6 +1107,18 @@ def lateral_dig_decision(world):
     return None
 
 
+def has_support(world, cell, depth=3):
+    """True when a solid, non-dangerous block sits within ``depth`` below."""
+    if not (isinstance(cell, list) and len(cell) == 3):
+        return False
+    for drop in range(1, depth + 1):
+        block = _block_at(world, [float(cell[0]), float(cell[1] - drop),
+                                  float(cell[2])])
+        if block is not None and block.get("name") not in DANGER_BLOCKS:
+            return True
+    return False
+
+
 def approach_dig(world, goal_pos):
     """Dig one step toward ``goal_pos`` when walking there is blocked.
 
@@ -1127,27 +1139,20 @@ def approach_dig(world, goal_pos):
                       [home[0], home[1], home[2] + dz] if dz else None,
                       [home[0] + dx, home[1], home[2] + dz] if dx and dz else None)
     ranges = threat_range(world)
+    # Where the bot stands must be stable too: a dig beside a self-supported
+    # ledge is how a "good" tunnel ends with a fall.
+    if not has_support(world, home):
+        return None
     for cell in candidates:
         if cell is None:
             continue
         block = _block_at(world, [float(v) for v in cell])
         if block is None or block.get("name") in DANGER_BLOCKS:
             continue
-        # A dig straight down over a drop is how bots die: only sink when a
-        # floor is visible within a short fall.
-        if cell[1] < home[1]:
-            # Check what is under the *target* cell, not under ourselves: the
-            # target itself is solid (we are about to break it), so the real
-            # question is whether there is a floor beneath it.
-            has_floor = False
-            for drop in range(1, 4):
-                below = _block_at(world, [float(cell[0]), float(cell[1] - drop),
-                                          float(cell[2])])
-                if below is not None and below.get("name") not in DANGER_BLOCKS:
-                    has_floor = True
-                    break
-            if not has_floor:
-                continue
+        # Only a downward dig can drop us: then the target cell needs a floor
+        # within a short fall.  A side wall is safe to break from a ledge.
+        if cell[1] < home[1] and not has_support(world, cell):
+            continue
         # Do not tunnel toward a mob that is about to be able to hit us.
         unsafe = False
         for threat in threat_points(world):
