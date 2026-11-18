@@ -66,7 +66,14 @@ TASK_ROUTE = (
     "stone_pickaxe",
     "iron_ore",
     "furnace",
+    "iron_pickaxe",
     "torch",
+    # Diamond tier and the obsidian gate.  The chain is already modelled
+    # (diamond_ore needs an iron pick, obsidian needs a diamond one); without
+    # these entries next_task() would stop at a torch and never walk into it.
+    "diamond",
+    "diamond_pickaxe",
+    "obsidian",
 )
 
 # Tools that can harvest each gathered material.  Missing entries light up as

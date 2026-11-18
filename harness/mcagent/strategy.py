@@ -909,6 +909,12 @@ def descend_decision(world, target_y=52):
             "args": {"pos": [int(v) for v in block["pos"]], "collect": True}}
 
 
+# The scoring table treats every achievement equally, but a match is won by
+# following the vanilla main line toward the ender dragon.  Weight the
+# categories so cheap story steps outrank equally-priced side content.
+MAINLINE_WEIGHT = {"story": 1.4, "nether": 1.5, "end": 1.8}
+
+
 def choose_objective(world, limit=10, exclude=None):
     """Pick the advancement worth doing next: points per action, best first.
 
@@ -945,8 +951,10 @@ def choose_objective(world, limit=10, exclude=None):
         # A target whose only accessible material sits next to a mob is a
         # detour, not a task: price it out of the running.
         penalty = 40 if objective_contaminated(world, {"plan": plan}) else 0
-        scored.append({"ratio": meta["points"] / max(1, cost + penalty),
+        weight = MAINLINE_WEIGHT.get(meta.get("category"), 1.0)
+        scored.append({"ratio": meta["points"] * weight / max(1, cost + penalty),
                        "id": advancement_id, "points": meta["points"],
+                       "weight": weight,
                        "cost": cost, "contaminated": bool(penalty), "plan": plan})
     if not scored:
         return None
