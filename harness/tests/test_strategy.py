@@ -155,9 +155,13 @@ class StrategyTest(unittest.TestCase):
         candidates = [{"kind": "entity", "name": "zombie", "distance": 3.0, "risk": 3}]
         self.assertEqual(strat.danger_level(world(candidates=candidates)), 2)
 
-    def test_defer_to_llm_when_route_finished(self):
+    def test_defer_to_llm_when_every_scored_plan_is_done(self):
+        # Every planned achievement is already earned: nothing is left to drive,
+        # so the strategy abstains and the model decides.
         counts = {item: 1 for item in tg.TASK_ROUTE}
-        self.assertIsNone(strat.decide(world(counts=counts)))
+        counts.update({"bed": 1, "wheat": 2, "bucket": 1})
+        done = list(tg.ADVANCEMENT_PLANS.keys())
+        self.assertIsNone(strat.decide(world(counts=counts, advancements=done)))
 
     def test_describe_reports_milestone(self):
         info = strat.describe(world())

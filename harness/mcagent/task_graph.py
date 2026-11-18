@@ -53,10 +53,40 @@ RECIPES = {
     "furnace": {"inputs": {"cobblestone": 8}, "output": 1, "station": "crafting_table"},
     "chest": {"inputs": {"planks": 8}, "output": 1, "station": "crafting_table"},
     "torch": {"inputs": {"stick": 1, "coal": 1}, "output": 4, "station": None},
+    # End chain: blaze rods become powder, powder plus pearls become eyes.
+    "blaze_powder": {"inputs": {"blaze_rod": 1}, "output": 2, "station": None},
+    "eye_of_ender": {"inputs": {"ender_pearl": 1, "blaze_powder": 1},
+                     "output": 1, "station": None},
+    # Small side quests that are genuinely cheap.
+    "bed": {"inputs": {"wool": 3, "planks": 3}, "output": 1, "station": "crafting_table"},
+    "bucket": {"inputs": {"iron_ingot": 3}, "output": 1, "station": "crafting_table"},
 }
 
 # Items collected from the world, never crafted.
 GATHERED = {"log", "cobblestone", "coal", "iron_ore", "stone", "sand"}
+
+# Items that only come from killing something.  "risk" is a rough danger weight
+# used when pricing the detour; the ender dragon chain lives or dies by these.
+KILL_DROPS = {
+    "ender_pearl": {"target": "enderman", "count": 1, "risk": 4},
+    "blaze_rod": {"target": "blaze", "count": 1, "risk": 4},
+    "string": {"target": "spider", "count": 1, "risk": 2},
+    "spider_eye": {"target": "spider", "count": 1, "risk": 2},
+    "bone": {"target": "skeleton", "count": 1, "risk": 3},
+    "gunpowder": {"target": "creeper", "count": 1, "risk": 3},
+    "slime_ball": {"target": "slime", "count": 1, "risk": 1},
+    "magma_cream": {"target": "magma_cube", "count": 1, "risk": 3},
+    "leather": {"target": "cow", "count": 1, "risk": 0},
+    "beef": {"target": "cow", "count": 1, "risk": 0},
+    "wool": {"target": "sheep", "count": 1, "risk": 0},
+    "mutton": {"target": "sheep", "count": 1, "risk": 0},
+    "feather": {"target": "chicken", "count": 1, "risk": 0},
+    "chicken": {"target": "chicken", "count": 1, "risk": 0},
+    "porkchop": {"target": "pig", "count": 1, "risk": 0},
+    "ink_sac": {"target": "squid", "count": 1, "risk": 0},
+    "rotten_flesh": {"target": "zombie", "count": 1, "risk": 2},
+    "phantom_membrane": {"target": "phantom", "count": 1, "risk": 3},
+}
 
 # Ordered short-game milestones.  ``next_task`` walks this list.
 # iron_ore is a gather target, not a recipe: it is "done" once it is in the pack.
@@ -116,6 +146,7 @@ GATHER_BLOCKS = {
     "redstone": ("redstone_ore", "deepslate_redstone_ore"),
     "lapis": ("lapis_ore", "deepslate_lapis_ore"),
     "emerald": ("emerald_ore", "deepslate_emerald_ore"),
+    "wheat": ("wheat",),
 }
 
 PICKAXES = ("wooden_pickaxe", "stone_pickaxe", "iron_pickaxe",
@@ -230,6 +261,7 @@ def plan_materials(goal, need=1, counts=None, wood=None):
     wood = wood or wood_prefix(counts)
     remaining = dict(counts)
     crafts, gather, stations, blocked = [], {}, [], []
+    kill_needed = {}
 
     def add_gather(name, count):
         gather[name] = gather.get(name, 0) + count
@@ -249,6 +281,10 @@ def plan_materials(goal, need=1, counts=None, wood=None):
             _consume(remaining, item, taken)
             want -= taken
         if want <= 0:
+            return
+        kill = KILL_DROPS.get(item)
+        if kill is not None:
+            kill_needed[item] = kill_needed.get(item, 0) + want
             return
         recipe = RECIPES.get(item)
         if recipe is None:
@@ -278,7 +314,7 @@ def plan_materials(goal, need=1, counts=None, wood=None):
 
     solve(goal, need)
     return {"goal": goal, "craft": crafts, "gather": gather,
-            "stations": stations, "blocked": blocked}
+            "stations": stations, "blocked": blocked, "kill": kill_needed}
 
 
 def next_task(counts, completed=(), wood=None):
@@ -341,6 +377,12 @@ ADVANCEMENT_PLANS = {
     "minecraft:story/mine_diamond": {"items": {"diamond": 1}, "furnace": True},
     "minecraft:adventure/kill_a_mob": {"items": {"wooden_sword": 1}, "action": "attack"},
     "minecraft:adventure/root": {"items": {}},
+    # Cheap side quests: a bed is three sheep and three planks, breeding two
+    # animals needs a little wheat, and a lava bucket is one iron trip.
+    "minecraft:adventure/sleep_in_bed": {"items": {"bed": 1}, "action": "use_item"},
+    "minecraft:husbandry/breed_an_animal": {"items": {"wheat": 2}, "action": "use_item"},
+    "minecraft:husbandry/root": {"items": {"wheat": 2}, "action": "use_item"},
+    "minecraft:story/lava_bucket": {"items": {"bucket": 1}, "action": "use_item"},
 }
 
 # Recipes that need the server's furnace window rather than `craft`.
@@ -410,7 +452,13 @@ def estimate_cost(plan, counts=None, _depth=0):
     crafts = sum(int(c.get("batches", 1)) for c in plan.get("craft", []))
     smelts = sum(1 for c in plan.get("craft", []) if c.get("kind") == "smelt")
     gathers = sum(int(v or 0) for v in plan.get("gather", {}).values())
-    cost = crafts + smelts * 3 + gathers * 2 + 1
+    # A kill is a detour: find the mob, close in, swing, collect.  Priced with
+    # its danger weight so hunting endermen never looks cheap.
+    kills = sum(int(v or 0) for v in (plan.get("kill") or {}).values())
+    kill_risk = sum(int((KILL_DROPS.get(name) or {}).get("risk", 2))
+                    for name, amount in (plan.get("kill") or {}).items()
+                    for _ in range(int(amount or 0)))
+    cost = crafts + smelts * 3 + gathers * 2 + kills * 4 + kill_risk + 1
     blocked = plan.get("blocked") or []
     if _depth >= 3:
         return cost + len(blocked) * 6

@@ -78,9 +78,11 @@ class StrategyPlannerTest(unittest.TestCase):
     def test_abstains_when_route_complete(self):
         from mcagent import task_graph as tg
         counts = {item: 1 for item in tg.TASK_ROUTE}
+        counts.update({"bed": 1, "wheat": 2, "bucket": 1})
         planner = pl.StrategyPlanner()
         with self.assertRaises(RuntimeError):
-            planner.decide(observation(counts=counts))
+            planner.decide(observation(counts=counts,
+                                       advancements=list(tg.ADVANCEMENT_PLANS)))
 
 
 class HybridPlannerTest(unittest.TestCase):
@@ -95,8 +97,12 @@ class HybridPlannerTest(unittest.TestCase):
         from mcagent import task_graph as tg
         model = FakeModelPlanner()
         hybrid = pl.HybridPlanner(model)
+        # Every planned achievement is earned, so the policy has nothing to say
+        # and the model must be consulted.
         counts = {item: 1 for item in tg.TASK_ROUTE}
-        d = hybrid.decide(observation(counts=counts))
+        counts.update({"bed": 1, "wheat": 2, "bucket": 1})
+        d = hybrid.decide(observation(counts=counts,
+                                      advancements=list(tg.ADVANCEMENT_PLANS)))
         self.assertEqual(d["action"], "posture")
         self.assertEqual(model.calls, 1)
 

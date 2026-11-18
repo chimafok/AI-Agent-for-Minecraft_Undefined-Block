@@ -795,6 +795,10 @@ def needed_gather(plan, counts):
         abstract = _abstract_for_concrete(concrete)
         if abstract and tg.count_of(counts, abstract) <= 0:
             wanted.append((abstract, concrete))
+    # Kill drops are gathered too, just with a sword instead of a pickaxe.
+    for item, _count in (plan.get("kill") or {}).items():
+        if tg.count_of(counts, item) <= 0:
+            wanted.append(("kill", item))
     return wanted
 
 
@@ -974,22 +978,25 @@ def choose_objective(world, limit=10, exclude=None):
             continue
         if not adv.requirements_met(advancement_id, done):
             continue
-        # Before an iron kit exists, every side quest competes at a lower cost
-        # than the story chain and would win on ratio every time.  The chain is
-        # what produces the gear that makes side quests cheap, so follow it
-        # exclusively until the bot is equipped.
-        if gear_stage(counts) < 2 and meta.get("category") != "story":
-            # Side content is not banned, it is deprioritised: only a genuinely
-            # cheap one (a lone mob with a blade in hand) is worth the detour
-            # while the gear chain is still short of an iron kit.  Expensive
-            # side quests wait.
-            threshold = CHEAP_SIDE_COST
-            if not (cost <= threshold and has_sword(counts)):
-                continue
         plan = tg.plan_for_advancement(advancement_id, counts)
         if plan is None:
             continue
+        if plan.get("ready"):
+            # Already satisfied: the only missing part is the triggering action,
+            # so this is free points.  Rank it above everything else.
+            scored.append({"ratio": 1e9, "id": advancement_id,
+                           "points": meta["points"], "weight": 1.0,
+                           "cost": 1, "contaminated": False, "plan": plan})
+            continue
         cost = tg.estimate_cost(plan, counts)
+        # Before an iron kit exists, every side quest competes at a lower cost
+        # than the story chain and would win on ratio every time.  The chain is
+        # what produces the gear that makes side quests cheap, so follow it
+        # until the bot is equipped -- but still take a genuinely cheap detour
+        # (a lone mob with a blade in hand).  Expensive side quests wait.
+        if gear_stage(counts) < 2 and meta.get("category") != "story":
+            if not (cost <= CHEAP_SIDE_COST and has_sword(counts)):
+                continue
         # A target whose only accessible material sits next to a mob is a
         # detour, not a task: price it out of the running.
         penalty = 40 if objective_contaminated(world, {"plan": plan}) else 0
@@ -1322,6 +1329,15 @@ def _decide_for(world, objective):
                 return None
             return {"reason": f"{prefix}no lone mob yet; keep clear of the pack",
                     "action": "wait", "args": {"seconds": 2}}
+        if wanted_action in ("use_item", "interact", "equip"):
+            # The requirement is in the bag; the trigger is an item use (sleep
+            # in the bed, breed with wheat, fill the bucket at lava).  The item
+            # list lives in the achievement table, not in the ready plan.
+            spec = tg.ADVANCEMENT_PLANS.get(plan.get("goal")) or {}
+            for name in (spec.get("items") or {}):
+                if tg.count_of(counts, name) > 0:
+                    return {"reason": f"{prefix}trigger {wanted_action}: {name}",
+                            "action": wanted_action, "args": {"item": name}}
         return {"reason": f"{prefix}requirement met, waiting for the server to award it",
                 "action": "wait", "args": {"seconds": 1}}
 
@@ -1370,6 +1386,23 @@ def _decide_for(world, objective):
                 "args": {"item": craft["item"], "count": craft.get("count", 1)}}
 
     for abstract, concrete in needed_gather(plan, counts):
+        if abstract == "kill":
+            # A kill drop: hunt the mob that yields it, or wait for a sighting.
+            spec = tg.KILL_DROPS.get(concrete) or {}
+            mob = spec.get("target")
+            prey = None
+            for candidate in _candidates(world):
+                if (candidate.get("kind") == "entity"
+                        and candidate.get("name") == mob
+                        and candidate.get("id") is not None):
+                    if prey is None or candidate.get("score", 0) < prey.get("score", 0):
+                        prey = candidate
+            if prey is not None:
+                return {"reason": f"{prefix}hunt {mob} for {concrete}",
+                        "action": "attack",
+                        "args": {"entity_id": prey["id"]}}
+            return {"reason": f"{prefix}need {concrete}; no {mob} in sight yet",
+                    "action": "wait", "args": {"seconds": 2}}
         names = GATHER_BLOCKS.get(abstract, (concrete,))
         target = pick_candidate(world, names)
         if target:
