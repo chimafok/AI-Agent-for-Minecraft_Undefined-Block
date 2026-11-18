@@ -22,7 +22,7 @@ _ADMIN = {"chat", "connect", "disconnect", "stop"}
 _RETREAT_DISTANCE_GAIN = 0.1
 _ARGUMENTS = {
     "craft": {"item", "count"},
-    "dig": {"pos", "x", "y", "z", "collect", "timeout"},
+    "dig": {"pos", "x", "y", "z", "collect", "timeout", "expected_item"},
     "move_to": {"pos", "x", "y", "z", "range", "timeout", "entity_id"},
     "place": {"item", "pos", "x", "y", "z", "timeout"},
     "equip": {"item", "slot"},
@@ -476,9 +476,10 @@ class Executor:
                                                for target in rank_targets(world, ["crafting_table"])):
                 raise MinecraftError("need_crafting_table", "需要已观察到且在附近的工作台，背包中的工作台尚未放置")
         elif name == "dig":
-            drops = {"stone": "cobblestone", "deepslate": "cobbled_deepslate", "coal_ore": "coal",
-                     "grass_block": "dirt"}
-            spec = {"kind": "inventory_gain", "item": drops.get(target["name"], target["name"]), "count": 1}
+            expected_item = args.pop("expected_item", None)
+            if expected_item is not None and (not isinstance(expected_item, str) or not expected_item.strip()):
+                raise ValueError("expected_item 必须为非空物品名称")
+            spec = {"kind": "dig", "block": target["name"], "expected_item": expected_item}
             if args.get("collect", True) is not True:
                 raise MinecraftError("unsupported_skill", "当前采集技能要求 collect=true 并验证背包")
             if inventory.get("empty_slots") == 0:
@@ -511,9 +512,31 @@ class Executor:
             spec = {"kind": "window_snapshot"}
         return spec, target
 
-    def _matches(self, world, context):
+    def _matches(self, world, context, verification=None):
         spec, result = context["spec"], context["result"] or {}
         before, after = context["before"], world["inventory"]["counts"]
+        if spec["kind"] == "dig":
+            dug = result.get("dug")
+            block_verified = dug == spec["block"]
+            gained = result.get("gained")
+            expected = spec["expected_item"]
+            # 旧响应或丢失响应时，仍可依据原任务的已知产物核验背包。
+            if "gained" not in result:
+                legacy = {"stone": "cobblestone", "deepslate": "cobbled_deepslate", "coal_ore": "coal",
+                          "grass_block": "dirt"}
+                gained = {expected or legacy.get(spec["block"], spec["block"]): 1}
+            collected = {}
+            if isinstance(gained, dict):
+                for item, reported in gained.items():
+                    if isinstance(item, str) and item and type(reported) is int and reported > 0:
+                        confirmed = min(reported, after.get(item, 0) - before.get(item, 0))
+                        if confirmed > 0:
+                            collected[item] = confirmed
+            if verification is not None:
+                verification.update(dug=dug, block_verified=block_verified, collected=collected,
+                                    expected_item=expected)
+            task_item_collected = expected in collected if expected else bool(collected)
+            return task_item_collected and (block_verified or context["result"] is None)
         if spec["kind"] == "inventory_gain":
             return after.get(spec["item"], 0) - before.get(spec["item"], 0) >= spec["count"]
         if spec["kind"] == "position":
@@ -571,7 +594,7 @@ class Executor:
                     verified = (not emergency["life_changed"] and status.get("ready") is True
                                 and status.get("alive") is True and not status.get("busy")
                                 and status.get("dimension") == context["dimension"]
-                                and self._matches(world, context))
+                                and self._matches(world, context, verification))
                     verification["verified"] = verified
                     verification["emergency_code"] = emergency["code"]
                     return self._outcome("success" if verified else "unknown" if context["uncertain"]
@@ -584,7 +607,7 @@ class Executor:
                     verification["error"] = {"code": "dimension_changed"}
                 elif status.get("busy"):
                     verification["error"] = {"code": "busy"}
-                elif self._matches(world, context):
+                elif self._matches(world, context, verification):
                     verification.update(verified=True, resolved_after_uncertainty=context["uncertain"])
                     return self._outcome("success", result=context["result"], verification=verification)
                 else:
@@ -598,6 +621,12 @@ class Executor:
             if attempt + 1 < self.attempts and self.clock() + self.interval < until:
                 self.sleep(self.interval)
         code = verification.get("error", {}).get("code", "verification_timeout")
+        if code == "postcondition_failed" and verification.get("block_verified") and not context["uncertain"]:
+            error = {"code": "expected_item_not_collected" if verification["collected"] else "pickup_pending",
+                     "message": "方块已挖掉，目标物品尚未确认入袋，请检查掉落物",
+                     "details": {key: verification[key] for key in ("dug", "collected", "expected_item")}}
+            verification["error"] = error
+            return self._outcome("partial", result=context["result"], error=error, verification=verification)
         # 响应丢失、验证请求失败或角色未恢复时，仍不能断言动作没有发生。
         unknown = context["uncertain"] or code != "postcondition_failed"
         error = {"code": "uncertain_action" if unknown else "postcondition_failed",
@@ -659,12 +688,15 @@ class Executor:
             context = {"decision": {**deepcopy(decision), "args": args}, "spec": spec,
                        "before": deepcopy(world["inventory"]["counts"]), "target": target,
                        "dimension": world["status"].get("dimension"), "result": None, "uncertain": False}
+            if spec["kind"] == "dig" and spec["expected_item"] is not None:
+                context["decision"]["args"] = {**args, "expected_item": spec["expected_item"]}
             if deadline is not None and self.clock() >= deadline:
                 raise MinecraftError("time_budget", "前置检查后时间预算已耗尽")
             try:
                 context["result"] = (self.api.observe(name, args) if name == "window/view"
                                      else self.api.act(name, args))
                 if not isinstance(context["result"], dict):
+                    context["result"] = None
                     raise TransportError("动作响应缺少结果对象")
                 if name == "place":
                     record_observation(world, "place", context["result"], args=args)
@@ -689,7 +721,8 @@ class Executor:
                 context["last_verification"] = deepcopy(outcome["verification"])
                 self.context.pending = context
             elif target and (name == "dig" or outcome["status"] == "failed"):
-                invalidate_target(world, target, "consumed" if outcome["status"] == "success" else "verification_failed")
+                consumed = outcome["status"] == "success" or outcome["verification"].get("block_verified")
+                invalidate_target(world, target, "consumed" if consumed else "verification_failed")
             return outcome
         except (MinecraftError, TransportError, ValueError) as exc:
             return self._outcome("failed", error=self._error(exc), started=started)
@@ -715,7 +748,7 @@ class Executor:
             outcome["elapsed_ms"] = round((self.clock() - started) * 1000, 3)
             if (outcome.get("emergency") or {}).get("life_changed"):
                 self.context.pending = None
-            if outcome["status"] == "success":
+            if outcome["status"] in {"success", "partial"}:
                 self.context.pending = None
                 if context["target"] and context["decision"]["action"] == "dig":
                     invalidate_target(world, context["target"], "consumed")

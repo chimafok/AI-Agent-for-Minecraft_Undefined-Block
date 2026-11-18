@@ -220,7 +220,10 @@ class ExecutorTest(TestCase):
         self.assertEqual(executor.execute(request, world)["error"]["code"], "missing_tool")
         self.assertEqual(api.actions, [])
         api.items["wooden_pickaxe"] = 1
-        self.assertEqual(executor.execute(request, world)["error"]["code"], "postcondition_failed")
+        result = executor.execute(request, world)
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["error"]["code"], "pickup_pending")
+        self.assertTrue(result["verification"]["block_verified"])
         self.assertEqual(api.actions, ["dig"])
 
     def test_grass_block_requires_verified_dirt_gain(self):
@@ -242,8 +245,42 @@ class ExecutorTest(TestCase):
                 api.items["dirt"] = 2
                 api, world, executor = self.make_executor(api)
                 result = executor.execute(decision("dig", pos=api.wood_pos, collect=True), world)
-                self.assertEqual(result["status"], "success" if collect else "failed")
+                self.assertEqual(result["status"], "success" if collect else "partial")
                 self.assertEqual(result["verification"]["after"]["dirt"], 3 if collect else 2)
+
+    def test_iron_and_deepslate_iron_use_verified_reported_drop(self):
+        class OreAPI(FakeAPI):
+            def observe(self, name, args=None):
+                if name == "find_blocks":
+                    return {"blocks": [{"name": self.block, "pos": self.wood_pos}]}
+                return super().observe(name, args)
+
+            def act(self, name, args):
+                self.actions.append(name)
+                self.items.update(self.collected)
+                self.sent_args = args
+                return {"dug": self.block, "gained": self.claimed}
+
+        for block in ("iron_ore", "deepslate_iron_ore"):
+            for collected, claimed, status, error in (
+                ({"raw_iron": 2}, {"raw_iron": 3}, "success", None),
+                ({}, {"raw_iron": 1}, "partial", "pickup_pending"),
+                ({"dirt": 1}, {"dirt": 1}, "partial", "expected_item_not_collected"),
+            ):
+                with self.subTest(block=block, collected=collected):
+                    api = OreAPI()
+                    api.block, api.collected, api.claimed = block, collected, claimed
+                    api.items.update(stone_pickaxe=1, raw_iron=5)
+                    api, world, executor = self.make_executor(api)
+                    result = executor.execute(decision("dig", pos=api.wood_pos, collect=True,
+                                                       expected_item="raw_iron"), world)
+                    self.assertEqual(result["status"], status)
+                    self.assertEqual((result["error"] or {}).get("code"), error)
+                    self.assertEqual(result["verification"]["collected"], collected)
+                    self.assertEqual(result["verification"]["expected_item"], "raw_iron")
+                    self.assertTrue(result["verification"]["block_verified"])
+                    self.assertNotIn("expected_item", api.sent_args)
+                    self.assertEqual(world["blocks"][0]["invalidated"], "consumed")
 
     def test_movement_uses_observed_position_instead_of_response_claim(self):
         class MovingAPI(FakeAPI):

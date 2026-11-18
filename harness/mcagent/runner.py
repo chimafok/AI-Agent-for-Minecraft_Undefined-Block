@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from collections import Counter
@@ -26,6 +27,8 @@ from .skills.crafting import LOGS, WorkbenchSkill
 from .skills.survival import SurvivalRecovery
 
 DEFAULT_GOAL = "从空背包开始，通过采集木头，合成并获得 crafting_table；保持存活。"
+ADVANCEMENT_ID = re.compile(r"[a-z0-9_.-]+:[a-z0-9_./-]+")
+COMPLETED_ADVANCEMENTS = {"status": "completed", "include_recipes": False}
 DEFAULT_LOG_FILE = Path(__file__).resolve().parents[2] / "test" / "trajectory.jsonl"
 LOG_TYPES = {"trace": 1}
 TARGET_FAILURES = {"postcondition_failed", "path_not_found", "stalled", "out_of_reach",
@@ -160,7 +163,7 @@ class Runner:
                  log_file=DEFAULT_LOG_FILE, sleep=time.sleep, live=False,
                  clock=time.monotonic, executor=None, max_failures=8,
                  recovery_max_attempts=3, recovery_max_seconds=30,
-                 goal_count=1, block_types=None, survival_recovery=True,
+                 goal_count=1, goal_advancement=None, block_types=None, survival_recovery=True,
                  keep_connected=False, session_poll_seconds=5, session_wait_seconds=30, session_access=None):
         if (not isinstance(max_steps, int) or isinstance(max_steps, bool) or max_steps < 1
                 or not isinstance(max_seconds, (int, float)) or isinstance(max_seconds, bool)
@@ -171,8 +174,16 @@ class Runner:
         if any(not isinstance(value, (int, float)) or isinstance(value, bool)
                or not 0 < value < float("inf") for value in (session_poll_seconds, session_wait_seconds)):
             raise ValueError("会话恢复间隔和时间上限必须为有限正数")
+        if goal_advancement is not None and (not isinstance(goal_advancement, str)
+                                             or not ADVANCEMENT_ID.fullmatch(goal_advancement)):
+            raise ValueError("目标进度需要完整 ID，例如 minecraft:story/upgrade_tools")
         self.api, self.planner = api, planner
-        self.goal, self.goal_item = goal, goal_item
+        self.goal_advancement = goal_advancement
+        self.goal_item = None if goal_advancement else goal_item
+        self.goal = goal
+        if goal_advancement:
+            objective = f"保持存活并完成指定 Minecraft 进度 {goal_advancement}。"
+            self.goal = objective if goal == DEFAULT_GOAL else objective + goal
         self.max_steps, self.max_seconds = max_steps, max_seconds
         self.sleep, self.log_file = sleep, Path(log_file)
         self.recent, self.known_positions = [], set()
@@ -211,7 +222,7 @@ class Runner:
         if self.live:
             show_progress(row["type"], **{key: row[key] for key in
                           ("step", "why", "scope", "cause", "attempt", "remaining_seconds", "max_attempts",
-                           "max_seconds", "goal_item", "result", "error", "planning", "recovery") if key in row})
+                           "max_seconds", "goal_item", "goal_advancement", "result", "error", "planning", "recovery") if key in row})
 
     def _remember(self, result):
         if not isinstance(result, dict): return
@@ -260,10 +271,11 @@ class Runner:
 
     def observe(self, step):
         previous = self.world
+        read_advancements = bool(self.goal_advancement) or step % 5 == 1
         world = observe_world(self.api, since=self.events_seq,
                               block_types=self.block_types,
                               include_events=self._running or step % 3 == 1,
-                              include_advancements=step % 5 == 1)
+                              include_advancements=read_advancements)
         status = world["status"]
         # 即使 ready/alive 检查失败，也保留本轮事实供紧急分支处理。
         self.world = world
@@ -272,7 +284,11 @@ class Runner:
             raise MinecraftError("not_ready", "bot is not in the survival server")
         if status.get("alive") is not True:
             raise MinecraftError("dead", "agent died; inspect logs before restarting")
-        if step % 5 == 1 and "advancements" not in world["errors"]:
+        if self.goal_advancement:
+            completed = self._completed_advancements(self._observed_advancement_result(world))
+            if completed is not None:
+                self.advancements = completed
+        elif read_advancements and "advancements" not in world["errors"]:
             self.advancements = world["advancements"]
         world["advancements"] = self.advancements[-60:]
         self._carry_block_searches(previous, world)
@@ -282,11 +298,59 @@ class Runner:
         self._remember(status)
         self._remember({"blocks": [t for t in world["candidates"] if t["kind"] == "block"],
                         "entities": [t for t in world["candidates"] if t["kind"] == "entity"]})
-        return {
+        snapshot = {
             "goal": self.goal, "step": step,
             "world": deepcopy({key: value for key, value in world.items() if key != "observations"}),
             "recent": self.recent[-6:], "known_positions": [list(p) for p in sorted(self.known_positions)[-30:]],
         }
+        if self.goal_advancement:
+            snapshot["goal_advancement"] = self.goal_advancement
+        return snapshot
+
+    @staticmethod
+    def _observed_advancement_result(world):
+        if "advancements" in world.get("errors", {}):
+            return None
+        return next((proof.get("result") for proof in reversed(world.get("observations", {}).values())
+                     if proof.get("endpoint") == "advancements" and proof.get("args", {}).get("status") == "completed"
+                     and proof.get("dimension") == world["status"].get("dimension")), None)
+
+    @staticmethod
+    def _completed_advancements(result):
+        if not isinstance(result, dict) or result.get("ready") is False:
+            return None
+        entries = result.get("advancements")
+        if not isinstance(entries, list):
+            return None
+        return [entry["id"] for entry in entries if isinstance(entry, dict) and isinstance(entry.get("id"), str)
+                and entry.get("status", "completed") == "completed"]
+
+    def _goal_complete(self, world, step, deadline, *, phase=None, refresh=False):
+        if self.goal_advancement:
+            if self.clock() >= deadline:
+                return False
+            if refresh:
+                try:
+                    result = self.api.observe("advancements", COMPLETED_ADVANCEMENTS)
+                except (TimeoutError, MinecraftError, TransportError) as exc:
+                    self.record({"type": "advancement_check_error", "step": step, "goal_advancement": self.goal_advancement,
+                                 "error": {"code": getattr(exc, "code", "transport_error"), "message": str(exc)[:400]}})
+                    return False
+            else:
+                result = self._observed_advancement_result(world)
+            completed = self._completed_advancements(result)
+            if completed is None or self.goal_advancement not in completed or self.clock() >= deadline:
+                return False
+            target = {"goal_advancement": self.goal_advancement}
+        else:
+            if not self.goal_item or world["inventory"]["counts"].get(self.goal_item, 0) < self.goal_count:
+                return False
+            target = {"goal_item": self.goal_item}
+        row = {"type": "complete", "step": step, **target}
+        if phase:
+            row["phase"] = phase
+        self.record(row)
+        return True
 
     def _call(self, name, args):
         if name == "wait":
@@ -452,9 +516,7 @@ class Runner:
                 if not ready or emergency or self.executor.has_pending:
                     continue
                 self.advancements = world["advancements"]
-                if self.goal_item and world["inventory"]["counts"].get(self.goal_item, 0) >= self.goal_count:
-                    self.record({"type": "complete", "step": self._next_step - 1,
-                                 "goal_item": self.goal_item, "phase": "session_wait"})
+                if self._goal_complete(world, self._next_step - 1, deadline, phase="session_wait"):
                     return "complete"
                 self.consecutive_failures = 0
                 self.recovery.observed(idle=True)
@@ -659,11 +721,10 @@ class Runner:
                     if stop:
                         return stop
                     continue
-                if execution["status"] == "success":
+                if execution["status"] in {"success", "partial"}:
                     self.consecutive_failures = 0
                     self.recovery.resolved(decision)
-                    if self.goal_item and self.world["inventory"]["counts"].get(self.goal_item, 0) >= self.goal_count:
-                        self.record({"type": "complete", "step": step, "goal_item": self.goal_item})
+                    if self._goal_complete(self.world, step, deadline, refresh=True):
                         return "complete"
                 else:
                     self.consecutive_failures += 1
@@ -671,8 +732,7 @@ class Runner:
                     if stop:
                         return stop
                 continue
-            if self.goal_item and world["inventory"]["counts"].get(self.goal_item, 0) >= self.goal_count:
-                self.record({"type": "complete", "step": step, "goal_item": self.goal_item})
+            if self._goal_complete(self.world, step, deadline):
                 return "complete"
             if world["status"].get("busy"):
                 self.record({"type": "busy", "step": step, "action": world["status"]["busy"]})
@@ -725,7 +785,7 @@ class Runner:
                 execution = self.executor.execute(decision, self.world, deadline=deadline)
             self.events_seq = max(self.events_seq, self.world.get("events", {}).get("last_seq", 0))
             result, error = execution["result"], execution["error"]
-            if execution["status"] == "success":
+            if execution["status"] in {"success", "partial"}:
                 self.consecutive_failures = 0
                 self.recovery.resolved(decision)
             elif not (self.keep_connected and execution["status"] == "failed" and error
@@ -742,6 +802,10 @@ class Runner:
                 "result": condensed(result) if result is not None else None,
                 "error": error
             })
+            verification = execution.get("verification", {})
+            if verification.get("kind") == "dig" and "collected" in verification:
+                self.recent[-1]["verified_dig"] = {key: verification[key] for key in
+                                                   ("dug", "block_verified", "collected", "expected_item")}
             self.recent = self.recent[-8:]
             if execution.get("emergency"):
                 stop = self._handle_safety(execution["emergency"], step, deadline,
@@ -752,13 +816,16 @@ class Runner:
             if exhausted:
                 self.errors[error["code"]] += 1
                 continue
+            if execution["status"] in {"success", "partial"} and self._goal_complete(
+                    self.world, step, deadline, refresh=True):
+                return "complete"
+            if execution["status"] == "partial":
+                self.errors[error["code"]] += 1
+                continue
             if error:
                 stop = self._recover(error, decision, step, deadline, known_failure=execution["status"] == "failed")
                 if stop:
                     return stop
-            elif self.goal_item and self.world["inventory"]["counts"].get(self.goal_item, 0) >= self.goal_count:
-                self.record({"type": "complete", "step": step, "goal_item": self.goal_item})
-                return "complete"
         self.record({"type": "stop", "why": "step_budget", "step": self.max_steps})
         return "step_budget"
 
@@ -825,8 +892,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="NMO Minecraft Agent reference harness")
     parser.add_argument("--offline-demo", action="store_true", help="No network or credentials")
     parser.add_argument("--goal", default=DEFAULT_GOAL)
-    parser.add_argument("--goal-item", default="crafting_table",
-                        help="Inventory item that determines success; empty disables completion check")
+    completion = parser.add_mutually_exclusive_group()
+    completion.add_argument("--goal-item", default="crafting_table",
+                            help="Inventory item that determines success; empty disables completion check")
+    completion.add_argument("--goal-advancement", help="指定进度完整 ID，例如 minecraft:story/upgrade_tools")
     parser.add_argument("--max-steps", type=int, default=60)
     parser.add_argument("--planning-mode", choices=("hybrid", "llm"), default="hybrid",
                         help="默认 hybrid，工作台任务可连续执行技能；llm 为逐轮模型规划")
@@ -845,6 +914,8 @@ def main(argv=None):
                         help="单轮生存恢复时间上限，默认 30 秒")
     parser.add_argument("--log", default=str(DEFAULT_LOG_FILE))
     opts = parser.parse_args(argv)
+    if opts.goal_advancement is not None and not ADVANCEMENT_ID.fullmatch(opts.goal_advancement):
+        parser.error("--goal-advancement 需要完整进度 ID，例如 minecraft:story/upgrade_tools")
     keep_connected = not opts.offline_demo
     if (opts.max_steps < 1 or opts.goal_count < 1 or not 1 <= opts.max_seconds <= 28800
             or (opts.model_timeout is not None and not 0 < opts.model_timeout < float("inf"))):
@@ -866,7 +937,8 @@ def main(argv=None):
             raise ValueError("Missing settings: " + ", ".join(missing)
                              + f"; edit {DEFAULT_ENV_FILE} or set process environment variables")
         api = MinecraftClient(os.getenv("MC_AGENT_API_URL", "https://apiin.nmo.net.cn/api/v1"))
-        skill = WorkbenchSkill() if opts.planning_mode == "hybrid" and opts.goal_item == "crafting_table" else None
+        use_workbench = opts.planning_mode == "hybrid" and not opts.goal_advancement and opts.goal_item == "crafting_table"
+        skill = WorkbenchSkill() if use_workbench else None
         planner = RuntimePlanner(OpenAIPlanner.from_env(), skill=skill, model_timeout=opts.model_timeout)
         access = SessionAccess(api, login=lambda: api.login(os.environ["MC_AGENT_USERNAME"], os.environ["MC_AGENT_PASSWORD"]))
         lease = RunnerLease(os.environ["MC_AGENT_USERNAME"])
@@ -879,7 +951,7 @@ def main(argv=None):
                 show_progress("logging_in", api_url=api.base_url)
             wait_for_session_ready(access, deadline=deadline, timeout_seconds=opts.ready_timeout,
                                    on_status=(lambda state: show_progress("waiting_ready", **state)) if opts.live else None)
-        result = Runner(api, planner, goal=opts.goal, goal_item=opts.goal_item,
+        result = Runner(api, planner, goal=opts.goal, goal_item=opts.goal_item, goal_advancement=opts.goal_advancement,
                         max_steps=opts.max_steps, max_seconds=opts.max_seconds,
                         log_file=opts.log, live=opts.live, goal_count=opts.goal_count,
                         keep_connected=keep_connected, session_access=access,

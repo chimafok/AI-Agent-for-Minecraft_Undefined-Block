@@ -21,6 +21,7 @@ outcome = runner.run()
 | `Runner` 参数 | 默认值 | 用途 |
 | --- | --- | --- |
 | `goal`, `goal_item`, `goal_count` | 工作台任务、`crafting_table`、`1` | 将背包的实际物品数量与目标值比较。验收新增物品可使用初始数量加一。空 `goal_item` 禁用物品完成判定。 |
+| `goal_advancement` | `None` | 使用完整进度 ID 作为完成条件。以服务器最新的已完成进度列表为准。 |
 | `max_steps`, `max_seconds` | `60`、`900` | 整场任务的轮数和时间预算。失败轮、模型重试轮也占轮数，生存动作额外占相同步数额度。 |
 | `log_file`, `live` | 仓库下的 `test/trajectory.jsonl`、`False` | 追加 JSONL，并可在终端显示进度。 |
 | `block_types` | `None` | 透传给 A 的本轮方块查询过滤条件。 |
@@ -42,19 +43,23 @@ outcome = runner.run()
   `world` 省略原始 `observations`，执行器使用 `runner.world` 内的完整账本。
 - 方块证据跨轮沿用原 ID、维度和时间戳。`find_blocks` 证据限同一维度、最多 30 秒。同一格的
   新观察优先，已失效的记录不继承。候选和 `known_positions` 仅供规划，执行时再次验证来源。
-- 正式运行每轮读取事件，进度维持每 5 轮读取。`recent` 记录动作、参数、脱敏结果和错误。
+- 正式运行每轮读取事件。物品任务每 5 轮读取进度，指定进度时每轮读取，并在动作取得已核验结果后复查。
+  进度模式的 Observation 增加 `goal_advancement`，`recent` 记录动作、参数、脱敏结果和错误。
   重新规划时可能附 `recovery`。`recent.result` 可能是截断的 JSON 字符串。
 - `Executor(api).execute(decision, world, deadline=None)` 接收三字段决策和完整观察。
-  `deadline` 是单调时钟的绝对截止时间。执行结果中的 `status` 有三种含义。
+  `deadline` 是单调时钟的绝对截止时间。执行结果中的 `status` 如下。
 
 | `status` | 含义 |
 | --- | --- |
 | `success` | 查询完成或后置条件通过。移动的目标距离已满足时，也可能在原地完成。 |
+| `partial` | 挖掘已确认，待拾取 `pickup_pending` 或未取得预期物品 `expected_item_not_collected`。规划器可据此选择下一步。 |
 | `failed` | 前置条件被拒绝、服务端拒绝，或复查后未满足后置条件。结合 `error.code` 判断原因。 |
 | `unknown` | 现有证据不足以确认动作结果。 |
 
 结果包含 `result`、`error`、`verification`、`elapsed_ms`。`result` 和 `error` 可为 `null`。
 `verification` 按动作提供 `kind`、`verified`、`attempts`、库存 `before`/`after` 等字段。
+`dig` 可选 `args.expected_item` 指定本轮目标物品。这一字段由执行器消费。`verification` 中的 `dug`、
+`block_verified`、`collected`、`expected_item` 区分方块变化与入袋结果，同样可在 `recent.verified_dig` 读取。
 部分动作会附 `executed_args`，紧急情况附 `emergency`。只有响应或验证流程确实产生这些字段时才读取。
 `Executor.has_pending` 表示存在未知动作，此时用 `reconcile(world, deadline=...)` 只读核验，
 或让 `Runner` 接管恢复。普通任务总是先处理未知动作。
@@ -79,6 +84,7 @@ outcome = runner.run()
 | `--live` | 显示实时进度，连接行为取决于 `--offline-demo`。 | 启用真实游戏。 |
 | `--llm` | 无此参数，真实模式使用配置中的模型。 | 与 `--live` 一起启用模型。仅 `--live` 使用固定工作台技能。 |
 | `--goal-item` / `--goal-count` | 默认 `crafting_table` / `1`，支持石镐等其他目标。 | 固定验收新增工作台，目标为初始数量加一。 |
+| `--goal-advancement` | 使用完整进度 ID，例如 `minecraft:story/upgrade_tools`，与 `--goal-item` 互斥。 | 工作台演示使用物品计数。 |
 | `--planning-mode` | 默认 `hybrid`，工作台任务支持连续技能，其余目标逐轮规划。显式 `llm` 启用逐轮模型规划。 | 启用模型时默认 `hybrid`，可显式选择 `llm`。 |
 | `--max-steps` / `--max-seconds` | 默认 `60` / `900`，线上总时间包括启动和恢复。 | 默认 `12` / `120`，线上时间范围同左。 |
 | `--ready-timeout` | 单轮启动就绪等待，默认 `45` 秒。 | 每轮 `30` 秒。 |
@@ -104,7 +110,7 @@ outcome = runner.run()
 | `survival_retreat_checks` | 撤退路线被拒绝时记录 `result.rejected`。含拒绝原因，以及可取得的 `pos` 和 `block`。`result.path` 为选定路线。 |
 | `session_paused` / `session_wait` / `session_resumed` | 进入会话恢复、检查结果和继续执行，恢复检查记录任务剩余时间。 |
 | `session_access` | `why` 为触发原因，`result` 为 `connect` 或 `login`，失败时附 `error.code`。 |
-| `complete` / `stop` | 任务已满足目标或停止。`stop.scope=actions` 停止普通动作，`scope=session` 结束会话。使用 `why` 和可选 `cause` 定位原因。 |
+| `complete` / `stop` | 完成记录含 `goal_item` 或 `goal_advancement`。`stop.scope=actions` 停止普通动作，`scope=session` 结束会话。使用 `why` 和可选 `cause` 定位原因。 |
 
 判断石镐验收时，按同一个 `run_id` 找 `type=complete` 和 `goal_item=stone_pickaxe`，并检查末次
 经验证的背包数量达到目标。`trace.execution.status=success` 只表示单轮通过。
