@@ -335,5 +335,68 @@ class DescendTest(unittest.TestCase):
         self.assertIsNone(strat.descend_decision(w, target_y=52))
 
 
+class ObjectiveTest(unittest.TestCase):
+    """Goal selection is driven by the scoring rule: points per action."""
+
+    ROOT = ["minecraft:story/root"]
+
+    def _world(self, counts=None, done=None):
+        return world(counts=counts, advancements=done if done is not None else self.ROOT)
+
+    def test_plan_for_advancement_expands_requirements(self):
+        plan = tg.plan_for_advancement("minecraft:story/mine_stone", {})
+        self.assertIn("cobblestone", plan["gather"])
+        self.assertIn("wooden_pickaxe", plan["blocked"])
+
+    def test_plan_is_ready_when_requirement_met(self):
+        plan = tg.plan_for_advancement("minecraft:story/mine_stone",
+                                       {"cobblestone": 1})
+        self.assertTrue(plan["ready"])
+
+    def test_unknown_advancement_has_no_plan(self):
+        self.assertIsNone(tg.plan_for_advancement("minecraft:end/kill_dragon", {}))
+
+    def test_blocked_plan_costs_more_than_ready_plan(self):
+        blocked = tg.plan_for_advancement("minecraft:story/mine_stone", {})
+        ready = tg.plan_for_advancement("minecraft:story/mine_stone",
+                                        {"cobblestone": 1})
+        self.assertGreater(tg.estimate_cost(blocked), tg.estimate_cost(ready))
+
+    def test_objective_prefers_cheapest_reachable_goal(self):
+        objective = strat.choose_objective(self._world({"cobblestone": 1}))
+        self.assertEqual(objective["id"], "minecraft:story/mine_stone")
+        self.assertEqual(objective["cost"], 1)
+
+    def test_objective_advances_after_completion(self):
+        done = self.ROOT + ["minecraft:story/mine_stone"]
+        objective = strat.choose_objective(self._world({"wooden_pickaxe": 1}, done))
+        self.assertNotEqual(objective["id"], "minecraft:story/mine_stone")
+
+    def test_objective_ignores_unscored_entries(self):
+        objective = strat.choose_objective(self._world({"cobblestone": 1}))
+        self.assertNotEqual(adv.ADVANCEMENTS[objective["id"]]["scored"], "no")
+        self.assertGreater(objective["points"], 0)
+
+    def test_no_objective_without_root_advancement(self):
+        # mine_stone requires story/root; without it nothing is reachable yet.
+        self.assertIsNone(strat.choose_objective(self._world({}, [])))
+
+    def test_survival_still_beats_objective(self):
+        w = self._world({"cobblestone": 1, "wooden_sword": 1})
+        w["entities"] = hostile_entities(("creeper", 5.0, [0, 64, -5]))
+        w["status"]["pos"] = [0, 64, 0]
+        decision = strat.decide(w)
+        self.assertEqual(decision["action"], "move_to")
+        self.assertIn("creeper", decision["reason"])
+
+    def test_reason_carries_objective_prefix(self):
+        w = self._world({"cobblestone": 1, "wooden_pickaxe": 1})
+        w["candidates"] = [{"kind": "block", "name": "stone", "pos": [1, 64, 0],
+                            "distance": 1.0, "score": 1.0, "risk": 0,
+                            "dig": {"pos": [1, 64, 0], "collect": True}}]
+        decision = strat.decide(w)
+        self.assertIn("mine_stone", decision["reason"])
+
+
 if __name__ == "__main__":
     unittest.main()

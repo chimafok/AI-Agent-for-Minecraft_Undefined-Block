@@ -14,6 +14,7 @@ already ranked) are answered here; open-ended choices fall through to the LLM.
 """
 from __future__ import annotations
 
+from . import advancements as adv
 from . import task_graph as tg
 
 # Intent labels, ordered by urgency.
@@ -290,23 +291,57 @@ def _away_from(pos, threat_pos, distance):
 
 # ---- task decisions -----------------------------------------------------
 
-def craftable_now(item, counts, wood=None):
-    """True when every direct ingredient of ``item`` is already in the inventory."""
+def station_available(world, station, max_distance=None):
+    """True when ``station`` is an observed block within crafting reach.
+
+    3x3 recipes need the table *placed* nearby; carrying one in the backpack
+    does not count.  This was the cause of an endless "craft pickaxe" loop.
+    """
+    limit = REACH + 0.5 if max_distance is None else max_distance
+    for candidate in (world or {}).get("candidates") or []:
+        if candidate.get("kind") != "block" or candidate.get("name") != station:
+            continue
+        distance = candidate.get("distance")
+        if isinstance(distance, (int, float)) and distance <= limit:
+            return True
+    return False
+
+
+def first_station(plan):
+    """First station item the plan needs, or None when everything is hand-crafted."""
+    for craft in (plan or {}).get("craft", []):
+        recipe = tg.RECIPES.get(craft.get("abstract"))
+        if recipe and recipe.get("station"):
+            return recipe["station"]
+    return None
+
+
+def craftable_now(item, counts, wood=None, world=None):
+    """True when every direct ingredient of ``item`` is already at hand.
+
+    When ``world`` is supplied the station check uses observed blocks; without
+    it the inventory is used as a fallback (offline tests, hand-built worlds).
+    """
     recipe = tg.RECIPES.get(item)
     if not recipe:
         return False
-    if recipe["station"] and tg.count_of(counts, recipe["station"]) == 0:
-        return False
+    station = recipe["station"]
+    if station:
+        if world is not None:
+            if not station_available(world, station):
+                return False
+        elif tg.count_of(counts, station) == 0:
+            return False
     return all(tg.count_of(counts, ingredient) >= amount
                for ingredient, amount in recipe["inputs"].items())
 
 
-def ready_craft(plan, counts):
+def ready_craft(plan, counts, world=None):
     """First craft in a bottom-up plan whose inputs are all present, if any."""
     if not plan:
         return None
     for craft in plan.get("craft", []):
-        if craftable_now(craft["abstract"], counts):
+        if craftable_now(craft["abstract"], counts, world=world):
             return craft
     return None
 
@@ -385,11 +420,46 @@ def descend_decision(world, target_y=52):
             "action": "dig", "args": {"pos": below, "collect": True}}
 
 
+def choose_objective(world, limit=10):
+    """Pick the advancement worth doing next: points per action, best first.
+
+    The scoring rule is explicit -- completed scored advancements are summed and
+    divided by the best total -- so the objective is a value/cost ratio, not a
+    fixed survival checklist.
+
+    Only entries that have an executable plan take part: ranking the 100-point
+    nether/end goals first would otherwise crowd out every reachable one, since
+    those need content this harness cannot drive.
+    """
+    done = adv.completed_from_world(world)
+    counts = _counts(world)
+    scored = []
+    for advancement_id, meta in adv.ADVANCEMENTS.items():
+        if meta["points"] <= 0 or meta["scored"] == "no":
+            continue
+        if advancement_id in done:
+            continue
+        if not adv.requirements_met(advancement_id, done):
+            continue
+        plan = tg.plan_for_advancement(advancement_id, counts)
+        if plan is None:
+            continue
+        cost = tg.estimate_cost(plan)
+        scored.append({"ratio": meta["points"] / max(1, cost), "id": advancement_id,
+                       "points": meta["points"], "cost": cost, "plan": plan})
+    if not scored:
+        return None
+    scored.sort(key=lambda item: (-item["ratio"], item["cost"], item["id"]))
+    best = scored[0]
+    best["ratio"] = round(best["ratio"], 2)
+    best["alternatives"] = [item["id"] for item in scored[1:limit]]
+    return best
+
+
 def decide(world, *, goal=None):
     """Deterministic decision for a routine step, or None to defer to the LLM.
 
-    Order: survival, then craft what is already craftable, then gather a ranked
-    candidate, then ask for a broader search.
+    Order: survival, then the best-value advancement, then the tooling it needs.
     """
     status = _status(world)
     if status.get("ready") is False:
@@ -399,7 +469,7 @@ def decide(world, *, goal=None):
         return {"reason": f"bot busy with {status['busy']}; wait", "action": "wait",
                 "args": {"seconds": 1}}
 
-    # 1) Survival always wins over the task.
+    # 1) Survival always wins over scoring.
     urgent = survival_decision(world)
     if urgent is not None:
         return urgent
@@ -407,35 +477,64 @@ def decide(world, *, goal=None):
     counts = _counts(world)
     wood = tg.wood_prefix(counts)
 
-    # 2) Craft whatever the current plan says is ready.
-    plan = tg.plan_next(counts, wood=wood)
-    craft = ready_craft(plan, counts)
+    # 2) Score-driven objective; fall back to the tooling route when the best
+    #    objective is blocked by something we do not own yet.
+    objective = choose_objective(world)
+    plan = objective["plan"] if objective else None
+    if plan is None or plan.get("blocked"):
+        plan = tg.plan_next(counts, wood=wood)
+        if plan is None:
+            return None
+    prefix = f"[{objective['id'].split('/')[-1]} {objective['points']}分] " if objective else ""
+
+    # 3) Requirement already satisfied: the award is decided by the server, so
+    #    hold still for a beat and let the next observation confirm it.
+    if plan.get("ready"):
+        wanted_action = plan.get("action")
+        if wanted_action == "attack":
+            victim = next((t for t in threats(world)
+                           if isinstance(t.get("dist"), (int, float)) and t["dist"] <= 4), None)
+            if victim and victim.get("id") is not None:
+                return {"reason": f"{prefix}attack {victim['name']} for the award",
+                        "action": "attack", "args": {"entity_id": victim["id"]}}
+        return {"reason": f"{prefix}requirement met, waiting for the server to award it",
+                "action": "wait", "args": {"seconds": 1}}
+
+    # 4) A 3x3 recipe needs the station standing next to the bot.
+    station = first_station(plan)
+    if station and counts.get(station) and not station_available(world, station):
+        return {"reason": f"{prefix}place {station} before crafting",
+                "action": "place", "args": {"item": station}}
+
+    # 4) Craft whatever the plan says is ready.
+    craft = ready_craft(plan, counts, world)
     if craft:
-        return {"reason": f"craft {craft['item']} for {plan['goal']}",
+        return {"reason": f"{prefix}craft {craft['item']} for {plan['goal']}",
                 "action": "craft",
                 "args": {"item": craft["item"], "count": craft.get("count", 1)}}
 
-    # 3) Gather the next missing material from A's ranked candidates.
+    # 5) Gather the next missing material from A's ranked candidates.
     for abstract, concrete in needed_gather(plan, counts):
         names = GATHER_BLOCKS.get(abstract, (concrete,))
         target = pick_candidate(world, names)
         if target:
             decision = gather_decision(world, target)
             if decision:
+                decision["reason"] = prefix + decision["reason"]
                 return decision
-        # Nothing observed for this material: ask the perception layer.
-        return {"reason": f"need {concrete}; search for it",
+        return {"reason": f"{prefix}need {concrete}; search for it",
                 "action": "find_blocks",
                 "args": {"types": list(names), "radius": SEARCH_RADIUS, "limit": 12}}
 
-    # 4) Nothing routine fits; let the model choose.
+    # 6) Nothing routine fits; let the model choose.
     return None
 
 
 def describe(world):
     """Compact strategy context for prompts and JSONL diagnostics."""
     counts = _counts(world)
-    plan = tg.plan_next(counts)
+    objective = choose_objective(world)
+    plan = objective["plan"] if objective else tg.plan_next(counts)
     found = threats(world)
     return {
         "danger": danger_level(world),
@@ -443,9 +542,14 @@ def describe(world):
                     for t in found[:5]],
         "health": _health(_status(world)),
         "food": _food(_status(world)),
+        "objective": objective["id"] if objective else None,
+        "objective_points": objective["points"] if objective else 0,
+        "objective_ratio": objective["ratio"] if objective else 0,
         "next_milestone": tg.next_task(counts),
         "plan": tg.describe_plan(plan) if plan else "route complete",
         "has_candidates": len((world or {}).get("candidates") or []),
         "food_item": first_food(counts),
         "sword": has_sword(counts),
+        "points_claimed": adv.score(adv.completed_from_world(world)),
+        "points_left": adv.unclaimed_points(adv.completed_from_world(world)),
     }

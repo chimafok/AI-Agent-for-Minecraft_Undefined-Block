@@ -46,10 +46,12 @@ RECIPES = {
 GATHERED = {"log", "cobblestone", "coal", "iron_ore", "stone", "sand"}
 
 # Ordered short-game milestones.  ``next_task`` walks this list.
+# iron_ore is a gather target, not a recipe: it is "done" once it is in the pack.
 TASK_ROUTE = (
     "crafting_table",
     "wooden_pickaxe",
     "stone_pickaxe",
+    "iron_ore",
     "furnace",
     "torch",
 )
@@ -247,6 +249,8 @@ def describe_plan(plan):
     """One-line human summary of a material plan (prompt and log friendly)."""
     if not plan:
         return "no pending milestone"
+    if plan.get("ready"):
+        return f"goal {plan['goal']}: requirements already met"
     parts = [f"craft {c['item']} x{c['count']}" for c in plan.get("craft", [])]
     parts += [f"gather {name} x{count}" for name, count in plan.get("gather", {}).items()]
     if plan.get("stations"):
@@ -254,3 +258,89 @@ def describe_plan(plan):
     if plan.get("blocked"):
         parts.append("blocked on " + ", ".join(plan["blocked"]))
     return f"goal {plan['goal']}: " + "; ".join(parts)
+
+
+# ---- advancement-driven planning ----------------------------------------
+# What each scored advancement actually requires.  "items" are checked against
+# the inventory; "action" is the final step that triggers the server's award.
+# Only entries the public API can actually satisfy are listed; anything that
+# needs the furnace GUI or a dimension change stays out of the first version.
+ADVANCEMENT_PLANS = {
+    "minecraft:story/mine_stone": {"items": {"cobblestone": 1}},
+    "minecraft:story/upgrade_tools": {"items": {"stone_pickaxe": 1}},
+    "minecraft:story/iron_tools": {"items": {"iron_pickaxe": 1}},
+    "minecraft:story/smelt_iron": {"items": {"iron_ingot": 1}, "furnace": True},
+    "minecraft:story/obtain_armor": {"items": {"iron_chestplate": 1}, "furnace": True},
+    "minecraft:adventure/kill_a_mob": {"items": {"wooden_sword": 1}, "action": "attack"},
+    "minecraft:adventure/root": {"items": {}},
+}
+
+# Recipes that need the server's furnace window rather than `craft`.
+SMELTING = {
+    "iron_ingot": {"inputs": {"iron_ore": 1, "fuel": 1}, "output": 1},
+    "gold_ingot": {"inputs": {"gold_ore": 1, "fuel": 1}, "output": 1},
+}
+
+
+def plan_for_advancement(advancement_id, counts=None, plans=None):
+    """Material plan for one advancement, or None when it is out of reach.
+
+    Returns ``{"goal": adv_id, "ready": True}`` when the requirement is already
+    satisfied and only the triggering action is missing.
+    """
+    counts = dict(counts or {})
+    spec = (plans or ADVANCEMENT_PLANS).get(advancement_id)
+    if spec is None:
+        return None
+    items = spec.get("items") or {}
+    missing = [(name, need) for name, need in items.items()
+               if count_of(counts, name) < need]
+    if not missing:
+        return {"goal": advancement_id, "ready": True, "action": spec.get("action"),
+                "craft": [], "gather": {}, "stations": [], "blocked": []}
+    # Plan the first outstanding requirement; the rest follow in later rounds.
+    item, need = missing[0]
+    if item in SMELTING:
+        recipe = SMELTING[item]
+        plan = {"goal": advancement_id, "craft": [], "gather": {}, "stations": [],
+                "blocked": [], "smelt": item}
+        for ingredient, amount in recipe["inputs"].items():
+            if ingredient == "fuel":
+                if count_of(counts, "coal") <= 0 and count_of(counts, "fuel") <= 0:
+                    plan["gather"]["coal"] = 1
+                    plan["blocked"].append("coal_ore")
+                continue
+            sub = plan_materials(ingredient, amount, counts)
+            plan["gather"].update(sub["gather"])
+            plan["craft"].extend(sub["craft"])
+            plan["blocked"].extend(sub["blocked"])
+        if spec.get("furnace"):
+            if count_of(counts, "furnace") <= 0:
+                sub = plan_materials("furnace", 1, counts)
+                plan["craft"].extend(sub["craft"])
+                plan["gather"].update(sub["gather"])
+                plan["blocked"].extend(sub["blocked"])
+        return plan
+    plan = plan_materials(item, need, counts)
+    plan["goal"] = advancement_id
+    plan["requirement"] = item
+    return plan
+
+
+def estimate_cost(plan):
+    """Rough action count a plan still needs; used for value/cost ranking.
+
+    A blocked entry is expensive on purpose: it means another whole tool chain
+    has to be built first, so a cheap five-point goal should not outrank a goal
+    that is already one dig away.
+    """
+    if not plan:
+        return 0
+    if plan.get("ready"):
+        return 1
+    crafts = sum(int(c.get("batches", 1)) for c in plan.get("craft", []))
+    gathers = sum(int(v or 0) for v in plan.get("gather", {}).values())
+    blockers = len(plan.get("blocked") or [])
+    # Each gathered block costs a dig plus a pickup walk; every missing tool is
+    # its own small chain.
+    return crafts + gathers * 2 + blockers * 6 + 1
