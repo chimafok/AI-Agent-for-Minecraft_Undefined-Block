@@ -1061,6 +1061,12 @@ def gather_decision(world, target):
     if isinstance(distance, (int, float)) and distance <= REACH and dig:
         return {"reason": f"dig nearby {name} at {target.get('pos')}",
                 "action": "dig", "args": dict(dig)}
+    # The way there is blocked: break the block in the direction of the target
+    # instead of walking into a wall again.
+    if _last_error_code(world) in TRAPPED_CODES:
+        tunnel = approach_dig(world, target.get("pos"))
+        if tunnel is not None:
+            return tunnel
     if move:
         args = dict(move)
         if "pos" not in args and all(k in args for k in ("x", "y", "z")):
@@ -1096,6 +1102,36 @@ def lateral_dig_decision(world):
         block = _neighbor_block(world, offset)
         if block is not None and block.get("name") not in DANGER_BLOCKS:
             return {"reason": f"no safe floor; tunnel through {block.get('name')}",
+                    "action": "dig",
+                    "args": {"pos": [int(v) for v in block["pos"]], "collect": True}}
+    return None
+
+
+def approach_dig(world, goal_pos):
+    """Dig one step toward ``goal_pos`` when walking there is blocked.
+
+    Used after a failed pathfind: standing still or tunnelling at random never
+    reaches the ore, so break the block that is actually in the way.
+    """
+    home = _pos(world)
+    if home is None or not (isinstance(goal_pos, list) and len(goal_pos) == 3):
+        return None
+    dx = (goal_pos[0] > home[0]) - (goal_pos[0] < home[0])
+    dz = (goal_pos[2] > home[2]) - (goal_pos[2] < home[2])
+    if goal_pos[1] < home[1] - 1:
+        candidates = ([home[0], home[1] - 1, home[2]],
+                      [home[0] + dx, home[1], home[2]],
+                      [home[0], home[1], home[2] + dz])
+    else:
+        candidates = ([home[0] + dx, home[1], home[2]] if dx else None,
+                      [home[0], home[1], home[2] + dz] if dz else None,
+                      [home[0] + dx, home[1], home[2] + dz] if dx and dz else None)
+    for cell in candidates:
+        if cell is None:
+            continue
+        block = _block_at(world, [float(v) for v in cell])
+        if block is not None and block.get("name") not in DANGER_BLOCKS:
+            return {"reason": f"path blocked; dig toward the target through {block.get('name')}",
                     "action": "dig",
                     "args": {"pos": [int(v) for v in block["pos"]], "collect": True}}
     return None
