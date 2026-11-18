@@ -909,10 +909,40 @@ def descend_decision(world, target_y=52):
             "args": {"pos": [int(v) for v in block["pos"]], "collect": True}}
 
 
-# The scoring table treats every achievement equally, but a match is won by
-# following the vanilla main line toward the ender dragon.  Weight the
-# categories so cheap story steps outrank equally-priced side content.
-MAINLINE_WEIGHT = {"story": 1.4, "nether": 1.5, "end": 1.8}
+# The scoring table prices every achievement alike.  Story progress is worth
+# more than its points because it accumulates gear, and gear makes every later
+# task (fighting, exploring, the nether) cheaper and safer.  So the bonus is
+# staged rather than flat: with no iron kit the bot should beeline the main
+# line; once it is equipped, side content competes on its own merits.
+MAINLINE_WEIGHT = {"story": 1.2, "nether": 1.2, "end": 1.2}
+GEARLESS_BONUS = 3.0
+# A side quest this cheap is worth doing while still gearing up.
+CHEAP_SIDE_COST = 12
+IRON_KIT_BONUS = 1.6
+
+
+def gear_stage(counts):
+    """0 = pickaxe-less, 1 = stone only, 2 = iron kit, 3 = diamond kit."""
+    counts = counts or {}
+    if any(counts.get(item) for item in ("diamond_pickaxe", "diamond_chestplate",
+                                         "diamond_sword", "diamond_helmet")):
+        return 3
+    if any(counts.get(item) for item in ("iron_pickaxe", "iron_chestplate",
+                                         "iron_sword", "iron_helmet")):
+        return 2
+    if any(counts.get(item) for item in ("stone_pickaxe", "stone_sword")):
+        return 1
+    return 0
+
+
+def mainline_bonus(counts):
+    """Extra multiplier applied to story achievements at the current stage."""
+    stage = gear_stage(counts)
+    if stage <= 1:
+        return GEARLESS_BONUS   # beeline the line that produces equipment
+    if stage == 2:
+        return IRON_KIT_BONUS   # some gear: favour progress but not blindly
+    return 1.0                  # endgame kit: play for points
 
 
 def choose_objective(world, limit=10, exclude=None):
@@ -944,6 +974,18 @@ def choose_objective(world, limit=10, exclude=None):
             continue
         if not adv.requirements_met(advancement_id, done):
             continue
+        # Before an iron kit exists, every side quest competes at a lower cost
+        # than the story chain and would win on ratio every time.  The chain is
+        # what produces the gear that makes side quests cheap, so follow it
+        # exclusively until the bot is equipped.
+        if gear_stage(counts) < 2 and meta.get("category") != "story":
+            # Side content is not banned, it is deprioritised: only a genuinely
+            # cheap one (a lone mob with a blade in hand) is worth the detour
+            # while the gear chain is still short of an iron kit.  Expensive
+            # side quests wait.
+            threshold = CHEAP_SIDE_COST
+            if not (cost <= threshold and has_sword(counts)):
+                continue
         plan = tg.plan_for_advancement(advancement_id, counts)
         if plan is None:
             continue
@@ -952,6 +994,10 @@ def choose_objective(world, limit=10, exclude=None):
         # detour, not a task: price it out of the running.
         penalty = 40 if objective_contaminated(world, {"plan": plan}) else 0
         weight = MAINLINE_WEIGHT.get(meta.get("category"), 1.0)
+        if meta.get("category") == "story":
+            # Gear compounds: without an iron kit, story progress is worth far
+            # more than its raw points because it unlocks safer everything.
+            weight *= mainline_bonus(counts)
         scored.append({"ratio": meta["points"] * weight / max(1, cost + penalty),
                        "id": advancement_id, "points": meta["points"],
                        "weight": weight,
