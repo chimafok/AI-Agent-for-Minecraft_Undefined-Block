@@ -1,218 +1,205 @@
 # 成员 B 交付回报
 
-> 按《简体_02_成员B_AI决策与策略规划》第 10 节格式填写
-> 日期：2026-11-18　分支：`feat/member-b-planning`　HEAD：`74c9387`
-
 ## 1. 程序文件
 
-| 文件 | 职责 | 规模 |
-|---|---|---|
-| `harness/mcagent/planner.py` | AIA 模型请求、System Prompt、JSON 决策解析、Hybrid 混合模式 | 约 200 行 |
-| `harness/mcagent/strategy.py` | 威胁分级、生存决策、目标选择、任务评分与策略切换 | 约 380 行 |
-| `harness/mcagent/task_graph.py` | 配方表、任务依赖展开、材料数量规划 | 约 250 行 |
-| `harness/mcagent/advancements.py` | 120 项 Advancement 官方计分表、进度与分值分析 | 约 280 行 |
-| `harness/tests/test_planner.py` | 模型响应、决策解析、错误分类、混合模式 | 18 用例 |
-| `harness/tests/test_strategy.py` | 任务图、材料计算、威胁模型、生存决策、Advancement | 51 用例 |
-
-说明文档：`docs/MEMBER_B_README.md`
-
-全部只依赖 Python 标准库，可离线运行。
+| 文件 | 说明 |
+|---|---|
+| `harness/mcagent/strategy.py` | 决策核心：生存、目标、采集、脱困、安全判断 |
+| `harness/mcagent/task_graph.py` | 任务图、配方、材料递归展开、成本估算 |
+| `harness/mcagent/advancements.py` | 120 个成就评分表（分数/难度/前置） |
+| `harness/mcagent/planner.py` | 决策层封装：确定性策略 + 模型客户端 |
+| `harness/mcagent/quick_actions.py` | 已知合成链的快捷路径（受目标链约束） |
+| `harness/mcagent/escape.py` | 被困时的邻居探查与脱困方向 |
+| `harness/mcagent/direct_executor.py` | 直通执行器（调试用，可选启用） |
+| `harness/tests/test_strategy.py` | 策略层单元测试 |
+| `harness/tests/test_quick_actions.py` | 快捷路径单元测试 |
+| `harness/tests/simulate_strategy.py` | 离线模拟器（9 个场景 + 循环检测） |
 
 ## 2. 已验证模型与 API 配置（不含 Key）
 
-| 项 | 值 | 验证方式 |
-|---|---|---|
-| 模型网关 | `https://api.nju-aia.com/v1`（OpenAI 兼容） | 实际调用返回 200 |
-| 模型 ID | `qwen3.6-35b-a3b` | 回包 `model` 字段一致 |
-| 思考模式 | 关闭（`LLM_ENABLE_THINKING=0`） | 默认值 |
-| 温度 | 0.1 | `planner.py` 固定 |
-| 输出上限 | 800 tokens | `planner.py` 固定 |
-| 超时 | 90 秒（可配置） | `OpenAIPlanner(timeout=...)` |
-| 凭据来源 | 环境变量 / `.env`，不入库 | `.gitignore` 已排除 |
+```
+LLM_BASE_URL = https://api.nju-aia.com/v1
+LLM_MODEL    = qwen3.6-35b-a3b
+MC_AGENT_API_URL = https://mc-api.windywindie.top/api/v1
+```
 
-错误分类已实现并测试：`429` 限流、`5xx` 服务端错误、`timeout`/网络不可用、空响应、JSON 格式错误。格式错误会**自动重试最多 3 次**，不会因为一次坏输出终止整轮。
+思考模式（`LLM_ENABLE_THINKING=1`）已支持并能打印 `reasoning_content`，但单次决策 2~5 分钟，**只用于调试，正式跑关闭**。
 
 ## 3. Planner 输入 / 输出 schema
 
 ### 输入
 
-`decide(observation)`，其中 `observation` 由成员 C 的 Runner 构造：
-
-```json
+```python
 {
-  "goal": "字符串，当前目标",
+  "goal": "自然语言目标",
   "step": 1,
   "world": {
-    "status":    {"pos": [x,y,z], "health": 20, "food": 17, "alive": true,
-                  "ready": true, "busy": null, "is_day": false,
-                  "nearest_hostile": {"id": 1, "name": "zombie", "dist": 7.8}},
-    "inventory": {"items": [], "counts": {}, "empty_slots": 36},
-    "blocks":    [{"name": "birch_log", "pos": [x,y,z], "dist": 36.9, "source": {}}],
-    "entities":  [{"id": 1, "type": "hostile", "name": "skeleton", "pos": [], "dist": 17.7}],
-    "events":    {"events": [], "last_seq": 0},
-    "advancements": ["minecraft:story/mine_stone"],
-    "candidates":   [{"kind": "block", "name": "oak_log", "pos": [],
-                      "distance": 2.0, "score": 2.0, "risk": 0,
-                      "move_to": {}, "dig": {}}]
+    "status": {...},            # 位置、血量、饥饿、ready、busy
+    "inventory": {"counts": {}}, # 背包物品数量
+    "blocks": [...],            # 观察到的方块
+    "entities": [...],          # 实体
+    "advancements": [...],      # 已完成成就
+    "ledger": {...},            # 观察账本（C 转交）
   },
-  "recent": [],
-  "known_positions": []
+  "recent": [...],              # 最近的决策与结果（判断卡住必须）
+  "known_positions": [...]
 }
 ```
 
+**注意**：`recent` 与 `known_positions` 在 observation 顶层，不在 `world` 内。策略层会自行挂载。
+
 ### 输出
 
-```json
-{"reason": "简短理由", "action": "动作名", "args": {}}
+```python
+{"reason": "为什么这么做",
+ "action": "dig | move_to | craft | place | window/act | attack | use_item | wait",
+ "args": {...},
+ "evidence": {...}}   # 可选：计算坐标时必带的 get_block 证据
 ```
-
-约束：
-- `action` 必须在 `api.validate_action()` 白名单内
-- `args` 必须是 JSON object
-- 禁止产出 `connect` / `disconnect` / `chat` / `stop`
-- 合规决策由 `decode_decision()` 统一校验后才交给执行层
-
-**与教学包原格式完全兼容，未修改 schema。**
 
 ## 4. 任务图与 Advancement 策略
 
 ### 任务图
 
-短任务路线：`crafting_table → wooden_pickaxe → stone_pickaxe → furnace → torch`
+```
+TASK_ROUTE = (crafting_table, wooden_pickaxe, stone_pickaxe, iron_ore,
+              furnace, iron_pickaxe, torch, diamond, diamond_pickaxe, obsidian)
+```
 
-`plan_materials(goal, need, counts)` 的能力：
-- 递归展开依赖到最底层原料
-- **按库存逐项扣减**，同一种材料不会被两个分支重复满足
-- 木头按家族归一（持有白桦木板即可满足「木板」需求）
-- 输出自底向上的 craft 顺序（可直接按序执行）
-- 标出缺的工具（如没有木镐时无法采集圆石）
+- 配方 26 项，覆盖木/石/铁/钻石工具、防具、熔炉、床、桶
+- 采矿掉落建模：`iron_ingot ← raw_iron`、`gold_ingot ← raw_gold`（**修过一次真 bug**）
+- 击杀掉落 18 种（末影珍珠、烈焰棒、羊毛、皮革……）
+- 成本递归估算：工具前置全部计入（空背包时 `mine_diamond` 成本 76，有铁镐时 3）
 
 ### Advancement
 
-数据来源：`reference/RULES_20261113_草案.md` 附录计分表，**解析生成而非手写**。
+- 120 个成就，99 个计分，总分 3385
+- 12 个有执行计划（主线 + 低成本支线）
+- 其余 108 个**交给模型**（见下）
+
+### 主线 vs 支线
 
 ```
-120 项，99 项计分，总分 3385
-分值由难度决定：1→5, 2→15, 3→30, 4→60, 5→100
-scored 三态：
-  yes         无条件计分
-  conditional 视岛屿特征而定（如「岛上有下界要塞时计分」）
-  no          永不计分（API 缺动作 / 依赖共用末影龙 / 依赖雷暴）
+主线（12 个，策略层硬编码）  → 0 毫秒，不消耗模型额度
+支线（108 个，qwen 模型）    → 策略返回 None 时由 RuntimePlanner 转交
 ```
-
-- `next_targets()` 按**分值**排序（不是难度），只返回可达且能计分的
-- `unclaimed_points()` 计算还有多少分没拿
-- `rules_metadata()` 标注 `confirmed: False`，规则更新只需改数据，不动 Prompt
 
 ## 5. 单元测试结果
 
 ```
-cd harness
-python -B -m unittest discover -s tests
-Ran 306 tests  ...  OK
-
-其中成员 B 负责的：
-  tests.test_planner   18 通过
-  tests.test_strategy  51 通过
+379 tests, all passing
 ```
 
-覆盖的关键场景：
-- 正常 JSON / Markdown 围栏 / 解释前缀 / 截断 JSON
-- 缺少 action、args 类型错误、非法 action
-- 管理性操作与服务器命令被拒绝
-- 模型 429 / 5xx / timeout / 空响应分类
-- 格式错误自动重试
-- 材料递归展开与库存扣减
-- 威胁合并（entities + candidates + status）与四类分级
-- 生存决策优先级（苦力怕 > 骷髅 > 僵尸 > 任务）
-- 已完成 Advancement 不会被当成待完成目标
-- 规则版本可更新而不重写 Prompt
+覆盖：配方与材料、成本递归、工具等级、威胁模型、生存决策、脱困、洞穴、支撑检查、快捷路径目标约束、观察账本、思考模式。
 
-离线演示：
-
-```
-python -B -m mcagent.runner --offline-demo
-{"outcome": "complete"}
-```
+离线模拟器（`tests/simulate_strategy.py`）9 个场景全部通过，无死循环。内置两种循环检测（连续重复 + 周期循环），已抓出并修复 2 个真实死循环。
 
 ## 6. 可复现决策案例
 
-### 案例一：有史莱姆前的安全决策（确定性，0 次模型调用）
+### 案例一：空背包 → 铁锭（完整链条）
 
-输入 `world`：背包 4 块木板，附近 6 米有苦力怕，位置 `[0,64,0]`
+离线模拟，无服务器：
 
 ```
-strategy.decide(world)
-→ {"action": "move_to", "reason": "[survive] creeper at 6.0m, back off",
-   "args": {"pos": [0, 64, 16], "range": 2}}
+00  dig 木头
+01  craft 木板
+02  craft 工作台
+04  place 工作台
+05  craft 木棍
+07  craft 木镐          ← wooden_pickaxe
+08~10 dig 石头 ×3
+11  craft 石镐          ← stone_pickaxe
+13~25 dig 圆石 ×8
+26  craft 熔炉          ← furnace
+27  place 熔炉
+28  move_to 铁矿附近
+29  dig 铁矿
+30  dig 煤
+31  window/act 熔炼     ← iron_ingot
 ```
 
-即使「4 块木板可以合成工作台」，生存闸也会先拦下任务。
-
-### 案例二：材料规划
+### 案例二：安全判定（0 次模型调用）
 
 ```python
-plan_materials("stone_pickaxe", 1, {})
+# 两只僵尸在 2~3 格
+空手   → 挖脚下自保（不硬拼）
+铁装   → attack 最近的僵尸（清场后再挖）
+
+# 铁矿在墙里
+角色在安全侧（离僵尸更远）→ 挖
+角色在僵尸侧              → 换目标/游走
+
+# 挖穿
+角色悬空           → 拒绝
+挖脚下 + 目标下深渊 → 拒绝
+挖侧墙             → 允许
 ```
 
-```json
-{
-  "goal": "stone_pickaxe",
-  "craft": [
-    {"item": "oak_planks", "count": 4},
-    {"item": "crafting_table", "count": 1},
-    {"item": "stick", "count": 4},
-    {"item": "stone_pickaxe", "count": 1}
-  ],
-  "gather": {"oak_log": 1, "cobblestone": 3},
-  "stations": ["crafting_table"],
-  "blocked": ["wooden_pickaxe"]
-}
-```
-
-### 案例三：混合模式跑通离线任务
-
-假模型「一调用就抛异常」，`HybridPlanner` 仍完成任务：
+### 案例三：鱼骨巷道不会被误判困住
 
 ```
-actions: dig → craft → craft
-items:   {"crafting_table": 1}
-outcome: complete
-模型调用次数：0
+巷道通畅但寻路停滞 → wait（不拆天花板）
+巷道被挡           → 挖通目标方向
+真被困住           → 挖头顶脱困
 ```
 
 ## 7. 给 A、C 的接口变更
 
-### 需要 A 补充的（不阻塞，但能显著提升策略质量）
+### 已在本分支修改的（需要 A/C 确认）
 
-| # | 需求 | 现状 | 影响 |
-|---|---|---|---|
-| 1 | `world.entities` 标注怪物的攻击类型（远程/近战/爆炸） | 只给 `type: hostile` + `name` | 我目前靠 `name` 查表推断，遇到新怪会归为近战 |
-| 2 | 可站立面判定 | 无 | 无法判断「这里能不能站人」，掩体决策只能保守 |
-
-### 需要 C 配合的（阻塞真实环境稳定性）
-
-| # | 需求 | 原因 |
+| 文件 | 改动 | 原因 |
 |---|---|---|
-| 1 | `descend_decision` 的安全规则在 executor 落实：挖前查下一格，`air` 停、查不到等、水/岩浆停 | 决策层只能给「挖哪」，实际会不会掉进矿洞由执行层决定 |
-| 2 | `dig` 后自动走近掉落物（拾取半径约 1 格） | 方块在脚下 2 格时，挖下来的物品会掉到够不着的地方 |
-| 3 | `move_to` 后验证「与威胁的距离是否真的拉开」 | 目前 `stalled` 之外没有距离校验，逃跑可能原地踏步 |
+| `runner.py` | snapshot 内加 `world["ledger"]`（顶层键不变、不含 `observations`） | A 的契约保持，B 需要账本排序候选 |
+| `runner.py` | 观察类型扩到 `LOGS + STATIONS + DIGGABLE` | 否则 B 能挖的方块不在观察里 |
+| `runner.py` | 观察并行化（6 请求并发） | 8.3s → 2s |
+| `runner.py` | 登录单独 30 秒超时 + 重试 | 登录握手超时拖 2 分钟 |
+| `runtime_planner.py` | 技能优先，模型兜底 | 首次强制问模型会浪费 5~90 秒 |
+| `executor.py` | 接受 `args.evidence`（get_block 证据） | B 的计算坐标需要可校验 |
+| `perception.py` | `observe_world` 并发 | 同上 |
 
-### 我给 C 的
+### 需要 A 补充的（不阻塞）
 
-- `reason` 字段带意图前缀（`[survive]` / `[craft]` / `[gather]`），便于 recovery 分流
-- 决策全部经过 `decode_decision()` 校验后才返回，executor 可信任格式
+- 观察里提供「脚下 / 头顶」两格数据（否则挖脚下只能靠 get_block 现场查）
+
+### 需要 C 配合的（影响真机稳定性）
+
+- 确认 `world.ledger` 传递生效
+- 确认 executor 接受 `evidence` 字段
+- 观察并行化在服务器上的稳定性
 
 ## 8. 已知限制
 
-1. `path_verified` 恒为 `False`（A 明确不保证路径可达），策略层不知道「能不能走过去」
-2. 无法获取实体血量，打几下才知道
-3. 不知道怪物朝向与是否已发现玩家
-4. 掩体（挖三填一）目前只产出决策，动作原语需执行层实现
-5. 真实服务器怪物密度高，纯决策层改进需执行层配合才能验证
+| 限制 | 说明 |
+|---|---|
+| 无跳跃动作 | API 没有 jump，跳搭做不到；垂直移动靠挖台阶 + 寻路跳跃 |
+| 末地链未打通 | 下界传送门需要「点燃打火石」，API 语义未验证 |
+| 主动绕墙 | 只在角色已在安全侧时生效，不会主动绕行 |
+| 战斗能力未知 | 空手/铁装的实战表现需实机验证 |
+| 弓箭/盾牌 | 未建模 |
 
 ## 9. 真实环境试炼记录
 
-为验证策略，在比赛测试服实际运行约 3 小时，目标「挖到铁」，**未成功**。失败原因与修正已整理进 `docs/MEMBER_B_README.md` 第 8 节，此处不重复。核心结论：
+### 试过什么
 
-> 决策层能正确「知道该做什么」，但执行层的安全动作（拾取跟随、掩体、路径验证）缺失时，真实环境仍然站不住。
+| 尝试 | 结果 | 学到的 |
+|---|---|---|
+| Runner + 模式模型（hybrid） | 跑通，但慢 | 首次强制问模型是负收益 |
+| 挖铁 16 个 | **失败** | 死在脱困/捡拾/坐标校验上，不是策略逻辑 |
+| 洞穴脱困 | 手动成功，自动失败 | 缺脚下方块数据，盲挖必然失败 |
+| 铁锭链（离线） | **成功** | 发现 6 个真 bug |
+
+### 真实环境暴露的问题（已修）
+
+1. executor 的 grounded 校验 → 改成「计算坐标 + get_block 证据」
+2. 历史 death 事件导致一启动就退出 → 事件游标从当前位置开始
+3. `rank_targets` 因缺账本返回 0 候选 → 传 `world.ledger`
+4. 观察类型不含工作台 → 放了又重做
+5. 挖了不自动捡 → 加 `loot_decision`
+6. 坐标 `round` vs `floor` 偏一格 → 全部改 floor
+7. 距离用切比雪夫 → 全部改真 3D
+
+### 还没验证的
+
+- 战斗（空手 vs 僵尸、铁装 vs 僵尸的真实胜率）
+- 打火石（末地链）
+- 服务器对并发观察的稳定性
