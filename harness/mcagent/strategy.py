@@ -1,4 +1,4 @@
-"""Member B: goal selection, task scoring and strategy switching.
+﻿"""Member B: goal selection, task scoring and strategy switching.
 
 This is the "what should I do now" layer.  It consumes the observation that
 member A produces (``world.candidates`` and ``world.entities`` included) and
@@ -82,6 +82,19 @@ THREAT_CLASS = {
 
 # Distance at which each class becomes a problem.
 THREAT_RANGE = {"explosive": 10, "ranged": 14, "melee": 6, "neutral": 3}
+
+# Ungerared, the only winning move is distance: react earlier and give every
+# threat a wider berth so a fight never starts by accident.
+GEARLESS_THREAT_RANGE = {"explosive": 18, "ranged": 22, "melee": 12, "neutral": 6}
+ARMED_THREAT_RANGE = {"explosive": 12, "ranged": 16, "melee": 8, "neutral": 4}
+
+
+def threat_range(world):
+    """Danger radius per mob class, wider while unarmed."""
+    counts = _counts(world)
+    if gear_stage(counts) < 2:
+        return GEARLESS_THREAT_RANGE
+    return ARMED_THREAT_RANGE
 
 # Below this health a single mistake kills us.
 CRITICAL_HEALTH = 6
@@ -270,10 +283,16 @@ def nearest_threat_distance(world):
 
 
 def block_is_safe(world, pos, margin=TARGET_DANGER_RADIUS):
-    """True when no hostile is within ``margin`` of the block position."""
+    """True when no hostile is close enough to threaten the block.
+
+    Each threat is judged by its own class radius, which widens while the bot
+    has no iron kit: walking past a creeper to chop a tree is not worth it.
+    """
+    ranges = threat_range(world)
     for threat in threat_points(world):
         gap = _distance(pos, threat["pos"])
-        if gap is not None and gap <= margin:
+        reach = ranges.get(threat.get("class"), margin)
+        if gap is not None and gap <= max(reach, margin):
             return False
     return True
 
@@ -477,9 +496,14 @@ def flee_decision(world, threat, distance):
     nothing to walk toward.
     """
     threat_pos = threat.get("pos")
+    home = _pos(world)
+    # Only targets that are genuinely further from the mob than we are count as
+    # fleeing: a tree standing next to the creeper is not an escape route.
+    current_gap = (_distance(home, threat_pos)
+                   if home is not None and isinstance(threat_pos, list) else 0)
     best = None
-    best_gap = -1
-    for candidate in (world or {}).get("candidates") or []:
+    best_gap = current_gap
+    for candidate in _candidates(world):
         if candidate.get("kind") != "block":
             continue
         pos = candidate.get("pos")
@@ -680,6 +704,31 @@ def _neighbor_block(world, offset):
     return _block_at(world, [float(v) for v in target])
 
 
+def engagement_target(world, max_distance=24, min_health=16):
+    """The mob worth starting a fight with, given gear and numbers.
+
+    Without an iron kit the answer is always None: running is cheaper than any
+    fight, and every mob class here punishes a bare-handed bot.  With kit, one
+    or two melee mobs at good health is a fair trade; ranged and explosive mobs
+    are still left alone until a shield changes the maths.
+    """
+    counts = _counts(world)
+    if gear_stage(counts) < 2:
+        return None
+    state = _status(world)
+    if (_health(state) or 0) < min_health:
+        return None
+    found = [t for t in threat_points(world)
+             if isinstance(t.get("dist"), (int, float))
+             and t["dist"] <= max_distance and t.get("id") is not None]
+    if not found or len(found) > 2:
+        return None
+    if any(t.get("class") not in ("melee", "neutral") for t in found):
+        return None
+    found.sort(key=lambda t: t["dist"])
+    return found[0]
+
+
 def survival_decision(world, allow_fight=False):
     """Handles what cannot be routed around: crisis and close contact.
 
@@ -701,12 +750,16 @@ def survival_decision(world, allow_fight=False):
         return None
     closest = found[0]
     distance = closest.get("dist")
-    if not isinstance(distance, (int, float)) or distance > FLEE_TRIGGER_RADIUS:
+    ranges = threat_range(world)
+    trigger = max(FLEE_TRIGGER_RADIUS,
+                  ranges.get(closest.get("class"), FLEE_TRIGGER_RADIUS))
+    if not isinstance(distance, (int, float)) or distance > trigger:
         return None
 
     if allow_fight and health > WARN_HEALTH:
-        # A kill task may close in, but only on a mob that has no backup.
-        if kill_candidate(world) is not None:
+        # A kill task may close in, but only on odds we can actually win.
+        if (kill_candidate(world) is not None
+                or engagement_target(world) is not None):
             return None
 
     # Ranged mobs chase and shoot: only a roof stops them.
@@ -1321,7 +1374,8 @@ def decide(world, *, goal=None, goal_item=None):
     # The current best objective decides whether closing in is allowed: only a
     # kill task may approach a mob, everything else breaks contact.
     preview = choose_objective(world)
-    kill_task = bool(preview and (preview.get("plan") or {}).get("action") == "attack")
+    kill_task = (bool(preview and (preview.get("plan") or {}).get("action") == "attack")
+                 or engagement_target(world) is not None)
     urgent = survival_decision(world, allow_fight=kill_task)
     if urgent is not None:
         return urgent

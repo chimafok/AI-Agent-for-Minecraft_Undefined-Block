@@ -217,7 +217,24 @@ def main():
                                  blocks=[{"name": "crafting_table", "pos": [1, 64, 0]}]),
                       dict(seed=6)))
 
-    # 7) trapped: two identical failed moves
+    # 7) the only tree has a creeper sitting next to it
+    w7 = make_world(
+        blocks=[{"name": "birch_log", "pos": [6, 64, 0]}],
+        entities=[{"id": 7, "type": "hostile", "name": "creeper",
+                   "pos": [7, 64, 0], "dist": 5.0}],
+    )
+    scenarios.append(("tree+guard", w7, dict(seed=7)))
+
+    # 8) one guarded tree, one safe tree further away -> take the safe one
+    w8 = make_world(
+        blocks=[{"name": "birch_log", "pos": [6, 64, 0]},
+                {"name": "oak_log", "pos": [20, 64, 4]}],
+        entities=[{"id": 8, "type": "hostile", "name": "creeper",
+                   "pos": [7, 64, 0], "dist": 5.0}],
+    )
+    scenarios.append(("tree+safe-tree", w8, dict(seed=8)))
+
+    # 9) trapped: two identical failed moves
     w7 = make_world()
     note(w7, "move_to", {"pos": [9, 64, 0]}, result={"pos": [0, 64, 0]})
     note(w7, "move_to", {"pos": [9, 64, 0]}, result={"pos": [0, 64, 0]})
