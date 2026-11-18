@@ -165,6 +165,17 @@ class StrategyTest(unittest.TestCase):
 
 
 class AdvancementTest(unittest.TestCase):
+    def test_catalogue_matches_rules_table(self):
+        self.assertEqual(len(adv.ADVANCEMENTS), 120)
+        stone = adv.ADVANCEMENTS["minecraft:story/mine_stone"]
+        self.assertEqual(stone["points"], 5)
+        self.assertEqual(stone["difficulty"], 1)
+        self.assertEqual(stone["scored"], "yes")
+
+    def test_root_nodes_are_zero(self):
+        self.assertIn("minecraft:story/root", adv.ROOT_NODES)
+        self.assertNotIn("minecraft:story/root", adv.ADVANCEMENTS)
+
     def test_completed_from_world_accepts_ids_and_objects(self):
         w = {"advancements": ["minecraft:story/root",
                               {"id": "minecraft:story/mine_stone"}]}
@@ -176,31 +187,38 @@ class AdvancementTest(unittest.TestCase):
         self.assertTrue(adv.requirements_met(
             "minecraft:story/mine_stone", {"minecraft:story/root"}))
 
-    def test_next_targets_skips_completed_and_sorts_by_difficulty(self):
-        targets = adv.next_targets({"minecraft:story/root"})
-        self.assertNotIn("minecraft:story/root", targets)
-        self.assertIn("minecraft:story/mine_stone", targets)
-        difficulties = [adv.ADVANCEMENTS[t]["difficulty"] for t in targets]
-        self.assertEqual(difficulties, sorted(difficulties))
+    def test_next_targets_returns_most_valuable_first(self):
+        targets = adv.next_targets({"minecraft:story/root"}, limit=5)
+        points = [adv.ADVANCEMENTS[t]["points"] for t in targets]
+        self.assertEqual(points, sorted(points, reverse=True))
+        for aid in targets:
+            self.assertNotEqual(adv.ADVANCEMENTS[aid]["scored"], "no")
 
-    def test_pending_api_only_excludes_unsupported(self):
-        ids = adv.pending(set(), api_only=True)
-        self.assertNotIn("minecraft:end/kill_dragon", ids)
+    def test_pending_scored_only_excludes_unscored(self):
+        ids = adv.pending(set(), scored_only=True)
+        self.assertTrue(all(adv.ADVANCEMENTS[i]["scored"] != "no" for i in ids))
         self.assertIn("minecraft:story/mine_stone", ids)
+        self.assertNotIn("minecraft:end/kill_dragon", ids)
 
-    def test_score_uses_injected_table(self):
+    def test_score_uses_real_points_and_accepts_override(self):
         ids = ["minecraft:story/mine_stone"]
-        self.assertEqual(adv.score(ids), 0)  # draft table has no confirmed points
-        self.assertEqual(adv.score(ids, {"minecraft:story/mine_stone": 5}), 5)
+        self.assertEqual(adv.score(ids), 5)
+        self.assertEqual(adv.score(ids, {"minecraft:story/mine_stone": 42}), 42)
 
-    def test_rules_metadata_is_marked_unconfirmed(self):
+    def test_unclaimed_points_is_large(self):
+        self.assertGreater(adv.unclaimed_points(set()), 3000)
+        self.assertEqual(adv.unclaimed_points(adv.ADVANCEMENTS), 0)
+
+    def test_rules_metadata_records_grade_table(self):
         meta = adv.rules_metadata()
         self.assertFalse(meta["confirmed"])
         self.assertEqual(meta["rules_version"], adv.RULES_VERSION)
+        self.assertEqual(meta["score_by_difficulty"][5], 100)
 
-    def test_progress_reports_unknown_ids(self):
-        report = adv.progress({"advancements": ["minecraft:story/root", "custom:weird"]})
+    def test_progress_reports_points_and_unknown_ids(self):
+        report = adv.progress({"advancements": ["minecraft:story/mine_stone", "custom:weird"]})
         self.assertEqual(report["completed"], 1)
+        self.assertEqual(report["points"], 5)
         self.assertEqual(report["unknown_ids"], ["custom:weird"])
 
 

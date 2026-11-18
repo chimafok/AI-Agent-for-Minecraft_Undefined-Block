@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -46,6 +47,8 @@ posture {"sneak":true}, wait {"seconds":1}（wait 是本地 harness 操作）。
 
 先考虑健康、饥饿、危险地形、虚空边界、背包容量。遇到失败先看返回 error。
 一个时刻只能执行一个状态改变动作。坐标和实体 id 只能从工具观察取得。
+行动前必须核对 world.inventory.counts：背包里没有的物品不要尝试 place 或 craft，
+缺少材料时先采集或合成；只有观察到的候选才能作为 dig/move_to 的目标。
 若本轮的策略提示已经给出明确的下一步（材料清单、候选坐标），直接执行它，
 不要推翻；只有提示缺失、失败、或出现新危险时才重新规划。
 不能把推测当成已完成进度；不能声称没有观察到的 Advancement 已完成。
@@ -105,10 +108,12 @@ def strategy_hint(observation):
     done = advancements.completed_from_world(world)
     targets = advancements.next_targets(done, limit=3)
     if targets:
-        lines.append("- 可尝试的 Advancement：")
+        lines.append("- 值得尝试的 Advancement（按分值排序）：")
         lines.extend("  " + line for line in advancements.describe_candidates(targets))
     meta = advancements.rules_metadata()
-    lines.append(f"- 计分表版本：{meta['rules_version']}（草案，未确认，不要引用未确认分值）")
+    lines.append(f"- 计分规则：{meta['rules_version']}，难度 1/2/3/4/5 对应 "
+                 f"5/15/30/60/100 分；[conditional] 表示取决于岛屿特征，"
+                 f"标记不计分的条目不要追。")
     return "\n".join(lines)
 
 
@@ -173,7 +178,26 @@ class OpenAIPlanner:
             {"role": "user", "content": json.dumps(observation, ensure_ascii=False)},
         ]
 
-    def decide(self, observation):
+    def decide(self, observation, attempts=3):
+        """Ask the model for one decision, retrying transient format failures.
+
+        A small model occasionally emits prose or a truncated object; that is a
+        transport-level hiccup, not a reason to abort the whole run.
+        """
+        last = None
+        for attempt in range(attempts):
+            try:
+                return self._decide_once(observation)
+            except RuntimeError as exc:
+                last = exc
+                message = str(exc)
+                if "invalid LLM response" not in message and "empty completion" not in message:
+                    raise
+                if attempt + 1 < attempts:
+                    time.sleep(1)
+        raise last
+
+    def _decide_once(self, observation):
         payload = {
             "model": self.model, "temperature": 0.1, "max_tokens": 800,
             "messages": self.build_messages(observation),

@@ -108,7 +108,7 @@ class PromptTest(unittest.TestCase):
         hint = pl.strategy_hint(obs)
         self.assertIn("oak_log", hint)
         self.assertIn("材料计划", hint)
-        self.assertIn("草案", hint)
+        self.assertIn("计分规则", hint)
 
     def test_messages_include_system_hint_and_observation(self):
         planner = pl.OpenAIPlanner("https://example.invalid/v1", "k", "m")
