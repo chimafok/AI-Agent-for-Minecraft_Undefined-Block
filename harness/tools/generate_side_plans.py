@@ -14,6 +14,7 @@ import argparse
 import json
 import os
 import sys
+import time
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -41,11 +42,20 @@ __RECIPES__
 可采集的原料：
 __GATHERED__
 
-规则：
-1. 只输出严格 JSON，形如 {{"minecraft:xxx": {{"items": {{...}}, "action": "..."}}}}
-2. 不确定的成就直接跳过，不要编造不存在的物品
-3. items 里的名字必须是 Minecraft 的物品 id（snake_case）
-4. 不要输出解释文字
+可击杀获得的掉落：
+__KILLS__
+
+规则（务必遵守）：
+1. 只输出严格 JSON，形如 {"minecraft:xxx": {"items": {"物品": 数量}, "action": "动作"}}
+2. items 里的物品必须来自上面三张清单之一，否则跳过该成就
+3. action 只能是 attack / use_item / window/act 之一，或者省略
+4. 成就语义要吻合：
+   - 需要"种植"的 → 用 seeds 类
+   - 需要"交易"的 → 需要村民，跳过
+   - 需要"潜行/躲避"的 → 不能是 attack
+   - 跨维度的（下界/末地）当前打不到，跳过
+5. 不确定就跳过，不要编造
+6. 不要输出解释文字
 """
 
 USER_TEMPLATE = """请为下面这些成就生成快捷路径计划：
@@ -54,7 +64,7 @@ USER_TEMPLATE = """请为下面这些成就生成快捷路径计划：
 """
 
 
-def select_branches(limit):
+def select_branches(limit, offset=0):
     planned = set(tg.ADVANCEMENT_PLANS)
     picked = []
     for aid, meta in adv.ADVANCEMENTS.items():
@@ -66,7 +76,7 @@ def select_branches(limit):
                        "category": meta.get("category")})
     # Cheapest difficulty first: these are the ones worth automating early.
     picked.sort(key=lambda x: (x["points"], x["id"]))
-    return picked[:limit]
+    return picked[offset:offset + limit]
 
 
 def ask_model(branches):
@@ -78,7 +88,10 @@ def ask_model(branches):
     system = (SYSTEM
               .replace("__RECIPES__", json.dumps(recipes, ensure_ascii=False))
               .replace("__GATHERED__", json.dumps(sorted(tg.GATHER_BLOCKS),
-                                                  ensure_ascii=False)))
+                                                  ensure_ascii=False))
+              .replace("__KILLS__", json.dumps(
+                  {name: spec.get("target") for name, spec in tg.KILL_DROPS.items()},
+                  ensure_ascii=False)))
     user = USER_TEMPLATE.format(
         achievements=json.dumps(branches, ensure_ascii=False, indent=1))
     payload = {
@@ -94,9 +107,16 @@ def ask_model(branches):
          "Content-Type": "application/json",
          "User-Agent": "mcagent-harness/1.0"},
         method="POST")
-    with urllib.request.urlopen(request, timeout=120) as response:
-        doc = json.loads(response.read().decode())
-    return doc["choices"][0]["message"].get("content") or ""
+    last = None
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(request, timeout=120) as response:
+                doc = json.loads(response.read().decode())
+            return doc["choices"][0]["message"].get("content") or ""
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last = exc
+            time.sleep(5)
+    raise last
 
 
 def extract_json(text):

@@ -396,6 +396,14 @@ ADVANCEMENT_PLANS = {
     # were wrong (wheat for planting, attack for avoiding vibrations, a table
     # for the crafter achievement), so only verified ones are kept.
     "minecraft:husbandry/tame_an_animal": {"items": {"bone": 1}, "action": "use_item"},
+    # More reviewed candidates.  Of 39 executable proposals from the model only
+    # these four were semantically right; the rest misread the achievement
+    # (four iron ingots for an iron golem, four diamonds for a full kit, wheat
+    # for planting, a bucket for fishing).
+    "minecraft:husbandry/axolotl_in_a_bucket": {"items": {"bucket": 1}, "action": "use_item"},
+    "minecraft:husbandry/tadpole_in_a_bucket": {"items": {"bucket": 1}, "action": "use_item"},
+    "minecraft:husbandry/wax_off": {"items": {"stone_axe": 1}, "action": "use_item"},
+    "minecraft:adventure/lighten_up": {"items": {"torch": 1}, "action": "use_item"},
 }
 
 # Recipes that need the server's furnace window rather than `craft`.
