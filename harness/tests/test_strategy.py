@@ -222,5 +222,118 @@ class AdvancementTest(unittest.TestCase):
         self.assertEqual(report["unknown_ids"], ["custom:weird"])
 
 
+def hostile_entities(*entries):
+    """Build world.entities rows: (name, dist, pos) tuples."""
+    out = []
+    for index, item in enumerate(entries, start=1):
+        name, dist = item[0], item[1]
+        pos = item[2] if len(item) > 2 else [0, 64, 0]
+        out.append({"id": index, "type": "hostile", "name": name,
+                    "dist": dist, "pos": pos})
+    return out
+
+
+class ThreatModelTest(unittest.TestCase):
+    def test_reads_all_entities_not_only_the_nearest(self):
+        w = world()
+        w["entities"] = hostile_entities(("zombie", 12.0), ("skeleton", 20.0),
+                                         ("creeper", 30.0))
+        found = strat.threats(w)
+        self.assertEqual([t["name"] for t in found], ["zombie", "skeleton", "creeper"])
+
+    def test_merges_entities_candidates_and_status(self):
+        w = world(candidates=[{"kind": "entity", "name": "spider", "distance": 9.0,
+                               "risk": 2, "id": 77}])
+        w["entities"] = hostile_entities(("zombie", 4.0))
+        w["status"]["nearest_hostile"] = {"id": 99, "name": "skeleton", "dist": 15.0}
+        names = {t["name"] for t in strat.threats(w)}
+        self.assertEqual(names, {"zombie", "spider", "skeleton"})
+
+    def test_unknown_mob_defaults_to_melee(self):
+        w = world()
+        w["entities"] = hostile_entities(("husk", 3.0))
+        self.assertEqual(strat.threats(w)[0]["class"], "melee")
+
+    def test_creeper_is_lethal_inside_blast_radius(self):
+        w = world()
+        w["entities"] = hostile_entities(("creeper", 8.0))
+        self.assertEqual(strat.threat_level(w), 3)
+
+    def test_creeper_far_away_is_not_lethal(self):
+        w = world()
+        w["entities"] = hostile_entities(("creeper", 25.0))
+        self.assertEqual(strat.threat_level(w), 0)
+
+    def test_ranged_mob_is_dangerous_before_melee_range(self):
+        w = world()
+        w["entities"] = hostile_entities(("skeleton", 12.0))
+        self.assertEqual(strat.threat_level(w), 2)
+
+
+class SurvivalDecisionTest(unittest.TestCase):
+    def test_creeper_triggers_retreat(self):
+        w = world(counts={"wooden_sword": 1})
+        w["entities"] = hostile_entities(("creeper", 6.0, [0, 64, -5]))
+        w["status"]["pos"] = [0, 64, 0]
+        d = strat.decide(w)
+        self.assertEqual(d["action"], "move_to")
+        self.assertIn("creeper", d["reason"])
+
+    def test_skeleton_with_sword_closes_in(self):
+        w = world(counts={"wooden_sword": 1})
+        w["entities"] = hostile_entities(("skeleton", 11.0, [0, 64, 10]))
+        w["status"]["pos"] = [0, 64, 0]
+        d = strat.decide(w)
+        self.assertEqual(d["action"], "move_to")
+        self.assertIn("close in", d["reason"])
+
+    def test_skeleton_unarmed_breaks_line_of_sight(self):
+        w = world()
+        w["entities"] = hostile_entities(("skeleton", 11.0, [0, 64, 10]))
+        w["status"]["pos"] = [0, 64, 0]
+        d = strat.decide(w)
+        self.assertEqual(d["action"], "move_to")
+        self.assertIn("line of sight", d["reason"])
+
+    def test_zombie_with_sword_is_attacked(self):
+        w = world(counts={"stone_sword": 1})
+        w["entities"] = hostile_entities(("zombie", 3.0))
+        d = strat.decide(w)
+        self.assertEqual(d["action"], "attack")
+        self.assertEqual(d["args"]["entity_id"], 1)
+
+    def test_survival_beats_crafting(self):
+        # A ready craft is available, but a creeper outranks it.
+        w = world(counts={"oak_planks": 4, "wooden_sword": 1})
+        w["entities"] = hostile_entities(("creeper", 5.0, [0, 64, -5]))
+        w["status"]["pos"] = [0, 64, 0]
+        d = strat.decide(w)
+        self.assertNotEqual(d["action"], "craft")
+
+    def test_no_threat_means_no_survival_branch(self):
+        self.assertIsNone(strat.survival_decision(world(counts={"oak_planks": 4})))
+
+    def test_describe_lists_threats(self):
+        w = world()
+        w["entities"] = hostile_entities(("zombie", 5.0))
+        info = strat.describe(w)
+        self.assertEqual(info["threats"][0]["name"], "zombie")
+        self.assertGreaterEqual(info["danger"], 1)
+
+
+class DescendTest(unittest.TestCase):
+    def test_returns_decision_above_target_depth(self):
+        w = world()
+        w["status"]["pos"] = [10, 70, 10]
+        d = strat.descend_decision(w, target_y=52)
+        self.assertEqual(d["action"], "dig")
+        self.assertEqual(d["args"]["pos"], [10, 69, 10])
+
+    def test_stops_at_target_depth(self):
+        w = world()
+        w["status"]["pos"] = [10, 51, 10]
+        self.assertIsNone(strat.descend_decision(w, target_y=52))
+
+
 if __name__ == "__main__":
     unittest.main()

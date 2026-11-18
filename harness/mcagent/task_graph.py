@@ -213,9 +213,19 @@ def plan_materials(goal, need=1, counts=None, wood=None):
 
 
 def next_task(counts, completed=(), wood=None):
-    """First milestone on TASK_ROUTE the player has not finished yet."""
+    """First milestone on TASK_ROUTE the player has not finished yet.
+
+    Holding a higher tier tool proves the earlier stations were built, even
+    when the table itself was consumed or left behind.  Without this the plan
+    loops back to "make a crafting table" forever on a bot that already owns a
+    pickaxe and cannot see any wood.
+    """
     counts = counts or {}
     done = set(completed or ())
+    if counts.get("stone_pickaxe") or counts.get("iron_pickaxe"):
+        done |= {"crafting_table", "wooden_pickaxe"}
+    elif counts.get("wooden_pickaxe"):
+        done |= {"crafting_table"}
     for item in TASK_ROUTE:
         if item in done:
             continue

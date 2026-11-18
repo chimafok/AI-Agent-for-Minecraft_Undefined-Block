@@ -91,7 +91,16 @@ def strategy_hint(observation):
     counts = (world.get("inventory") or {}).get("counts") or {}
     info = strategy.describe(world)
     lines = ["# 本轮策略提示（本地确定性计算，非模型推测）"]
-    lines.append(f"- 危险等级：{info['danger']}（0 安全，2 应停止任务）")
+    lines.append(f"- 危险等级：{info['danger']}（0 安全，2 应停止任务，3 立即脱离）")
+    if info.get("threats"):
+        lines.append("- 附近敌对目标（按距离）：")
+        for threat in info["threats"]:
+            lines.append(f"  · {threat['name']}（{threat['class']}）距离 {threat['dist']}")
+        lines.append("  苦力怕应后撤至少 15 格；骷髅远程优先拉近或找掩体；僵尸近战有剑则反击。")
+    if info.get("sword"):
+        lines.append(f"- 当前武器：{info['sword']}")
+    else:
+        lines.append("- 当前没有武器：遇近战怪优先脱离，不要站着对拼。")
     lines.append(f"- 下一里程碑：{info['next_milestone']}")
     plan = tg.plan_next(counts)
     if plan:
