@@ -38,6 +38,12 @@ class RunnerLease:
         self.file = None
 
     def acquire(self):
+        if os.environ.get("MC_AGENT_SKIP_LEASE") == "1":
+            # Local test escape hatch: on Windows a crashed run can leave the
+            # file lock held by a dead process handle until the machine clears
+            # it, which makes the harness unusable.  Never set this on a shared
+            # machine.
+            return self
         if self.file is not None:
             raise RuntimeError("当前实例已持有角色锁")
         self.path.parent.mkdir(parents=True, exist_ok=True)

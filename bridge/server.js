@@ -177,6 +177,51 @@ function itemCounts() {
   return { counts, items, emptySlots: bot.inventory.emptySlotCount() };
 }
 
+// ---- tool selection ------------------------------------------------------
+
+// Without a matching tool most blocks take forever or refuse to break, and the
+// bot would retry the same dig until the run dies.  Equip the best item the
+// inventory has before digging.
+const TOOL_RULES = [
+  { suffix: "_pickaxe", blocks: ["stone", "cobblestone", "andesite", "diorite",
+    "granite", "deepslate", "cobbled_deepslate", "coal_ore", "iron_ore",
+    "copper_ore", "gold_ore", "redstone_ore", "diamond_ore", "lapis_ore",
+    "emerald_ore", "obsidian", "netherrack", "furnace"] },
+  { suffix: "_axe", blocks: ["_log", "_wood", "_planks", "crafting_table",
+    "oak_stairs", "birch_stairs"] },
+  { suffix: "_shovel", blocks: ["dirt", "grass_block", "sand", "gravel",
+    "clay", "snow", "snow_block", "farmland"] },
+  { suffix: "_hoe", blocks: ["_leaves"] },
+];
+
+const TOOL_TIERS = ["wooden", "stone", "iron", "golden", "diamond", "netherite"];
+
+function wantsTool(blockName, kind) {
+  return TOOL_RULES.some((rule) => rule.suffix === kind
+    && rule.blocks.some((b) => blockName === b || blockName.endsWith(b)));
+}
+
+async function equipBestTool(b, block) {
+  if (!block) return null;
+  const carried = b.inventory.items();
+  for (const rule of TOOL_RULES) {
+    if (!wantsTool(block.name, rule.suffix)) continue;
+    const matches = carried.filter((item) => item.name.endsWith(rule.suffix));
+    if (!matches.length) return null;
+    matches.sort((a, c) => TOOL_TIERS.indexOf(a.name.split("_")[0])
+                          - TOOL_TIERS.indexOf(c.name.split("_")[0]));
+    const best = matches[matches.length - 1];
+    if (b.heldItem && b.heldItem.name === best.name) return best;
+    try {
+      await b.equip(best, "hand");
+      return best;
+    } catch (_) {
+      return null;
+    }
+  }
+  return null;
+}
+
 // ---- drop pickup ---------------------------------------------------------
 
 async function collectNearbyDrops(b, budgetMs) {
@@ -311,6 +356,7 @@ const handlers = {
                           { code: "nothing_to_dig" });
     }
     const before = itemCounts().counts;
+    const tool = await equipBestTool(b, block);
     busy = "dig";
     try {
       await b.dig(block, true);
@@ -328,7 +374,7 @@ const handlers = {
     }
     return { dug: block.name, gained,
              inventory: after,
-             tool: b.heldItem ? b.heldItem.name : "hand" };
+             tool: tool ? tool.name : (b.heldItem ? b.heldItem.name : "hand") };
   },
 
   async move_to(args) {
@@ -341,13 +387,21 @@ const handlers = {
         await b.pathfinder.goto(new goals.GoalNear(
           target.position.x, target.position.y, target.position.z, args.range || 2));
       } else {
-        const pos = args.pos || [args.x, args.y, args.z];
-        if (!pos || pos[0] === undefined) {
-          throw Object.assign(new Error("move_to needs pos"), { code: "invalid_target" });
+        // The planner may send {x, z} without y (walk to that column) or a full
+        // pos; a missing y means "keep the current height".
+        let pos = args.pos;
+        if (!pos && args.x !== undefined && args.z !== undefined) {
+          const homeY = b.entity ? b.entity.position.y : 64;
+          pos = [args.x, args.y === undefined ? homeY : args.y, args.z];
         }
+        if (!pos || pos[0] === undefined || pos[2] === undefined) {
+          throw Object.assign(new Error("move_to needs pos or x/z"), { code: "invalid_target" });
+        }
+        const y = pos[1] === undefined || pos[1] === null
+          ? (b.entity ? b.entity.position.y : 64) : pos[1];
         const range = args.range === undefined ? 1 : args.range;
         await b.pathfinder.goto(new goals.GoalNear(
-          Math.floor(pos[0]), Math.floor(pos[1]), Math.floor(pos[2]), Math.max(1, range)));
+          Math.floor(pos[0]), Math.floor(y), Math.floor(pos[2]), Math.max(1, range)));
       }
     } finally { busy = null; }
     return { pos: posArray(b.entity) };
@@ -382,8 +436,23 @@ const handlers = {
     const b = requireBot();
     const item = b.inventory.items().find((it) => it.name === (args.item || "torch"));
     if (!item) throw Object.assign(new Error("not carrying " + args.item), { code: "missing_item" });
-    const pos = args.pos;
-    if (!pos) throw Object.assign(new Error("place needs pos"), { code: "invalid_target" });
+    let pos = args.pos;
+    if (!pos) {
+      // The strategy often omits the cell and lets the game choose; pick the
+      // first reachable spot next to the bot with solid ground under it.
+      const home = b.entity.position;
+      const bx = Math.floor(home.x), by = Math.floor(home.y), bz = Math.floor(home.z);
+      const offsets = [[1, 0], [-1, 0], [0, 1], [0, -1], [0, 0]];
+      for (const [dx, dz] of offsets) {
+        const cell = b.blockAt(new Vec3(bx + dx, by, bz + dz));
+        const ground = b.blockAt(new Vec3(bx + dx, by - 1, bz + dz));
+        if (cell && cell.name === "air" && ground && ground.name !== "air") {
+          pos = [bx + dx, by, bz + dz];
+          break;
+        }
+      }
+      if (!pos) throw Object.assign(new Error("no_support"), { code: "no_support" });
+    }
     const target = b.blockAt(makeVec(pos));
     const base = b.blockAt(makeVec([pos[0], pos[1] - 1, pos[2]]));
     if (!base || base.name === "air") {
@@ -394,8 +463,11 @@ const handlers = {
       await b.equip(item, "hand");
       // Place onto the top face of the supporting block.
       await b.placeBlock(base, new Vec3(0, 1, 0));
+      // The inventory update lands a tick later; without this pause the
+      // caller reads the pre-place stack and thinks nothing was consumed.
+      await new Promise((r) => setTimeout(r, 350));
     } finally { busy = null; }
-    return { placed: item.name, pos };
+    return { placed: item.name, pos, inventory: itemCounts().counts };
   },
 
   async attack(args) {
