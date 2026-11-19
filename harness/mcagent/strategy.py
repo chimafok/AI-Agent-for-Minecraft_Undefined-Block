@@ -1445,10 +1445,10 @@ def pick_step_block(world):
             pos = target.get("pos")
             if not isinstance(pos, list) or len(pos) != 3:
                 continue
-            # Same level only: a block on the floor the bot stands on is a
-            # step away to reach and one jump away to return from.  Anything
-            # below means climbing down into a hole for a single step block.
-            if abs(pos[1] - home[1]) > 1:
+            # Strictly the same level.  The block one below looks close but
+            # means stepping off the floor, which is how the bot kept climbing
+            # down for a single step block.
+            if pos[1] != home[1]:
                 continue
             return target
     return None
