@@ -585,27 +585,37 @@ const handlers = {
     if (!item) {
       throw Object.assign(new Error("no block to stack"), { code: "missing_item" });
     }
-    const p = b.entity.position;
-    const bx = Math.floor(p.x), by = Math.floor(p.y), bz = Math.floor(p.z);
-    const base = b.blockAt(new Vec3(bx, by - 1, bz));
-    if (!base || base.name === "air") {
-      throw Object.assign(new Error("no_support"), { code: "no_support" });
-    }
     busy = "pillar";
+    let placed = false;
     try {
       await b.equip(item, "hand");
-      // Jump, then place the block into the cell we just left: the bot lands
-      // on top of it, one block higher.
-      b.setControlState("jump", true);
-      await new Promise((r) => setTimeout(r, 150));
-      await b.placeBlock(base, new Vec3(0, 1, 0));
-      b.setControlState("jump", false);
-      await new Promise((r) => setTimeout(r, 250));
+      // Placement while airborne is timing sensitive; retry a few takes with
+      // slightly different jump-hold windows before giving up.
+      for (const hold of [120, 180, 240]) {
+        const p = b.entity.position;
+        const bx = Math.floor(p.x), by = Math.floor(p.y), bz = Math.floor(p.z);
+        const base = b.blockAt(new Vec3(bx, by - 1, bz));
+        if (!base || base.name === "air") break;
+        b.setControlState("jump", true);
+        await new Promise((r) => setTimeout(r, hold));
+        try {
+          await b.placeBlock(base, new Vec3(0, 1, 0));
+        } catch (_) { /* try the next timing */ }
+        b.setControlState("jump", false);
+        await new Promise((r) => setTimeout(r, 300));
+        const check = b.blockAt(new Vec3(bx, by, bz));
+        if (check && check.name !== "air") { placed = true; break; }
+      }
     } finally {
       try { b.setControlState("jump", false); } catch (_) {}
       busy = null;
     }
-    return { stacked: item.name, pos: posArray(b.entity),
+    if (!placed) {
+      throw Object.assign(new Error("could not stack a block"), {
+        code: "place_failed",
+      });
+    }
+    return { stacked: item.name, placed, pos: posArray(b.entity),
              inventory: itemCounts().counts };
   },
 
