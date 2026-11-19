@@ -19,6 +19,8 @@ python -B -m mcagent.runner --offline-demo --goal-advancement minecraft:story/mi
 
 工作站由规划器和动作管理器共用证据与 4.5 格距离判断。需要部署时优先寻找有支撑的邻近空位。游戏动作默认向官方 API 传入 `stop_on: ["death"]`。动作被打断时，仍以背包和世界变化核验已产生的效果。受伤、血量和敌对生物是普通观察数据。服务器报告死亡后，Runner 等待重生并根据当前背包重新规划。
 
+当前区块找不到所需材料时，先做逐级扩大的方块查询，再用官方 `move_to` 向尚未到访的相邻区块探索。角色到达后重新查询方块和实体。所有候选方向都走不通时，轨迹记录 `plan_blocked`。
+
 `--max-seconds` 覆盖进服、动作和恢复。日志默认写到 `test/trajectory.jsonl`。每步的 `planning.skill`、`decision`、`execution` 与 `error` 用于定位问题。`play-bot.ps1`、`run_llm.py`、`prep_stone.py` 和 `iron_agent.py` 都调用同一个 Runner。
 
 ## 验收

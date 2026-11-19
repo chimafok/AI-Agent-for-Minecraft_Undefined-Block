@@ -29,6 +29,7 @@ from .state import RunnerLease
 from .runtime_planner import PlanningDeadline, decide_before_deadline
 from .skills.crafting import LOGS
 from .skills.memory import SkillMemory
+from .skills.navigation import chunk_at
 from .skills.workstations import failed_crafting_table
 from .simulation import FakeAPI, StorySimulation
 
@@ -56,13 +57,14 @@ API_TIMEOUT_SECONDS = 150
 LOG_TYPES = {"trace": 1}
 TARGET_FAILURES = {"postcondition_failed", "path_not_found", "stalled", "out_of_reach",
                    "out_of_range", "no_such_entity", "nothing_to_dig", "undiggable", "dig_unconfirmed",
+                   "interrupted",
                    "protected_region"}
 REPLANNABLE_ACTION_ERRORS = TARGET_FAILURES | {
     "ungrounded_target", "invalid_target", "missing_tool", "missing_ingredients", "missing_item",
     "need_crafting_table", "station_changed", "need_furnace", "inventory_full", "unsupported_skill", "unsupported_recipe",
     "no_recipe", "no_window", "no_support", "occupied", "place_failed", "blocked_by_self",
     "not_loaded", "not_hungry", "cannot_use", "need_block_target", "bad_args", "invalid_decision",
-    "interrupted", "target_attempt_exhausted",
+    "exploration_origin_changed", "target_attempt_exhausted",
 }
 BLOCK_SEARCH_MAX_AGE_SECONDS = 30
 AUTH_ERRORS = {"invalid_token", "unauthorized", "http_401"}
@@ -263,6 +265,7 @@ class Runner:
         self._exhausted_targets = {}
         self._failed_skill_routes = {}
         self._failed_crafting_tables = {}
+        self._surveyed_chunks = {}
 
     def record(self, row):
         if row.get("type") == "stop":
@@ -376,6 +379,9 @@ class Runner:
         if pending:
             snapshot["goal_advancement"] = pending
         dimension = status.get("dimension")
+        if valid_position(status.get("pos")):
+            self._surveyed_chunks.setdefault(dimension, set()).add(chunk_at(status["pos"]))
+            snapshot["surveyed_chunks"] = sorted(self._surveyed_chunks[dimension])
         exhausted = [attempt[1:] for attempt in self._exhausted_targets if attempt[0] == dimension]
         exhausted.extend(self._failed_skill_routes.get(self._route_origin(status), ()))
         if exhausted:
@@ -537,6 +543,7 @@ class Runner:
         self._exhausted_targets.clear()
         self._failed_skill_routes.clear()
         self._failed_crafting_tables.clear()
+        self._surveyed_chunks.clear()
         self.consecutive_failures = 0
 
     def _wait_connected(self, reason, deadline):
@@ -691,7 +698,7 @@ class Runner:
             if self.consecutive_failures >= self.max_failures:
                 self.record({"type": "stop", "why": "failure_guard", "step": step})
                 return "failure_guard"
-            signal = self._emergency_signal()
+            signal = self._emergency_signal() if getattr(self.api, "supports_stop_signal", False) else None
             if signal:
                 self._report_emergency_stop(signal, step)
                 return "emergency_stop"
@@ -827,6 +834,8 @@ class Runner:
             })
             if route_origin:
                 self.recent[-1]["route_origin"] = route_origin[1]
+            if name == "find_blocks" and valid_position(snapshot["world"]["status"].get("pos")):
+                self.recent[-1]["survey_chunk"] = chunk_at(snapshot["world"]["status"]["pos"])
             self.recent = self.recent[-8:]
             if exhausted:
                 self.errors[error["code"]] += 1

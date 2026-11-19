@@ -10,6 +10,7 @@ from .api import valid_position
 from .exploration import rank_targets
 from .recovery import spatial_attempt
 from .skills.memory import SkillMemory
+from .skills.navigation import chunk_at, scout_destinations
 from .skills.smelting import smelt
 from .skills.workstations import WORKSTATION_REACH, failed_crafting_table, placement, stations, within_reach
 
@@ -59,6 +60,8 @@ class SkillLibrary:
         pos = snapshot["status"].get("pos")
         self.feet = tuple(map(floor, pos)) if valid_position(pos) else None
         self.recent = observation.get("recent", [])
+        self.surveyed_chunks = {tuple(cell) for cell in observation.get("surveyed_chunks", [])}
+        self.survey_chunk = chunk_at(pos) if self.feet else None
         self.blocked = {(action, tuple(pos), reach)
                         for action, pos, reach in observation.get("exhausted_targets", [])}
         self.blocked.update(spatial_attempt(row) for row in self.recent
@@ -201,11 +204,22 @@ class SkillLibrary:
         if choices:
             return choices[:6]
         attempted = {row["args"].get("radius") for row in self.recent if row.get("action") == "find_blocks"
-                     and row["args"].get("types") == list(types)}
+                     and row["args"].get("types") == list(types)
+                     and tuple(row.get("survey_chunk") or self.survey_chunk or ()) == (self.survey_chunk or ())}
         for radius in SEARCH_RADII:
             if radius not in attempted:
                 return [SkillStep("survey", item, "find_blocks", {"types": list(types), "radius": radius, "limit": 24})]
-        return []
+        return self.scout(item)
+
+    def scout(self, item):
+        pos = self.world["status"].get("pos")
+        if not valid_position(pos):
+            return []
+        destinations = scout_destinations(pos)
+        steps = [SkillStep("scout", item, "move_to", {"x": x, "z": z, "range": 2,
+                                                    "arrive_within": 3, "scout": True})
+                 for x, z in destinations if chunk_at((x, 0, z)) not in self.surveyed_chunks]
+        return [step for step in steps if self.allowed(step)]
 
     def hunt(self, item):
         target = task_graph.KILL_DROPS[item]["target"]
@@ -294,7 +308,9 @@ class CurriculumPlanner:
                     feedback = [{"action": row.get("action"), "error": (row.get("error") or {}).get("code")}
                                 for row in recent[-4:]]
                     options = [{"id": i, "objective": task.objective, "subtask": task.subtask,
-                                "skill": step.skill, "target": step.target, "position": step.args.get("pos"),
+                                "skill": step.skill, "target": step.target,
+                                "position": ([step.args["x"], step.args["z"]] if step.args.get("scout")
+                                             else step.args.get("pos")),
                                 "verified_uses": self.memory.count(step.skill, step.target, step.action)}
                                for i, (task, step) in enumerate(candidates)]
                     index = self.model_client.choose_skill(

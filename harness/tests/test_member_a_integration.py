@@ -39,7 +39,7 @@ class MemberAIntegrationTest(unittest.TestCase):
     def test_candidate_source_resolves_to_local_raw_evidence(self):
         agent = Runner(FakeAPI(), ScriptedPlanner())
         snapshot = agent.observe(1)
-        self.assertEqual(set(snapshot), {'goal','step','world','recent','known_positions'})
+        self.assertEqual(set(snapshot), {'goal','step','world','recent','known_positions','surveyed_chunks'})
         self.assertEqual(snapshot['world']['errors'], {})
         target = snapshot['world']['candidates'][0]
         proof = agent.world['observations'][target['source']['observation_id']]

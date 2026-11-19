@@ -4,6 +4,7 @@ import tempfile
 from pathlib import Path
 from unittest import TestCase
 
+from mcagent.api import MinecraftError
 from mcagent.curriculum import CurriculumPlanner
 from mcagent.perception import normalize_world
 from mcagent.runner import FakeAPI, Runner
@@ -119,7 +120,12 @@ class CurriculumTest(TestCase):
             self.assertEqual(SkillMemory(db).count("collect", "birch_log", "dig"), 1)
 
     def test_exhausted_search_ends_with_an_explicit_blocker(self):
-        api = FakeAPI()
+        class BlockedTerrain(FakeAPI):
+            def act(self, name, args):
+                self.actions.append(name)
+                raise MinecraftError("path_not_found", "No route to the neighboring chunk")
+
+        api = BlockedTerrain()
         api.has_wood = False
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "blocked.jsonl"
@@ -128,7 +134,45 @@ class CurriculumTest(TestCase):
             outcome = runner.run()
             rows = [json.loads(line) for line in path.read_text("utf-8").splitlines()]
         self.assertEqual(outcome, "plan_blocked")
-        self.assertEqual([r["decision"]["args"]["radius"] for r in rows if r["type"] == "trace"],
+        self.assertEqual([r["decision"]["args"]["radius"] for r in rows if r["type"] == "trace"
+                          and r["decision"]["action"] == "find_blocks"],
                          [24, 48, 64])
+        self.assertEqual(api.actions, ["move_to"] * 4)
         self.assertEqual(rows[-1]["why"], "plan_blocked")
-        self.assertEqual(api.actions, [])
+
+    def test_exploration_changes_chunk_and_finds_new_resources(self):
+        class Terrain(FakeAPI):
+            def __init__(self):
+                super().__init__()
+                self.has_wood = False
+                self.pos = [0, 64, 0]
+                self.moves = []
+
+            def observe(self, name, args=None):
+                result = super().observe(name, args)
+                if name == "status":
+                    result["pos"] = self.pos
+                return result
+
+            def act(self, name, args):
+                if name == "move_to":
+                    self.moves.append(args)
+                    if len(self.moves) == 2:
+                        self.pos = [args["x"], 70, args["z"]]
+                        self.wood_pos = [args["x"], 70, args["z"] + 1]
+                        self.has_wood = True
+                    return {"pos": self.pos}
+                return super().act(name, args)
+
+        api = Terrain()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "explore.jsonl"
+            outcome = Runner(api, CurriculumPlanner(goal_item="crafting_table"), max_steps=9,
+                            sleep=lambda _: None, log_file=path).run()
+            rows = [json.loads(line) for line in path.read_text("utf-8").splitlines()]
+        self.assertEqual(outcome, "complete")
+        self.assertEqual(api.moves, [{"x": 24, "z": 8, "range": 2}, {"x": 8, "z": 24, "range": 2}])
+        scout = [row for row in rows if (row.get("planning") or {}).get("skill") == "scout"]
+        self.assertEqual(scout[0]["error"]["code"], "postcondition_failed")
+        self.assertTrue(scout[1]["execution"]["verification"]["verified"])
+        self.assertEqual(api.items["crafting_table"], 1)

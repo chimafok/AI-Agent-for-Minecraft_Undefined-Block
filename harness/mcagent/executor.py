@@ -13,6 +13,7 @@ from .exploration import invalidate_target, rank_targets
 from .perception import normalize_inventory, parse_time, record_observation, utc_now
 from .recovery import sanitize
 from .skills.crafting import prepare_craft
+from .skills.navigation import scout_destinations
 from .skills.survival import check_status, prepare_item_action
 from .task_graph import TOOL_FOR_BLOCK, has_tool
 from .skills.workstations import stations, within_reach
@@ -28,7 +29,7 @@ _ADMIN = {"chat", "connect", "disconnect", "stop"}
 _ARGUMENTS = {
     "craft": {"item", "count", "station_pos"},
     "dig": {"pos", "x", "y", "z", "collect", "timeout", "expected_item"},
-    "move_to": {"pos", "x", "y", "z", "range", "timeout", "entity_id", "arrive_within"},
+    "move_to": {"pos", "x", "y", "z", "range", "timeout", "entity_id", "arrive_within", "scout"},
     "place": {"item", "pos", "x", "y", "z", "timeout"},
     "equip": {"item", "slot"},
     "use_item": {"item"},
@@ -244,11 +245,20 @@ class ActionManager:
 
     def _prepare(self, world, name, args):
         inventory = world["inventory"]
+        scout = args.pop("scout", False) if name == "move_to" else False
         arrive_within = args.pop("arrive_within", None) if name == "move_to" else None
         if arrive_within is not None and (
                 type(arrive_within) not in (int, float) or not math.isfinite(arrive_within)
-                or arrive_within <= 0 or "pos" not in args):
-            raise ValueError("arrive_within 要求 pos 和有限的正数距离")
+                or arrive_within <= 0 or ("pos" not in args and not scout)):
+            raise ValueError("arrive_within 要求目标和有限的正数距离")
+        if scout:
+            pos = world["status"].get("pos")
+            destination = (args.get("x"), args.get("z"))
+            if (scout is not True or arrive_within is None or {"pos", "y", "entity_id"} & args.keys()
+                    or not valid_position(pos) or destination not in scout_destinations(pos)):
+                raise MinecraftError("exploration_origin_changed", "探索目标需由当前所在区块生成")
+            return {"kind": "position", "pos": [destination[0], pos[1], destination[1]],
+                    "horizontal": True, "arrive_within": arrive_within}, None
         positioned_action = name in {"attack", "shoot", "interact"} and any(
             key in args for key in ("pos", "x", "y", "z", "entity_id"))
         target = (self._target(world, name, args) if positioned_action or

@@ -3,7 +3,7 @@ from __future__ import annotations
 import json, math, time
 from dataclasses import dataclass, field
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 # stop_signal is served by the local LAN bridge only.  Remote game servers
@@ -135,6 +135,10 @@ class MinecraftClient:
             raise ValueError("base_url must start with http(s)://")
         if not _number(self.timeout) or self.timeout <= 0:
             raise ValueError('timeout must be finite and positive')
+
+    @property
+    def supports_stop_signal(self):
+        return urlsplit(self.base_url).hostname in {"localhost", "127.0.0.1", "::1"}
 
     def _raw(self, path, data=None, *, method="POST", retries=0):
         started = time.perf_counter()

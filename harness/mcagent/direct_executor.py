@@ -19,13 +19,6 @@ class DirectExecutor:
         return False
 
     @property
-    def emergency(self):
-        return None
-
-    def inspect_safety(self, world, *, interruption=None):
-        """No autonomous emergency handling: the strategy layer owns danger."""
-        return None
-
     def pending_decision(self):
         return None
 
@@ -33,18 +26,9 @@ class DirectExecutor:
         """Nothing is ever left half-executed here, so there is nothing to fix."""
         return {"status": "success", "result": None, "error": None}
 
-    def poll_safety(self, world):
-        """No background safety polling: the strategy layer answers first."""
-        return None
-
-    def complete_survival_recovery(self, world, *args, **kwargs):
-        return None
-
-    def invalidate_life_context(self, *args, **kwargs):
-        """A respawn changes everything; the strategy starts from the new world."""
+    def reset_session(self):
         self.last_result = None
         self.execution_error = None
-        return None
 
     def execute(self, decision, world, deadline=None):
         name = decision.get("action")
