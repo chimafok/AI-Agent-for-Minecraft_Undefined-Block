@@ -85,30 +85,7 @@ def configure_output():
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
 
 
-_AIR_BLOCKS = ("air", "cave_air", "void_air")
-
-# Every action name the pipeline filter accepts: the shared API's ACTIONS plus
-# the local observe/query endpoints and the harness-local wait.
-_RUNNABLE_ACTIONS = {
-    "attack", "chat", "connect", "craft", "dig", "disconnect", "dismount",
-    "drop", "equip", "interact", "move_to", "pillar", "place", "posture",
-    "shoot", "stop", "use_item", "window/act",
-    "wait", "find_blocks", "get_block", "get_entities", "advancements",
-    "inventory", "status", "events", "window/view",
-}
-
-
-_PREFETCH_ENABLED = os.environ.get("MC_AGENT_PREFETCH", "1").strip() in {"1", "true", "yes"}
-
-
-def _block_at_world(world, pos):
-    """Observed block at an integer cell, or None if the cell is unobserved."""
-    for block in (world or {}).get("blocks") or []:
-        bpos = block.get("pos")
-        if isinstance(bpos, list) and len(bpos) == 3 and \
-                [int(v) for v in bpos] == [int(v) for v in pos]:
-            return block
-    return None
+_RESOURCE_PROBE_ENABLED = os.environ.get("MC_AGENT_PREFETCH", "1").strip() in {"1", "true", "yes"}
 
 
 def _planner_world(world, goal_item=None):
@@ -230,20 +207,10 @@ class Runner:
         self.survival_recovery = survival_recovery
         self._survival_actions = 0
         self._planning_inflight = None
-        # Pipelined planning: while an action runs, a background thread asks the
-        # model for the next decision.  The next step consumes it instead of
-        # paying the model round-trip again.
-        self._prefetch = None
-        # Parallel resource probe: while the action/model runs, look up where the
-        # goal's missing materials actually are.
         self._resource_probe = None
         self._resource_hint = None
-        # Steps queued by a multi-step plan, executed without another model call.
+        # 一次模型请求可返回多步计划，逐步执行。
         self._step_queue = []
-        # Three-stage pipeline: predict a batch -> filter it statically -> run it.
-        self._raw_queue = []       # predicted steps, unchecked
-        self._ready_queue = []     # filtered steps, safe to run
-        self._predict_box = None   # in-flight prediction thread
         self.keep_connected, self.session_poll_seconds = keep_connected, session_poll_seconds
         self.session_wait_seconds = session_wait_seconds
         self._next_step = 1
@@ -890,34 +857,6 @@ class Runner:
             return False
         return step - dropped_at <= 10
 
-    def _start_prefetch(self):
-        """Ask the model for the next decision while the action runs."""
-        if not _PREFETCH_ENABLED:
-            return
-        if self._prefetch is not None:
-            return
-        try:
-            snapshot = _planner_world(self.world or {}, self.goal_item)
-        except (TypeError, ValueError):
-            return
-        try:
-            import threading
-            done = threading.Event()
-            box = {"done": done, "decision": None, "error": None}
-
-            def infer():
-                try:
-                    box["decision"] = self.planner.decide(snapshot)
-                except BaseException as exc:  # noqa: BLE001 - reported, not raised
-                    box["error"] = exc
-                finally:
-                    done.set()
-
-            threading.Thread(target=infer, name="mcagent-prefetch", daemon=True).start()
-            self._prefetch = box
-        except Exception:
-            self._prefetch = None
-
     RESOURCE_LOOKUP = {
         "iron_ingot": (("iron_ore", "deepslate_iron_ore"),),
         "iron_pickaxe": (("iron_ore", "deepslate_iron_ore"),),
@@ -931,7 +870,7 @@ class Runner:
 
     def _start_resource_probe(self):
         """Find where the goal's missing materials are, in parallel."""
-        if not _PREFETCH_ENABLED or self._resource_probe is not None:
+        if not _RESOURCE_PROBE_ENABLED or self._resource_probe is not None:
             return
         families = self.RESOURCE_LOOKUP.get(self.goal_item or "")
         if not families:
@@ -975,107 +914,6 @@ class Runner:
             hits.sort(key=lambda h: h.get("distance") or 1e9)
             self._resource_hint = [{k: h[k] for k in ("name", "pos", "distance")}
                                    for h in hits[:5]]
-
-    # ---- three-stage plan pipeline -------------------------------------
-    PIPELINE_BATCH = 8
-
-    def _start_predict(self):
-        """Stage 1: ask the model for a batch of steps.
-
-        The prediction thread runs continuously: as soon as one batch lands the
-        next one starts from the latest observation, without waiting for the
-        filter.  The buffer cap keeps stale plans from piling up.
-        """
-        if not _PREFETCH_ENABLED or self._predict_box is not None:
-            return
-        if len(self._raw_queue) + len(self._ready_queue) > self.PIPELINE_BATCH * 2:
-            return                      # two batches is the cap
-        try:
-            import threading as _threading
-            snapshot = _planner_world(self.world or {}, self.goal_item)
-            done = _threading.Event()
-            box = {"done": done, "decision": None, "error": None}
-
-            def infer():
-                try:
-                    box["decision"] = self.planner.decide(snapshot)
-                except BaseException as exc:  # noqa: BLE001
-                    box["error"] = exc
-                finally:
-                    done.set()
-
-            _threading.Thread(target=infer, name="mcagent-predict",
-                              daemon=True).start()
-            self._predict_box = box
-        except Exception:
-            self._predict_box = None
-
-    def _collect_predict(self):
-        """Move a finished prediction into the raw queue; split steps."""
-        box = self._predict_box
-        if not isinstance(box, dict) or not box["done"].is_set():
-            return
-        self._predict_box = None
-        decision = box.get("decision")
-        if not isinstance(decision, dict):
-            return
-        if decision.get("action") == "batch":
-            steps = list((decision.get("args") or {}).get("steps") or [])
-        else:
-            steps = [decision]
-        self._raw_queue.extend(steps)
-
-    def _filter_raw(self):
-        """Stage 2: keep only steps the executor can actually run."""
-        ready = []
-        for step in self._raw_queue:
-            if not isinstance(step, dict):
-                continue
-            name = step.get("action")
-            args = step.get("args") or {}
-            if not isinstance(name, str):
-                continue
-            if name == "batch":
-                continue
-            if name not in _RUNNABLE_ACTIONS:
-                continue
-            if name in {"move_to", "dig", "place"} and not isinstance(args.get("pos"), (list, str)):
-                if name != "place":
-                    continue
-            # Staleness check: a dig/place target that no longer exists in the
-            # world the batch was built from is dropped rather than replayed.
-            if name in {"dig", "place", "interact", "window/act"}:
-                pos = args.get("pos") or (args.get("target") or {}).get("pos")
-                if isinstance(pos, list) and len(pos) == 3:
-                    live = _block_at_world(self.world or {}, pos)
-                    # Unobserved is as bad as air here: the batch was built from
-                    # an older snapshot and the cell may already be gone.
-                    if live is None or live.get("name") in _AIR_BLOCKS:
-                        continue
-            ready.append(step)
-        self._raw_queue = []
-        if ready:
-            self._ready_queue.extend(ready)
-
-    def _take_prefetch(self, timeout=8.0):
-        """The prefetched decision, waiting briefly for it to finish.
-
-        Model latency (~20s) exceeds action latency (~5s), so dropping an
-        unfinished prefetch meant the loop paid the full round-trip almost every
-        step.  Wait for it instead; the pause is what the prefetch was for.
-        """
-        box = self._prefetch
-        self._prefetch = None
-        if not isinstance(box, dict):
-            return None
-        if not box["done"].wait(timeout):
-            return None
-        if box.get("error") is not None:
-            return None
-        decision = box.get("decision")
-        if not isinstance(decision, dict) or not isinstance(decision.get("action"), str):
-            return None
-        return decision
 
     def _model_executor(self):
         """Pass-through executor used for model (side-quest) decisions."""
@@ -1217,22 +1055,11 @@ class Runner:
                     show_progress("planning", step=step)
                 if hasattr(self.planner, "set_deadline"):
                     self.planner.set_deadline(deadline)
-                self._collect_predict()
-                self._filter_raw()
-                if self._ready_queue:
-                    decision = self._ready_queue.pop(0)
-                    self.record({"type": "pipeline_step", "step": step,
-                                 "action": decision.get("action"),
-                                 "left": len(self._ready_queue)})
-                elif self._step_queue:
+                if self._step_queue:
                     decision = self._step_queue.pop(0)
                     self.record({"type": "queued_step", "step": step,
                                  "action": decision.get("action"),
                                  "left": len(self._step_queue)})
-                elif (prefetched := self._take_prefetch()) is not None:
-                    self.record({"type": "prefetch_used", "step": step,
-                                 "action": prefetched.get("action")})
-                    decision = prefetched
                 elif self._loop_pending and hasattr(self.planner, "force_model"):
                     # The deterministic policy is repeating itself: hand this
                     # one decision to the model instead of waiting for the
@@ -1240,7 +1067,9 @@ class Runner:
                     self._loop_pending = False
                     self.record({"type": "forced_model", "step": step})
                     try:
-                        decision = self.planner.force_model(snapshot)
+                        decision = decide_with_safety(self.planner, snapshot, deadline=deadline,
+                                                      clock=self.clock, check_safety=self._poll_planning_safety,
+                                                      force_model=True)
                     except (RuntimeError, ValueError, KeyError, TimeoutError) as exc:
                         self.record({"type": "forced_model_failed", "step": step,
                                      "error": {"code": type(exc).__name__,
@@ -1356,21 +1185,17 @@ class Runner:
                         decision, self.world, deadline=deadline)
                 else:
                     execution = self.executor.execute(decision, self.world, deadline=deadline)
-            # Start the next decision now, while the result is being handled.
-            self._start_prefetch()
-            self._start_predict()
+            result, error = execution["result"], execution["error"]
             self._start_resource_probe()
-            if execution["status"] != "success" and (self._step_queue or self._ready_queue):
+            if execution["status"] != "success" and self._step_queue:
                 # A queued plan is built on the observation before the failed
                 # step; after a failure the world no longer matches it.
-                dropped = len(self._step_queue) + len(self._ready_queue)
+                dropped = len(self._step_queue)
                 self._step_queue = []
-                self._ready_queue = []
                 self.record({"type": "queue_cleared", "step": step,
                              "dropped": dropped,
                              "cause": (error or {}).get("code") if isinstance(error, dict) else None})
             self.events_seq = max(self.events_seq, self.world.get("events", {}).get("last_seq", 0))
-            result, error = execution["result"], execution["error"]
             if execution["status"] == "success":
                 self.consecutive_failures = 0
                 self.recovery.resolved(decision)

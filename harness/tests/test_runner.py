@@ -12,6 +12,7 @@ from unittest.mock import patch
 from mcagent.api import MinecraftError, TransportError
 from mcagent.executor import Executor
 from mcagent.perception import record_observation
+from mcagent.planner import OpenAIPlanner
 from mcagent.runner import FakeAPI, Runner, ScriptedPlanner, show_progress
 
 
@@ -59,6 +60,27 @@ class RunnerTest(TestCase):
         self.assertTrue(all(row["execution"]["verification"]["verified"] for row in traces))
         self.assertNotIn("observations", traces[0]["observation"]["world"])
         self.assertTrue(runner.world["observations"])
+
+    def test_one_model_request_supplies_both_actions_in_a_batch(self):
+        plan = {"steps": [
+            {"action": "craft", "args": {"item": "oak_planks", "count": 4}},
+            {"action": "craft", "args": {"item": "crafting_table", "count": 1}},
+        ]}
+        response = {"choices": [{"message": {"content": json.dumps(plan)}}]}
+        api = FakeAPI()
+        api.items["oak_log"] = 1
+        planner = OpenAIPlanner("https://example.invalid/v1", "key", "qwen3.6-35b-a3b")
+
+        def reply(*args, **kwargs):
+            return BytesIO(json.dumps(response).encode("utf-8"))
+
+        with patch("mcagent.planner.urlopen", side_effect=reply) as send:
+            outcome, rows, _ = self.run_case(api, planner, max_steps=2)
+
+        self.assertEqual(outcome, "complete")
+        self.assertEqual(api.actions, ["craft", "craft"])
+        send.assert_called_once()
+        self.assertEqual(sum(row["type"] == "queued_step" for row in rows), 1)
 
     def test_wider_search_proof_grounds_movement_in_the_next_round(self):
         class SearchAPI(FakeAPI):

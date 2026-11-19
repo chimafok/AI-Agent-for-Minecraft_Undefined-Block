@@ -126,11 +126,17 @@ class PromptTest(unittest.TestCase):
         # messages[1] must stay raw observation JSON (existing harness contract).
         self.assertEqual(json.loads(messages[1]["content"]), obs)
 
-    def test_thinking_kwarg_only_when_enabled(self):
-        off = pl.OpenAIPlanner("https://example.invalid/v1", "k", "m")
-        on = pl.OpenAIPlanner("https://example.invalid/v1", "k", "m", enable_thinking=True)
-        self.assertFalse(off.enable_thinking)
-        self.assertTrue(on.enable_thinking)
+    def test_qwen_request_uses_explicit_thinking_setting_and_token_limit(self):
+        response = {"choices": [{"message": {"content": '{"action":"wait","args":{"seconds":1}}'}}]}
+        for thinking, limit in ((False, 8192), (True, 16384)):
+            with self.subTest(thinking=thinking):
+                planner = pl.OpenAIPlanner("https://example.invalid/v1", "k", "qwen3.6-35b-a3b",
+                                           enable_thinking=thinking)
+                with patch("mcagent.planner.urlopen", return_value=io.BytesIO(json.dumps(response).encode())) as send:
+                    planner.decide(observation())
+                payload = json.loads(send.call_args.args[0].data)
+                self.assertEqual(payload["max_tokens"], limit)
+                self.assertEqual(payload["chat_template_kwargs"], {"enable_thinking": thinking})
 
 
 class ModelErrorTest(unittest.TestCase):

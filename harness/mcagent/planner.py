@@ -63,9 +63,7 @@ move_to 和 dig 的坐标必须来自 world.candidates 或 known_positions；自
 如果本次思考让你接近输出上限，立刻停止思考并输出这个 JSON，不要写解释。"""
 
 
-# The planner may answer with a short plan instead of one action: executing a
-# few steps while the model thinks about the next batch is the whole point of
-# the pipeline.  Format: {"steps": [{"action": ..., "args": {...}}, ...]}.
+# 一次请求可返回最多四步，执行完后再向模型请求新计划。
 MULTI_STEP_NOTE = ("You may answer with {\"steps\": [{action, args}, ...]} to queue up "
                    "to four actions, or with a single {action, args} object as before.\n\n")
 
@@ -113,7 +111,8 @@ def decode_decision(text):
             parsed, _ = dec.raw_decode(candidate)
         except json.JSONDecodeError:
             continue
-        if isinstance(parsed, dict) and isinstance(parsed.get("action"), str):
+        if isinstance(parsed, dict) and (isinstance(parsed.get("action"), str)
+                                        or (isinstance(parsed.get("steps"), list) and parsed["steps"])):
             doc = parsed
             break
         if doc is None and isinstance(parsed, dict):
@@ -122,17 +121,20 @@ def decode_decision(text):
         raise ValueError("model did not return JSON")
     if not isinstance(doc, dict):
         raise ValueError("model response must be an object")
-    if isinstance(doc.get("steps"), list) and doc["steps"]:
-        steps = []
-        for entry in doc["steps"][:4]:
-            if not isinstance(entry, dict) or not isinstance(entry.get("action"), str):
-                continue
-            steps.append({"reason": str(entry.get("reason", ""))[:200],
-                          "action": entry["action"],
-                          "args": entry.get("args") or {}})
-        if steps:
-            return {"reason": str(doc.get("reason", ""))[:200] or "queued plan",
-                    "action": "batch", "args": {"steps": steps}}
+    args = doc.get("args")
+    entries = args.get("steps") if doc.get("action") == "batch" and isinstance(args, dict) else doc.get("steps")
+    if isinstance(entries, list) and entries:
+        steps = [_decode_action(entry) for entry in entries[:4]]
+        for step in steps:
+            step.pop("observations", None)
+        return {"reason": str(doc.get("reason", ""))[:200] or "queued plan",
+                "action": "batch", "args": {"steps": steps}}
+    return _decode_action(doc)
+
+
+def _decode_action(doc):
+    if not isinstance(doc, dict):
+        raise ValueError("model response must be an object")
     action, args = doc.get("action"), doc.get("args", {})
     if not isinstance(action, str):
         raise ValueError("missing action")
@@ -406,18 +408,13 @@ class OpenAIPlanner:
         raise last
 
     def _decide_once(self, observation):
-        # Thinking models spend most of the budget inside reasoning_content, so
-        # the token ceiling has to be generous or `content` comes back empty.
-        # Reasoning models spend most of a small budget on hidden thinking and
-        # return an empty content, which reads as an invalid response.  Keep a
-        # generous ceiling for both modes.
         max_tokens = 16384 if self.enable_thinking else 8192
         payload = {
             "model": self.model, "temperature": 0.1, "max_tokens": max_tokens,
             "messages": self.build_messages(observation),
         }
-        if self.enable_thinking:
-            payload["chat_template_kwargs"] = {"enable_thinking": True}
+        if self.enable_thinking or self.model.casefold() == "qwen3.6-35b-a3b":
+            payload["chat_template_kwargs"] = {"enable_thinking": self.enable_thinking}
         req = Request(self.endpoint, data=json.dumps(payload, ensure_ascii=False).encode(),
                       headers={"Authorization": "Bearer " + self.api_key,
                                "Content-Type": "application/json",
