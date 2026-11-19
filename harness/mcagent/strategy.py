@@ -1290,10 +1290,14 @@ def gather_decision(world, target):
                 if must_climb:
                     bag = _counts(world)
                     stackable = _placeable_blocks(bag)
-                    if stackable >= 2:
-                        return {"reason": f"stack up toward {block_pos}",
-                                "action": "pillar",
-                                "args": {"item": _stack_material(_counts(world))}}
+                    if stackable >= 1:
+                        if headroom_ok(world):
+                            return {"reason": f"stack up toward {block_pos}",
+                                    "action": "pillar",
+                                    "args": {"item": _stack_material(_counts(world))}}
+                        ceiling = ceiling_dig_decision(world)
+                        if ceiling is not None:
+                            return ceiling
                     stair = stair_up_decision(world, block_pos)
                     if stair is not None:
                         return stair
@@ -1394,16 +1398,54 @@ def _placeable_blocks(counts):
 
 
 def _stack_material(counts):
+    # Spare blocks first: dirt, stone and cobble are worthless compared with
+    # logs, which the crafting chain still needs.
     for name in _STACK_PRIORITY:
         if counts.get(name, 0) > 0:
             return name
     for name, amount in counts.items():
-        if amount > 0 and name.endswith(("_planks", "_log", "_wood")) and name not in _STACK_NEVER:
-            return name
+        if amount <= 0 or name in _STACK_NEVER:
+            continue
+        if name.endswith(("_planks", "_log", "_wood")):
+            continue
+        if name in {"stick", "coal", "charcoal", "raw_iron", "raw_gold"}:
+            continue
+        return name
     for name, amount in counts.items():
-        if amount > 0 and name not in _STACK_NEVER and name not in {"stick", "coal", "charcoal"}:
+        if amount > 0 and name.endswith(("_planks", "_log", "_wood")):
             return name
     return "dirt"
+
+
+AIR_BLOCKS = {"air", "cave_air", "void_air"}
+
+
+def headroom_ok(world):
+    """True when the cell above the bot is open (jumping is possible)."""
+    home = _pos(world)
+    if home is None:
+        return False
+    above = _block_at(world, [float(home[0]), float(home[1] + 1), float(home[2])])
+    if above is None:
+        return True          # unobserved: assume open, the bridge verifies
+    return above.get("name") in AIR_BLOCKS
+
+
+def ceiling_dig_decision(world):
+    """Break the ceiling so a stack can go up.
+
+    Wanting height and having a ceiling are compatible: clear the ceiling
+    instead of giving up on climbing.
+    """
+    home = _pos(world)
+    if home is None:
+        return None
+    above = _block_at(world, [float(home[0]), float(home[1] + 1), float(home[2])])
+    if above is None or above.get("name") in AIR_BLOCKS:
+        return None
+    return {"reason": f"clear the ceiling ({above.get('name')}) before stacking",
+            "action": "dig",
+            "args": {"pos": [int(v) for v in above["pos"]], "collect": True}}
 
 
 def _pillar_ok(world):
@@ -2316,10 +2358,14 @@ def _decide_for(world, objective):
                  and _horizontal_gap(home, c["pos"]) > STACK_MIN_GAP] if path_failed(world) else []
         if above:
             stackable = _placeable_blocks(counts)
-            if stackable >= 2:
-                return {"reason": f"stack up toward {above[0]['pos']}",
-                        "action": "pillar",
-                        "args": {"item": _stack_material(_counts(world))}}
+            if stackable >= 1:
+                if headroom_ok(world):
+                    return {"reason": f"stack up toward {above[0]['pos']}",
+                            "action": "pillar",
+                            "args": {"item": _stack_material(_counts(world))}}
+                ceiling = ceiling_dig_decision(world)
+                if ceiling is not None:
+                    return ceiling
 
     if plan is None or plan.get("blocked"):
         plan = tg.plan_next(counts, completed=completed_stations(world), wood=wood,
