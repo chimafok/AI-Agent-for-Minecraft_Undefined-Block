@@ -81,6 +81,11 @@ for _part in (_os.environ.get("MC_AGENT_ZONE") or "").split(","):
         break
 
 
+# MC_AGENT_MODEL_JUDGE=1 hands every routine judgement to the model planner;
+# the deterministic rules stay as the fast path when it is off (tests, offline).
+_MODEL_JUDGE = _os.environ.get("MC_AGENT_MODEL_JUDGE", "0").strip() in {"1", "true", "yes"}
+
+
 def in_zone(pos):
     """True when pos is inside the configured activity zone (or no zone is set)."""
     if len(_ZONE) != 4 or not isinstance(pos, list) or len(pos) != 3:
@@ -2466,6 +2471,12 @@ def decide(world, *, goal=None, goal_item=None):
     urgent = survival_decision(world, allow_fight=kill_task)
     if urgent is not None:
         return urgent
+
+    # Everything past the safety net is a judgement call, and a call this code
+    # gets hard-coded wrong in every new scene (frozen towers, refused fights,
+    # grinding a number).  With the switch on, the model judges the scene.
+    if _MODEL_JUDGE:
+        raise RuntimeError("routine step belongs to the model judge")
 
     # The last move failed to find a path: we are boxed in, so dig out before
     # trying anything else (a task that needs walking is unreachable).
