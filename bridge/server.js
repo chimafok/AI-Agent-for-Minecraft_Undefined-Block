@@ -1,0 +1,538 @@
+/**
+ * Local HTTP bridge: speaks the mc-api protocol and drives a mineflayer bot.
+ *
+ * Why this exists
+ * ---------------
+ * The harness talks HTTP only.  A single-player world speaks the Minecraft
+ * protocol only.  This process sits in between: open the world to LAN in the
+ * game, start this server, point MC_AGENT_API_URL at it.
+ *
+ *   Minecraft (open to LAN)  <- mineflayer <- this bridge <- harness HTTP
+ *
+ * Endpoint shape matches mc-api:
+ *   success  -> {"ok": true, "result": {...}}
+ *   failure  -> {"ok": false, "error": {"code": "...", "message": "..."}}
+ *   login    -> {"ok": true, "token": "..."} on the top level
+ *
+ * Environment:
+ *   MC_HOST       default 127.0.0.1
+ *   MC_PORT       default 25565 (the port Minecraft prints when opening to LAN)
+ *   MC_USERNAME   default Test_Bot
+ *   MC_VERSION    optional, let mineflayer guess when unset
+ *   BRIDGE_PORT   default 8765
+ */
+"use strict";
+
+const http = require("http");
+const mineflayer = require("mineflayer");
+const { pathfinder, Movements, goals } = require("mineflayer-pathfinder");
+const { Vec3 } = require("vec3");
+
+const CONFIG = {
+  host: process.env.MC_HOST || "127.0.0.1",
+  port: parseInt(process.env.MC_PORT || "25565", 10),
+  username: process.env.MC_USERNAME || "Test_Bot",
+  version: process.env.MC_VERSION || undefined,
+  bridgePort: parseInt(process.env.BRIDGE_PORT || "8765", 10),
+};
+
+let bot = null;
+let connected = false;
+let busy = null;
+// Emergency stop.  Anyone named in ADMIN_STOP_NAMES saying "stop" in public
+// chat halts everything immediately, even mid-path, and the last activity is
+// kept so the harness can report what was interrupted.
+const ADMIN_STOP_NAMES = (process.env.ADMIN_STOP_NAMES || "AlysaC,AlsyaC")
+  .split(",").map((n) => n.trim().toLowerCase()).filter(Boolean);
+let currentActivity = null;
+let stopSignal = null;
+
+function recordActivity(action, args, note) {
+  currentActivity = { action, args: args || {}, note: note || "", at: Date.now() };
+}
+
+function emergencyStop(player, message) {
+  stopSignal = {
+    player,
+    message,
+    at: Date.now(),
+    lastActivity: currentActivity,
+    pos: bot ? posArray(bot.entity) : null,
+    health: bot ? bot.health : null,
+  };
+  pushEvent("emergency_stop", { player, message, lastActivity: currentActivity });
+  if (bot) {
+    try { bot.pathfinder.stop(); } catch (_) {}
+    try { bot.clearControlStates(); } catch (_) {}
+    try { bot.stopDigging(); } catch (_) {}
+    try { bot.closeWindow(bot.currentWindow); } catch (_) {}
+  }
+  console.log("[bridge] EMERGENCY STOP by " + player + " (was: " +
+              JSON.stringify(currentActivity) + ")");
+}
+const events = [];
+let eventSeq = 0;
+const TOKEN = "local-lan-token";
+
+function pushEvent(type, extra) {
+  eventSeq += 1;
+  events.push(Object.assign({ seq: eventSeq, type }, extra || {}));
+  if (events.length > 500) events.splice(0, events.length - 500);
+}
+
+function ok(result) {
+  return { ok: true, result, ms: 0 };
+}
+
+function fail(code, message, details) {
+  const error = { code, message };
+  if (details) error.details = details;
+  return { ok: false, error, ms: 0 };
+}
+
+// ---- bot lifecycle -------------------------------------------------------
+
+function createBot() {
+  return new Promise((resolve, reject) => {
+    const settings = Object.assign({}, CONFIG);
+    delete settings.bridgePort;
+    console.log(`[bridge] connecting ${settings.username} -> ${settings.host}:${settings.port}`);
+    const created = mineflayer.createBot(settings);
+    let settled = false;
+
+    created.once("spawn", () => {
+      connected = true;
+      if (!settled) { settled = true; resolve(created); }
+    });
+    created.once("error", (err) => {
+      console.error("[bridge] error:", err && err.message);
+      if (!settled) { settled = true; reject(err); }
+    });
+    created.once("end", (reason) => {
+      connected = false;
+      pushEvent("disconnect", { reason: String(reason) });
+      if (!settled) { settled = true; reject(new Error("connection ended: " + reason)); }
+    });
+    created.on("kicked", (reason) => {
+      console.error("[bridge] kicked:", reason);
+      pushEvent("kicked", { reason: String(reason) });
+    });
+    created.on("health", () => {
+      pushEvent("health", { health: created.health, food: created.food });
+    });
+    created.on("death", () => {
+      pushEvent("death", { pos: posArray(created) });
+    });
+    created.on("spawn", () => {
+      pushEvent("spawn", { pos: posArray(created) });
+    });
+    created.on("chat", (username, message) => {
+      pushEvent("chat", { player: username, username, message });
+      if (ADMIN_STOP_NAMES.includes(String(username).toLowerCase())
+          && String(message).trim().toLowerCase() === "stop") {
+        emergencyStop(username, message);
+      }
+    });
+    created.on("entityHurt", (entity) => {
+      if (entity === created.entity) pushEvent("hurt", { health: created.health });
+    });
+    created.loadPlugin(pathfinder);
+  });
+}
+
+function posArray(entity) {
+  if (!entity || !entity.position) return [0, 0, 0];
+  return [entity.position.x, entity.position.y, entity.position.z];
+}
+
+function floorPos(entity) {
+  const p = posArray(entity);
+  return [Math.floor(p[0]), Math.floor(p[1]), Math.floor(p[2])];
+}
+
+function requireBot() {
+  if (!bot || !connected) throw Object.assign(new Error("bot not connected"), { code: "not_connected" });
+  return bot;
+}
+
+// ---- world helpers -------------------------------------------------------
+
+function blockName(block) {
+  if (!block) return "air";
+  return block.name || "air";
+}
+
+function makeVec(pos) {
+  return new Vec3(Math.floor(pos[0]), Math.floor(pos[1]), Math.floor(pos[2]));
+}
+
+function itemCounts() {
+  const counts = {};
+  const items = [];
+  if (!bot) return { counts, items, emptySlots: 36 };
+  for (const item of bot.inventory.items()) {
+    counts[item.name] = (counts[item.name] || 0) + item.count;
+    items.push({ name: item.name, count: item.count, slot: item.slot });
+  }
+  return { counts, items, emptySlots: bot.inventory.emptySlotCount() };
+}
+
+// ---- action handlers -----------------------------------------------------
+
+const handlers = {
+  async "auth/login"(args) {
+    if (args && args.username) CONFIG.username = args.username;
+    if (!bot) {
+      bot = await createBot();
+    }
+    bot.pathfinder.setMovements(new Movements(bot));
+    return { token: TOKEN, username: CONFIG.username };
+  },
+
+  async "auth/logout"() {
+    if (bot) { try { bot.quit(); } catch (_) {} bot = null; connected = false; }
+    return { loggedOut: true };
+  },
+
+  async status() {
+    const b = requireBot();
+    return {
+      ready: connected && !busy && b.entity !== null,
+      alive: b.health > 0,
+      health: b.health,
+      food: b.food,
+      pos: posArray(b.entity),
+      dimension: (b.game && b.game.dimension) || "overworld",
+      busy,
+      is_day: (b.time && b.time.day) || true,
+    };
+  },
+
+  async inventory() {
+    const info = itemCounts();
+    return { items: info.items, counts: info.counts, empty_slots: info.emptySlots };
+  },
+
+  async find_blocks(args) {
+    const b = requireBot();
+    const types = Array.isArray(args.types) ? args.types : [];
+    const radius = Math.min(args.radius || 32, 64);
+    const limit = args.limit || 20;
+    const matching = (block) => types.length === 0 || types.includes(block.name);
+    const found = b.findBlocks({ matching, maxDistance: radius, count: limit });
+    const home = posArray(b.entity);
+    const blocks = found.map((p) => {
+      const block = b.blockAt(p);
+      const dx = p.x - home[0], dy = p.y - home[1], dz = p.z - home[2];
+      return {
+        name: blockName(block),
+        pos: [p.x, p.y, p.z],
+        dist: Math.sqrt(dx * dx + dy * dy + dz * dz),
+      };
+    }).sort((a, c) => a.dist - c.dist);
+    return { total: blocks.length, blocks };
+  },
+
+  async get_block(args) {
+    const b = requireBot();
+    const block = b.blockAt(makeVec(args.pos));
+    return { name: blockName(block), pos: args.pos };
+  },
+
+  async get_entities(args) {
+    const b = requireBot();
+    const radius = args.radius || 32;
+    const home = b.entity.position;
+    const entities = [];
+    for (const entity of Object.values(b.entities)) {
+      if (!entity || !entity.position || entity === b.entity) continue;
+      const dist = home.distanceTo(entity.position);
+      if (dist > radius) continue;
+      const hostile = entity.kind === "Hostile mobs";
+      entities.push({
+        id: entity.id,
+        name: entity.name || entity.displayName || "unknown",
+        type: hostile ? "hostile" : "passive",
+        pos: posArray(entity),
+        dist: Math.round(dist * 10) / 10,
+      });
+    }
+    entities.sort((a, c) => a.dist - c.dist);
+    return { entities };
+  },
+
+  async advancements() {
+    const b = requireBot();
+    const list = [];
+    const data = b.advancementProgress || null;
+    if (data) {
+      for (const entry of Object.values(data)) {
+        list.push({ id: entry.id, state: entry.date ? "yes" : "no" });
+      }
+    }
+    return { advancements: list };
+  },
+
+  async events(args) {
+    const since = args.since || 0;
+    return {
+      events: events.filter((e) => e.seq > since),
+      last_seq: eventSeq,
+    };
+  },
+
+  async dig(args) {
+    const b = requireBot();
+    const block = b.blockAt(makeVec(args.pos));
+    if (!block || block.name === "air") {
+      throw Object.assign(new Error(`block at ${JSON.stringify(args.pos)} is air`),
+                          { code: "nothing_to_dig" });
+    }
+    busy = "dig";
+    try {
+      await b.dig(block, true);
+    } finally { busy = null; }
+    const after = itemCounts();
+    return { dug: block.name, gained: after.counts, tool: b.heldItem ? b.heldItem.name : "hand" };
+  },
+
+  async move_to(args) {
+    const b = requireBot();
+    busy = "move_to";
+    try {
+      if (args.entity_id !== undefined) {
+        const target = b.entities[args.entity_id];
+        if (!target) throw Object.assign(new Error("no such entity"), { code: "invalid_target" });
+        await b.pathfinder.goto(new goals.GoalNear(
+          target.position.x, target.position.y, target.position.z, args.range || 2));
+      } else {
+        const pos = args.pos || [args.x, args.y, args.z];
+        if (!pos || pos[0] === undefined) {
+          throw Object.assign(new Error("move_to needs pos"), { code: "invalid_target" });
+        }
+        const range = args.range === undefined ? 1 : args.range;
+        await b.pathfinder.goto(new goals.GoalNear(
+          Math.floor(pos[0]), Math.floor(pos[1]), Math.floor(pos[2]), Math.max(1, range)));
+      }
+    } finally { busy = null; }
+    return { pos: posArray(b.entity) };
+  },
+
+  async craft(args) {
+    const b = requireBot();
+    const item = b.registry.itemsByName[args.item];
+    if (!item) throw Object.assign(new Error("unknown item " + args.item), { code: "invalid_target" });
+    const count = args.count || 1;
+    busy = "craft";
+    try {
+      const table = b.findBlock({ matching: (blk) => blk.name.endsWith("crafting_table"), maxDistance: 4 });
+      if (table) {
+        await b.craft(b.recipesFor(item.id, null, 1, null)[0], count, table);
+      } else {
+        await b.craft(b.recipesFor(item.id, null, 1, null)[0], count, null);
+      }
+    } finally { busy = null; }
+    return { crafted: args.item, gained: count, inventory: itemCounts().counts };
+  },
+
+  async place(args) {
+    const b = requireBot();
+    const item = b.inventory.items().find((it) => it.name === (args.item || "torch"));
+    if (!item) throw Object.assign(new Error("not carrying " + args.item), { code: "missing_item" });
+    const pos = args.pos;
+    if (!pos) throw Object.assign(new Error("place needs pos"), { code: "invalid_target" });
+    const target = b.blockAt(makeVec(pos));
+    const base = b.blockAt(makeVec([pos[0], pos[1] - 1, pos[2]]));
+    if (!base || base.name === "air") {
+      throw Object.assign(new Error("no_support"), { code: "no_support" });
+    }
+    busy = "place";
+    try {
+      await b.equip(item, "hand");
+      // Place onto the top face of the supporting block.
+      await b.placeBlock(base, new Vec3(0, 1, 0));
+    } finally { busy = null; }
+    return { placed: item.name, pos };
+  },
+
+  async attack(args) {
+    const b = requireBot();
+    const target = b.entities[args.entity_id];
+    if (!target) throw Object.assign(new Error("no such entity"), { code: "invalid_target" });
+    busy = "attack";
+    try { await b.attack(target); } finally { busy = null; }
+    return { attacked: target.name, id: args.entity_id };
+  },
+
+  async use_item(args) {
+    const b = requireBot();
+    const item = b.inventory.items().find((it) => it.name === args.item);
+    if (!item) throw Object.assign(new Error("not carrying " + args.item), { code: "missing_item" });
+    await b.equip(item, "hand");
+    await b.activateItem();
+    return { used: args.item };
+  },
+
+  async equip(args) {
+    const b = requireBot();
+    const item = b.inventory.items().find((it) => it.name === args.item);
+    if (!item) throw Object.assign(new Error("not carrying " + args.item), { code: "missing_item" });
+    await b.equip(item, "hand");
+    return { equipped: args.item };
+  },
+
+  async "window/act"(args) {
+    const b = requireBot();
+    const target = args.target || {};
+    const pos = target.pos || args.pos;
+    if (!pos) throw Object.assign(new Error("window/act needs a target pos"),
+                                   { code: "invalid_target" });
+    const block = b.blockAt(makeVec(pos));
+    if (!block || !/furnace/.test(block.name)) {
+      throw Object.assign(new Error("no furnace at " + JSON.stringify(pos)),
+                         { code: "no_station" });
+    }
+    const furnace = await b.openFurnace(block);
+    busy = "smelt";
+    const FUEL = new Set(["coal", "charcoal", "oak_planks", "birch_planks",
+                          "spruce_planks", "jungle_planks", "acacia_planks",
+                          "dark_oak_planks", "oak_log", "birch_log"]);
+    const moved = [];
+    try {
+      for (const op of args.ops || []) {
+        if (op.op === "put") {
+          const stack = b.inventory.items().find((it) => it.name === op.item);
+          if (!stack) {
+            throw Object.assign(new Error("not carrying " + op.item),
+                                { code: "missing_item" });
+          }
+          const count = op.count || 1;
+          if (FUEL.has(op.item)) {
+            await furnace.putFuel(stack.type, null, count);
+          } else {
+            await furnace.putInput(stack.type, null, count);
+          }
+          moved.push({ put: op.item, count });
+        } else if (op.op === "take") {
+          // Give the furnace a moment; the window API needs a tick to update.
+          if (!furnace.outputItem()) {
+            await new Promise((r) => setTimeout(r, 1200));
+          }
+          const out = furnace.outputItem();
+          await furnace.takeOutput();
+          moved.push({ took: out ? out.name : op.item });
+        }
+      }
+    } finally {
+      furnace.close();
+      busy = null;
+    }
+    return { window: "furnace", moved, inventory: itemCounts().counts };
+  },
+
+  async chat(args) {
+    const b = requireBot();
+    const message = String(args.message || "");
+    if (message.startsWith("/")) throw Object.assign(new Error("server commands are forbidden"),
+                                                     { code: "forbidden" });
+    b.chat(message);
+    return { sent: message };
+  },
+
+  async posture(args) {
+    const b = requireBot();
+    if (args.sneak !== undefined) b.setControlState("sneak", !!args.sneak);
+    return { sneak: !!b.getControlState("sneak") };
+  },
+
+  async connect() {
+    if (!bot) bot = await createBot();
+    return { connected: true };
+  },
+
+  async disconnect() {
+    if (bot) { try { bot.quit(); } catch (_) {} bot = null; connected = false; }
+    return { disconnected: true };
+  },
+
+  async stop() {
+    if (bot) { try { bot.clearControlStates(); } catch (_) {} }
+    return { stopped: true };
+  },
+
+  async stop_signal() {
+    const signal = stopSignal;
+    // Reading it does not clear it: the harness decides when to resume.
+    return { stop: signal !== null, signal };
+  },
+
+  async clear_stop() {
+    const had = stopSignal;
+    stopSignal = null;
+    return { cleared: had !== null };
+  },
+
+  async wait(args) {
+    const seconds = Math.min(Math.max(args.seconds || 1, 0), 10);
+    await new Promise((r) => setTimeout(r, seconds * 1000));
+    return { waited: seconds };
+  },
+};
+
+// ---- HTTP server ---------------------------------------------------------
+
+function readBody(req) {
+  return new Promise((resolve) => {
+    let raw = "";
+    req.on("data", (chunk) => { raw += chunk; });
+    req.on("end", () => {
+      if (!raw) return resolve({});
+      try { resolve(JSON.parse(raw)); } catch (_) { resolve({}); }
+    });
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://${req.headers.host}`);
+  const path = url.pathname.replace(/^\/api\/v1\/?/, "").replace(/\/$/, "");
+  const method = req.method || "GET";
+
+  res.setHeader("Content-Type", "application/json");
+  const send = (status, payload) => {
+    res.statusCode = status;
+    res.end(JSON.stringify(payload));
+  };
+
+  try {
+    const args = Object.assign({}, Object.fromEntries(url.searchParams), await readBody(req));
+    const handler = handlers[path];
+    if (!handler) return send(404, fail("unknown_endpoint", `no handler for ${path}`));
+
+    if (path !== "auth/login" && path !== "auth/logout") {
+      const header = req.headers["authorization"] || "";
+      if (!header.startsWith("Bearer ")) return send(401, fail("unauthorized", "missing token"));
+    }
+
+    recordActivity(path, args);
+    const result = await handler(args);
+    // auth/login answers with the token on the top level, everything else
+    // nests its payload under result, exactly like mc-api.
+    if (path === "auth/login") return send(200, { ok: true, token: result.token, result });
+    return send(200, ok(result));
+  } catch (error) {
+    const code = (error && error.code) || "bridge_error";
+    const message = (error && error.message) || String(error);
+    send(500, fail(code, message));
+  }
+});
+
+server.listen(CONFIG.bridgePort, () => {
+  console.log(`[bridge] listening on http://127.0.0.1:${CONFIG.bridgePort}/api/v1`);
+  console.log("[bridge] open your world to LAN first, then set MC_PORT to the shown port");
+});
+
+process.on("SIGINT", () => {
+  console.log("[bridge] shutting down");
+  if (bot) { try { bot.quit(); } catch (_) {} }
+  process.exit(0);
+});

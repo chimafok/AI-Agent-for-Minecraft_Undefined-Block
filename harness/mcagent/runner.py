@@ -603,6 +603,37 @@ class Runner:
                                                    clock=self.clock)
         return self._direct_executor
 
+    def _emergency_signal(self):
+        """The bridge's emergency-stop latch, if this API exposes one.
+
+        Remote game servers do not have the endpoint; a missing or failing
+        query simply means "no stop requested" so the loop keeps working
+        against them.
+        """
+        try:
+            result = self.api.observe("stop_signal")
+        except Exception:
+            return None
+        if isinstance(result, dict) and result.get("stop"):
+            return result.get("signal") or {}
+        return None
+
+    def _report_emergency_stop(self, signal, step):
+        last = (signal or {}).get("lastActivity") or {}
+        player = (signal or {}).get("player")
+        message = (signal or {}).get("message")
+        print("")
+        print("=" * 62)
+        print(f"  紧急停止：{player} 在公屏发了「{message}」")
+        print(f"  停在第 {step} 步")
+        print(f"  刚才在做：{last.get('action')}({last.get('args')})")
+        print(f"  位置：{(signal or {}).get('pos')}  血量：{(signal or {}).get('health')}")
+        print("=" * 62)
+        print("")
+        self.record({"type": "emergency_stop", "why": "admin_stop",
+                     "player": player, "message": message,
+                     "last_action": last, "step": step})
+
     def _run(self, *, deadline):
         for step in range(self._next_step, self.max_steps + 1):
             self._next_step = step + 1
@@ -615,6 +646,10 @@ class Runner:
             if self.consecutive_failures >= self.max_failures:
                 self.record({"type": "stop", "why": "failure_guard", "step": step})
                 return "failure_guard"
+            signal = self._emergency_signal()
+            if signal:
+                self._report_emergency_stop(signal, step)
+                return "emergency_stop"
             try:
                 emergency = None
                 if self._planning_inflight is not None:

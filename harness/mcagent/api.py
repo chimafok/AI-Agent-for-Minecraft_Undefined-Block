@@ -6,7 +6,10 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-OBSERVE = {"status", "inventory", "events"}
+# stop_signal is served by the local LAN bridge only.  Remote game servers
+# return 404 for it; the runner treats any failure as "no stop requested", so
+# adding it here cannot break the hosted endpoint.
+OBSERVE = {"status", "inventory", "events", "stop_signal"}
 QUERY_POST = {"find_blocks", "get_block", "get_entities", "advancements", "window/view"}
 ACTIONS = {"move_to", "dig", "place", "interact", "use_item", "attack",
            "shoot", "craft", "window/act", "equip", "posture",

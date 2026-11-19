@@ -1,4 +1,4 @@
-# Local environment variables and credentials
+﻿# Local environment variables and credentials
 .env
 .env.*
 !.env.example
@@ -62,3 +62,7 @@ Desktop.ini
 *.swp
 *.swo
 *~
+
+# local LAN bridge dependencies
+bridge/node_modules/
+bridge/candidates*.json
