@@ -22,7 +22,6 @@ from urllib.request import Request, urlopen
 from . import advancements, escape, strategy
 from . import task_graph as tg
 from .api import validate_action
-from .perception import utc_now
 
 SYSTEM = """你是 Minecraft Java 1.21.11 自主 Agent 的决策模块。目标由用户提供。
 仅通过赛事公开 API 观察世界；禁止地图透视、服务器命令、人工代打或猜测坐标。
@@ -42,8 +41,7 @@ get_block {"pos":[x,y,z]}, get_entities {"radius":24}, advancements {"status":"c
 events {}, window/view {"target":{"pos":[x,y,z]}}。
 动作：move_to {"pos":[x,y,z],"range":2}, dig {"pos":[x,y,z],"collect":true},
 craft {"item":"crafting_table","count":1}, place {"item":"crafting_table"},
-interact {"pos":[x,y,z],"item":"bucket"} 或 {"entity_id":123,"item":"wheat"}，
-use_item {"item":"bread"}, equip {"item":"wooden_pickaxe","slot":"hand"},
+interact {"pos":[x,y,z]}, use_item {"item":"bread"}, equip {"item":"wooden_pickaxe","slot":"hand"},
 window/act {"target":{"pos":[x,y,z]},"ops":[{"op":"take","from":"output","count":1}]},
 attack {"entity_id":123}, shoot {"entity_id":123,"weapon":"bow"},
 posture {"sneak":true}, wait {"seconds":1}（wait 是本地 harness 操作）。
@@ -154,11 +152,10 @@ class StrategyPlanner:
     around the bot and digs the face that actually opens the trap.
     """
 
-    def __init__(self, goal=None, api=None, goal_item=None, goal_count=1):
+    def __init__(self, goal=None, api=None, goal_item=None):
         self.goal = goal
         self.api = api
         self.goal_item = goal_item
-        self.goal_count = goal_count
 
     def decide(self, observation):
         # `recent` and `known_positions` live at the top of the observation,
@@ -175,25 +172,28 @@ class StrategyPlanner:
         world.setdefault("step", (observation or {}).get("step"))
         trapped = (strategy._last_error_code(world) in strategy.TRAPPED_CODES
                    or strategy._stuck_moves(world))
-        if trapped and self.api is not None:
+        # Let the strategy answer first: its trap handling digs toward the
+        # current goal, which is what "stuck" should resolve to.  The blind
+        # rescue probe (any direction) is only a last resort -- running it
+        # first is how the bot ended up digging away from its target.
+        decision = strategy.decide(world, goal=self.goal,
+                                   goal_item=self.goal_item)
+        if decision is None and trapped and self.api is not None:
             decision, diagnosis = escape.rescue_decision(self.api, strategy._pos(world))
             if decision is not None:
                 decision = dict(decision)
                 decision["reason"] = "[rescue] " + str(decision.get("reason", ""))
                 self.last_diagnosis = diagnosis
-                decision = self._attach_evidence(decision, world)
+                decision = self._attach_evidence(decision)
                 return decode_decision(json.dumps(decision, ensure_ascii=False))
-        decision = strategy.decide(world, goal=self.goal,
-                                   goal_item=self.goal_item, goal_count=self.goal_count,
-                                   goal_advancement=(observation or {}).get("goal_advancement"))
         if decision is None:
             raise RuntimeError("strategy has no deterministic answer for this step")
         decision = dict(decision)
         decision["reason"] = "[strategy] " + str(decision.get("reason", ""))
-        decision = self._attach_evidence(decision, world)
+        decision = self._attach_evidence(decision)
         return decode_decision(json.dumps(decision, ensure_ascii=False))
 
-    def _attach_evidence(self, decision, world):
+    def _attach_evidence(self, decision):
         """Ask member A to LOOK at the cell, then hand the observation back.
 
         The strategy computes cells (underfoot, overhead, a step sideways) that
@@ -222,8 +222,8 @@ class StrategyPlanner:
         if not isinstance(result, dict):
             return decision
         decision.setdefault("observations", []).append(
-            {"endpoint": "get_block", "args": {"pos": cell}, "result": result,
-             "observed_at": utc_now(), "dimension": (world.get("status") or {}).get("dimension")})
+            {"endpoint": "get_block", "args": {"pos": cell},
+             "result": result})
         return decision
 
 
@@ -274,13 +274,10 @@ class OpenAIPlanner:
         Keeping ``messages[1]`` as pure observation JSON preserves the contract the
         existing harness tests assert on.
         """
-        world = {key: value for key, value in (observation.get("world") or {}).items()
-                 if key not in {"ledger", "observations"}}
-        model_observation = {**observation, "world": world}
-        hint = strategy_hint(model_observation)
+        hint = strategy_hint(observation)
         return [
             {"role": "system", "content": SYSTEM + "\n\n" + hint},
-            {"role": "user", "content": json.dumps(model_observation, ensure_ascii=False)},
+            {"role": "user", "content": json.dumps(observation, ensure_ascii=False)},
         ]
 
     def decide(self, observation, attempts=3):

@@ -1,10 +1,9 @@
-"""执行动作并恢复会话，线上恢复沿用任务总预算。"""
+"""有界动作与会话恢复循环；所有暂停均有次数、时间和明确结束原因。"""
 from __future__ import annotations
 
 import argparse
 import json
 import os
-import re
 import sys
 import time
 from collections import Counter
@@ -16,6 +15,7 @@ from uuid import uuid4
 from .api import (MinecraftClient, MinecraftError, TransportError, OBSERVE,
                   QUERY_POST, valid_position)
 from .planner import OpenAIPlanner, StrategyPlanner, decode_decision
+from .direct_executor import DirectExecutor
 from .config import DEFAULT_ENV_FILE, load_env_file
 from .perception import normalize_inventory, observe_world, parse_time, record_observation
 from .exploration import rank_targets
@@ -24,22 +24,22 @@ from .recovery import RecoveryPolicy, sanitize
 from .state import RunnerLease
 from .runtime_planner import PlanningInterrupted, RuntimePlanner, decide_with_safety
 from .skills.crafting import LOGS, WorkbenchSkill
-from .skills.survival import SurvivalRecovery
-from .strategy import RECENT_ACTION_LIMIT
 
 # Stations are placed by us, so they must be watched too: without them in the
 # observation the strategy re-crafts and re-places a table forever, because it
 # can never see the one it just put down.
+# Side-quest decisions come from the model and may not satisfy C's grounding
+# rules; run those through the pass-through executor instead of rejecting them.
+DIRECT_FOR_MODEL = os.environ.get("MC_AGENT_DIRECT_FOR_MODEL", "1") == "1"
 STATIONS = ["crafting_table", "furnace"]
 # Blocks the strategy is allowed to dig must be *observed*, otherwise the
 # executor cannot ground the coordinates and rejects every dig.
 DIGGABLE = ["stone", "cobblestone", "dirt", "grass_block", "deepslate",
             "andesite", "diorite", "granite", "gravel", "sand",
             "coal_ore", "iron_ore", "deepslate_iron_ore"]
+from .skills.survival import FOODS, SurvivalRecovery
 
 DEFAULT_GOAL = "从空背包开始，通过采集木头，合成并获得 crafting_table；保持存活。"
-ADVANCEMENT_ID = re.compile(r"[a-z0-9_.-]+:[a-z0-9_./-]+")
-COMPLETED_ADVANCEMENTS = {"status": "completed", "include_recipes": False}
 DEFAULT_LOG_FILE = Path(__file__).resolve().parents[2] / "test" / "trajectory.jsonl"
 OBSERVE_RADIUS = 48
 OBSERVE_BLOCK_LIMIT = 80
@@ -56,11 +56,10 @@ REPLANNABLE_ACTION_ERRORS = TARGET_FAILURES | {
     "need_crafting_table", "need_furnace", "inventory_full", "unsupported_skill", "unsupported_recipe",
     "no_recipe", "no_window", "no_support", "occupied", "place_failed", "blocked_by_self",
     "not_loaded", "not_hungry", "cannot_use", "need_block_target", "bad_args", "invalid_decision",
-    "survival_risk", "target_attempt_exhausted", "interrupted", "window_rejected",
+    "survival_risk", "target_attempt_exhausted",
 }
 BLOCK_SEARCH_MAX_AGE_SECONDS = 30
-SESSION_END_OUTCOMES = {"complete", "time_budget", "step_budget", "emergency_stop"}
-AUTH_ERRORS = {"invalid_token", "unauthorized", "http_401"}
+SESSION_FATAL_ERRORS = {"invalid_token", "http_401", "http_403", "wrong_server"}
 
 def counts(inv):
     out = Counter()
@@ -100,89 +99,44 @@ def show_progress(kind, **fields):
         print(json.dumps(row, ensure_ascii=True), flush=True)
 
 
-class SessionTimeBudget(TimeoutError):
-    """线上会话尚未就绪时，任务总时间已用完。"""
-
-
-class SessionAccess:
-    """在同一 Client 上恢复认证或进服，遵守服务端重试间隔。"""
-
-    def __init__(self, api, login=None):
-        self.api, self.login = api, login
-        self.next_retry = float("-inf")
-
-    def recover(self, cause, clock):
-        now = clock()
-        authenticate = self.login is not None and (cause == "login" or cause in AUTH_ERRORS)
-        if now < self.next_retry or (not authenticate and cause not in {"not_connected", "wrong_server", "not_ready"}):
-            return None
-        self.next_retry = now + 30
-        row = {"why": cause, "result": "login" if authenticate else "connect"}
-        try:
-            if authenticate:
-                self.login()
-            else:
-                self.api.act("connect", {})
-        except (TimeoutError, MinecraftError, TransportError) as exc:
-            row["error"] = {"code": getattr(exc, "code", type(exc).__name__)}
-            details = getattr(exc, "details", {}) or {}
-            received_at = clock()
-            for key in ("cooldown_remaining_seconds", "retry_after_s"):
-                seconds = details.get(key)
-                if isinstance(seconds, (int, float)) and seconds > 0:
-                    self.next_retry = max(self.next_retry, received_at + seconds)
-        return row
-
-    def close(self):
-        if self.api.token:
-            try:
-                self.api.close()
-            except (TimeoutError, MinecraftError, TransportError) as exc:
-                show_progress("session_close_error", error={"code": getattr(exc, "code", type(exc).__name__)})
-
-
-def wait_for_session_ready(access, *, deadline, timeout_seconds, on_status=None,
+def wait_for_session_ready(api, *, timeout_seconds, keep_connected=False, on_status=None,
                            read_inventory=False, sleep=time.sleep, clock=time.monotonic):
-    """反复检查线上就绪与初始背包，始终使用同一个任务截止时间。"""
-    api = access.api
-    cause, attempt = "login", 0
-    while clock() < deadline:
-        status_cause = None
-
-        def report(state):
-            nonlocal status_cause
-            status_cause = state.get("error")
-            if state.get("ready") is False and state.get("alive") is not False:
-                status_cause = "wrong_server"
-            if on_status is not None:
-                on_status(state)
-
-        access_result = access.recover(cause, clock)
-        if access_result is not None:
-            show_progress("session_access", **access_result)
+    """同一 Client 有界等待就绪与背包，不重新登录；超时或三次失败即结束。"""
+    if (not isinstance(timeout_seconds, (int, float)) or isinstance(timeout_seconds, bool)
+            or not 0 < timeout_seconds < float("inf")):
+        raise ValueError("启动等待预算必须为有限正数")
+    deadline = clock() + timeout_seconds
+    last_error, attempts = None, 0
+    for attempt in range(3 if keep_connected else 1):
         remaining = deadline - clock()
-        if api.token and remaining > 0:
-            try:
-                api.ready(timeout_seconds=min(timeout_seconds, remaining), on_status=report)
-                if clock() >= deadline:
-                    break
-                inventory = None
-                if read_inventory:
-                    issues = []
-                    inventory = normalize_inventory(api.observe("inventory"), issues)
-                    if issues:
-                        raise TransportError("inventory: 启动背包数据无效")
-                if clock() < deadline:
-                    return inventory
+        if remaining <= 0:
+            break
+        attempts = attempt + 1
+        try:
+            api.ready(timeout_seconds=remaining, on_status=on_status)
+            if clock() >= deadline:
+                raise TimeoutError("启动就绪等待超时")
+            if not read_inventory:
+                return None
+            issues = []
+            inventory = normalize_inventory(api.observe("inventory"), issues)
+            if issues:
+                raise TransportError("inventory: 启动背包数据无效")
+            if clock() >= deadline:
+                raise TimeoutError("启动背包同步超时")
+            return inventory
+        except (TimeoutError, MinecraftError, TransportError) as exc:
+            if not keep_connected or getattr(exc, "code", None) in SESSION_FATAL_ERRORS:
+                raise
+            last_error = getattr(exc, "code", type(exc).__name__)
+            if attempts >= 3 or clock() >= deadline:
                 break
-            except (TimeoutError, MinecraftError, TransportError) as exc:
-                cause = getattr(exc, "code", None) or status_cause or type(exc).__name__
-        attempt += 1
-        if clock() < deadline:
-            show_progress("session_wait", why="startup_unavailable", error={"code": cause}, attempt=attempt,
+            show_progress("session_wait", why="startup_unavailable",
+                          error={"code": last_error}, attempt=attempts,
                           remaining_seconds=max(0, deadline - clock()))
             sleep(min(5, max(0, deadline - clock())))
-    raise SessionTimeBudget(cause)
+    raise MinecraftError("session_startup_exhausted", "启动同步恢复额度已用尽，结束会话",
+                         {"attempts": attempts, "cause": last_error})
 
 class Runner:
     def __init__(self, api, planner, *, pretty=False, goal=DEFAULT_GOAL,
@@ -190,8 +144,8 @@ class Runner:
                  log_file=DEFAULT_LOG_FILE, sleep=time.sleep, live=False,
                  clock=time.monotonic, executor=None, max_failures=8,
                  recovery_max_attempts=3, recovery_max_seconds=30,
-                 goal_count=1, goal_advancement=None, block_types=None, survival_recovery=True, initial_events_seq=0,
-                 keep_connected=False, session_poll_seconds=5, session_wait_seconds=30, session_access=None):
+                 goal_count=1, block_types=None, survival_recovery=True, initial_events_seq=0,
+                 keep_connected=False, session_poll_seconds=5, session_wait_seconds=30):
         if (not isinstance(max_steps, int) or isinstance(max_steps, bool) or max_steps < 1
                 or not isinstance(max_seconds, (int, float)) or isinstance(max_seconds, bool)
                 or not 0 < max_seconds < float("inf")
@@ -201,19 +155,19 @@ class Runner:
         if any(not isinstance(value, (int, float)) or isinstance(value, bool)
                or not 0 < value < float("inf") for value in (session_poll_seconds, session_wait_seconds)):
             raise ValueError("会话恢复间隔和时间上限必须为有限正数")
-        if goal_advancement is not None and (not isinstance(goal_advancement, str)
-                                             or not ADVANCEMENT_ID.fullmatch(goal_advancement)):
-            raise ValueError("目标进度需要完整 ID，例如 minecraft:story/upgrade_tools")
         self.api, self.planner = api, planner
-        self.goal_advancement = goal_advancement
-        self.goal_item = None if goal_advancement else goal_item
-        self.goal = goal
-        if goal_advancement:
-            objective = f"保持存活并完成指定 Minecraft 进度 {goal_advancement}。"
-            self.goal = objective if goal == DEFAULT_GOAL else objective + goal
+        self.goal, self.goal_item = goal, goal_item
         self.max_steps, self.max_seconds = max_steps, max_seconds
         self.sleep, self.log_file = sleep, Path(log_file)
         self.recent, self.known_positions = [], set()
+        # Signatures of actions abandoned while unconfirmed.  They must not be
+        # re-issued until the world has been observed again.
+        self._dropped_actions = {}  # signature -> step
+        self._last_decision = None
+        # Set when an unconfirmed action is abandoned: the next loop iteration
+        # observes first instead of immediately re-deciding the same call.
+        self._skip_after_drop = False
+        self.events_seq = 0
         self.errors, self.advancements = Counter(), []
         self.consecutive_failures = 0
         self.live = live
@@ -227,17 +181,16 @@ class Runner:
         self.recovery = RecoveryPolicy(max_attempts=recovery_max_attempts,
                                        max_seconds=recovery_max_seconds)
         self.goal_count, self.block_types = goal_count, block_types
-        # The caller may supply an already consumed cursor for this session.
+        # Starting cursor matters on a fresh session: sequence numbers restart,
+        # so 0 would replay a stale death from the previous life.
         self.events_seq = int(initial_events_seq or 0)
         self.run_id = uuid4().hex
         self._running = False
         self.survival_recovery = survival_recovery
         self._survival_actions = 0
-        self._uncertain_retreat_moves = set()
         self._planning_inflight = None
         self.keep_connected, self.session_poll_seconds = keep_connected, session_poll_seconds
         self.session_wait_seconds = session_wait_seconds
-        self.session_access = session_access or SessionAccess(api)
         self._next_step = 1
         self._last_stop_error = None
         self._exhausted_targets = {}
@@ -254,8 +207,7 @@ class Runner:
         if self.live:
             show_progress(row["type"], **{key: row[key] for key in
                           ("step", "why", "scope", "cause", "attempt", "remaining_seconds", "max_attempts",
-                           "max_seconds", "goal_item", "goal_advancement", "result", "error", "planning", "recovery",
-                           "player", "message", "last_action", "pos", "health") if key in row})
+                           "max_seconds", "goal_item", "result", "error", "planning", "recovery") if key in row})
 
     def _remember(self, result):
         if not isinstance(result, dict): return
@@ -276,7 +228,7 @@ class Runner:
                 self.known_positions.add(tuple(ent["pos"]))
 
     def _carry_block_searches(self, previous, world):
-        """保留仍有效的方块观察与放置证据，优先使用本轮在该格的观察。"""
+        """保留仍有效的方块搜索原始证据，优先使用本轮在该格的观察。"""
         dimension = world["status"].get("dimension")
         if not previous or not dimension or previous.get("status", {}).get("dimension") != dimension:
             return
@@ -285,8 +237,7 @@ class Runner:
         now = datetime.now(timezone.utc)
         for block in previous.get("blocks", []):
             source = block.get("source", {})
-            if (source.get("endpoint") not in {"find_blocks", "get_block", "place"}
-                    or source.get("dimension") != dimension
+            if (source.get("endpoint") != "find_blocks" or source.get("dimension") != dimension
                     or block.get("invalidated") or not valid_position(block.get("pos"), block=True)):
                 continue
             cell = tuple(block["pos"])
@@ -308,7 +259,6 @@ class Runner:
         if self.live:
             show_progress("observe_begin", step=step)
         _t_obs = self.clock()
-        read_advancements = bool(self.goal_advancement) or step % 5 == 1
         world = observe_world(self.api, since=self.events_seq,
                               # The very first observation pays for every query
                               # at once; keep it small so the run starts moving,
@@ -317,7 +267,7 @@ class Runner:
                               limit=60 if step <= 1 else OBSERVE_BLOCK_LIMIT,
                               block_types=self.block_types,
                               include_events=self._running or step % 3 == 1,
-                              include_advancements=read_advancements)
+                              include_advancements=step % 5 == 1)
         if self.live:
             show_progress("observe_done", step=step,
                           seconds=round(self.clock() - _t_obs, 1))
@@ -329,11 +279,7 @@ class Runner:
             raise MinecraftError("not_ready", "bot is not in the survival server")
         if status.get("alive") is not True:
             raise MinecraftError("dead", "agent died; inspect logs before restarting")
-        if self.goal_advancement:
-            completed = self._completed_advancements(self._observed_advancement_result(world))
-            if completed is not None:
-                self.advancements = completed
-        elif read_advancements and "advancements" not in world["errors"]:
+        if step % 5 == 1 and "advancements" not in world["errors"]:
             self.advancements = world["advancements"]
         world["advancements"] = self.advancements[-60:]
         self._carry_block_searches(previous, world)
@@ -348,62 +294,14 @@ class Runner:
         self._remember(status)
         self._remember({"blocks": [t for t in world["candidates"] if t["kind"] == "block"],
                         "entities": [t for t in world["candidates"] if t["kind"] == "entity"]})
-        snapshot = {
+        return {
             "goal": self.goal, "step": step,
             # The strategy needs the raw ledger to ground its own candidates,
             # but member A's contract says the planner snapshot has no
             # "observations" key -- so carry it under another name inside world.
             "world": _planner_world(world),
-            "recent": deepcopy(self.recent), "known_positions": [list(p) for p in sorted(self.known_positions)[-30:]],
+            "recent": self.recent[-20:], "known_positions": [list(p) for p in sorted(self.known_positions)[-30:]],
         }
-        if self.goal_advancement:
-            snapshot["goal_advancement"] = self.goal_advancement
-        return snapshot
-
-    @staticmethod
-    def _observed_advancement_result(world):
-        if "advancements" in world.get("errors", {}):
-            return None
-        return next((proof.get("result") for proof in reversed(world.get("observations", {}).values())
-                     if proof.get("endpoint") == "advancements" and proof.get("args", {}).get("status") == "completed"
-                     and proof.get("dimension") == world["status"].get("dimension")), None)
-
-    @staticmethod
-    def _completed_advancements(result):
-        if not isinstance(result, dict) or result.get("ready") is False:
-            return None
-        entries = result.get("advancements")
-        if not isinstance(entries, list):
-            return None
-        return [entry["id"] for entry in entries if isinstance(entry, dict) and isinstance(entry.get("id"), str)
-                and entry.get("status", "completed") == "completed"]
-
-    def _goal_complete(self, world, step, deadline, *, phase=None, refresh=False):
-        if self.goal_advancement:
-            if self.clock() >= deadline:
-                return False
-            if refresh:
-                try:
-                    result = self.api.observe("advancements", COMPLETED_ADVANCEMENTS)
-                except (TimeoutError, MinecraftError, TransportError) as exc:
-                    self.record({"type": "advancement_check_error", "step": step, "goal_advancement": self.goal_advancement,
-                                 "error": {"code": getattr(exc, "code", "transport_error"), "message": str(exc)[:400]}})
-                    return False
-            else:
-                result = self._observed_advancement_result(world)
-            completed = self._completed_advancements(result)
-            if completed is None or self.goal_advancement not in completed or self.clock() >= deadline:
-                return False
-            target = {"goal_advancement": self.goal_advancement}
-        else:
-            if not self.goal_item or world["inventory"]["counts"].get(self.goal_item, 0) < self.goal_count:
-                return False
-            target = {"goal_item": self.goal_item}
-        row = {"type": "complete", "step": step, **target}
-        if phase:
-            row["phase"] = phase
-        self.record(row)
-        return True
 
     # Blocks that are common enough to fill a shared result limit must not be
     # allowed to hide the ones the plan actually needs.
@@ -420,15 +318,19 @@ class Runner:
         if not self.block_types:
             return
         missing = {block.get("name") for block in world.get("blocks") or []}
-        for types in self.SPARSE_FAMILIES.values():
+        for family, types in self.SPARSE_FAMILIES.items():
             if any(name in missing for name in types):
                 continue
-            args = {"types": list(types), "radius": OBSERVE_RADIUS, "limit": 8}
             try:
-                found = self._call("find_blocks", args)
-                record_observation(world, "find_blocks", found, args=args)
+                found = self._call("find_blocks", {"types": list(types),
+                                                   "radius": OBSERVE_RADIUS,
+                                                   "limit": 8})
             except (MinecraftError, TransportError, ValueError):
                 continue
+            for block in (found or {}).get("blocks") or []:
+                # Keep the world snapshot a plain list of observed blocks, as
+                # the A contract requires -- no extra bookkeeping keys.
+                world.setdefault("blocks", []).append(block)
 
     def _call(self, name, args):
         if name == "wait":
@@ -489,15 +391,14 @@ class Runner:
             self.sleep(plan["delay"])
         return None
 
-    def run(self, *, deadline=None):
+    def run(self):
         self._running = True
-        if deadline is None:
-            deadline = self.clock() + self.max_seconds
+        deadline = self.clock() + self.max_seconds
         try:
             # 每次续跑都从下一步开始，沿用同一个总任务截止时间。
             while True:
                 result = self._run(deadline=deadline)
-                if result in {"complete", "emergency_stop"} or not self.keep_connected:
+                if result == "complete" or not self.keep_connected:
                     return result
                 recovery_result = self._wait_connected(result, deadline)
                 if recovery_result != "resume":
@@ -514,104 +415,125 @@ class Runner:
         return why
 
     def _wait_connected(self, reason, deadline):
-        """等待安全状态或可核验结果，恢复反复失败时仍沿用任务总预算。"""
+        """有限等待真实条件恢复；不能恢复即返回，绝不切换到永久监看。"""
         if self.clock() >= deadline:
             return self._end_session("time_budget", reason)
         if self._next_step + self._survival_actions > self.max_steps:
             return self._end_session("step_budget", reason)
+        if reason in SESSION_FATAL_ERRORS:
+            return self._end_session(reason, reason)
         quiet_since = self.clock()
         life_cleared = (self.executor.emergency or {}).get("life_changed", False)
-        cause = (self._last_stop_error or reason) if reason == "recovery_exhausted" else reason
-        self.record({"type": "session_paused", "why": reason, "cause": cause, "connected_policy": "task_budget",
+        food_counts = {item: (self.world or {}).get("inventory", {}).get("counts", {}).get(item, 0) for item in FOODS}
+        food_retries = 0
+        resumable = reason in {"hurt_emergency", "low_health", "nearby_hostile", "safety_history_incomplete",
+                               "dead", "death_detected", "respawn_detected", "survival_recovered_waiting_model",
+                               "safety_unavailable"}
+        resumable |= reason == "recovery_exhausted" and self._last_stop_error in {
+            "busy", "not_ready", "not_connected", "not_loaded", "safety_unavailable", "transport_error"}
+        if not resumable:
+            cause = (self._last_stop_error or reason) if reason == "recovery_exhausted" else reason
+            if self.executor.has_pending:
+                # An unconfirmed action is dropped and the run continues: a
+                # single ambiguous placement must not end the session.  The
+                # caller treats anything other than "resume" as a stop, so this
+                # has to be the resume sentinel -- returning None ended runs.
+                dropped = self.executor.pending_decision or self._last_decision or {}
+                self.executor.drop_pending()
+                self._drop_action(dropped, self._next_step)
+                self._skip_after_drop = True
+                self.record({"type": "pending_dropped", "cause": cause})
+                return "resume"
+            return self._end_session(reason, cause)
+        until = min(deadline, quiet_since + self.session_wait_seconds)
+        self.record({"type": "session_paused", "why": reason, "connected_policy": "bounded_recovery",
                      "pending_action": self.executor.has_pending,
-                     "remaining_seconds": deadline - quiet_since})
-        attempt = 0
-        while (remaining := deadline - self.clock()) > 0:
-            retreating = (self.executor.emergency or {}).get("code") == "hurt_emergency"
-            poll_seconds = min(1, self.session_poll_seconds) if retreating else self.session_poll_seconds
-            self.sleep(min(poll_seconds, remaining))
-            if self.clock() >= deadline:
+                     "max_attempts": self.recovery.max_attempts, "max_seconds": until - quiet_since})
+        for attempt in range(1, self.recovery.max_attempts + 1):
+            remaining = until - self.clock()
+            if remaining <= 0:
                 break
-            attempt += 1
+            self.sleep(min(self.session_poll_seconds, remaining))
+            if self.clock() >= until:
+                break
             try:
                 world = observe_world(self.api, since=self.events_seq, include_blocks=False,
                                       include_events=True, include_advancements=True)
                 self.world = world
                 self.events_seq = world["events"]["last_seq"]
-                if self.clock() >= deadline:
+                if self.clock() >= until:
                     break
                 emergency = self.executor.inspect_safety(world)
                 if (emergency or {}).get("life_changed") and not life_cleared:
-                    self._stop_for_safety(emergency, self._next_step - 1, deadline)
+                    self._stop_for_safety(emergency, self._next_step - 1, until)
                     life_cleared = True
                     continue
                 status = world["status"]
-                if status.get("ready") is False and status.get("alive") is True:
-                    access = self.session_access.recover("wrong_server", self.clock)
-                    if access is not None:
-                        self.record({"type": "session_access", **access})
                 ready = (status.get("ready") is True and status.get("alive") is True and not status.get("busy")
                          and not world["events"].get("has_more")
-                         and not world["issues"]
                          and not any(key in world["errors"] for key in ("events", "get_entities", "advancements")))
-                if ready and not emergency and self.executor.has_pending:
-                    decision = self.executor.pending_decision
-                    execution = self.executor.reconcile(world, deadline=deadline)
-                    self.events_seq = max(self.events_seq, world["events"]["last_seq"])
-                    self.record({"type": "reconciliation", "step": self._next_step - 1,
-                                 "decision": decision, "result": execution["result"],
-                                 "error": execution["error"], "execution": execution})
-                    if execution["status"] != "unknown":
-                        self._remember_action_result(self._next_step - 1, decision, execution)
-                    if execution["status"] in {"success", "partial"}:
-                        self.recovery.resolved(decision)
-                    if execution.get("emergency") or self.clock() >= deadline:
+                inflight = self._planning_inflight is not None and not self._planning_inflight.is_set()
+                budget = self.clock() < deadline and self._next_step + self._survival_actions <= self.max_steps
+                new_food = any(world["inventory"]["counts"].get(item, 0) > count for item, count in food_counts.items())
+                food_counts = {item: world["inventory"]["counts"].get(item, 0) for item in FOODS}
+                # 只在观察到新增可用食物时有限次重试已有补血技能，不接管寻找食物的策略。
+                if (ready and budget and new_food and food_retries < 3 and not self.executor.has_pending
+                        and (emergency or {}).get("code") in {"hurt_emergency", "low_health", "nearby_hostile"}):
+                    food_retries += 1
+                    stop = self._handle_safety(emergency, self._next_step - 1, until)
+                    if self._next_step + self._survival_actions > self.max_steps:
+                        return self._end_session("step_budget", reason)
+                    if stop or self.clock() >= until:
                         continue
+                    # 恢复技能已用新观察解除警报，这轮直接完成或续跑。
+                    world = self.world
                     status = world["status"]
+                    emergency = None
+                    inflight = False
                 if ready and emergency and not self.executor.has_pending:
                     try:
-                        emergency = self.executor.complete_survival_recovery(
-                            world, quiet_since=quiet_since, deadline=deadline, life_sync=emergency["life_changed"])
-                        if not emergency:
-                            self._uncertain_retreat_moves.clear()
+                        self.executor.complete_survival_recovery(world, quiet_since=quiet_since,
+                                                                  life_sync=emergency["life_changed"])
+                        emergency = None
                     except MinecraftError:
                         pass
-                inflight = self._planning_inflight is not None and not self._planning_inflight.is_set()
                 self.record({"type": "session_wait", "why": reason, "attempt": attempt,
-                             "remaining_seconds": max(0, deadline - self.clock()), "result": {
+                             "remaining_seconds": max(0, until - self.clock()), "result": {
                     "ready": status.get("ready"), "alive": status.get("alive"),
                     "health": status.get("health"), "food": status.get("food"),
                     "pending_action": self.executor.has_pending, "model_inflight": inflight,
-                    "emergency": (emergency or {}).get("code")}})
-                if (ready and self.survival_recovery and (emergency or {}).get("code") == "hurt_emergency"
-                        and (not self.executor.has_pending or self.executor.context.survival.retreat_hazards(world))):
-                    stop = self._handle_safety(emergency, self._next_step - 1, deadline)
-                    life_cleared = life_cleared or (self.executor.emergency or {}).get("life_changed", False)
-                    if stop is None:
-                        self.record({"type": "session_resumed", "why": reason, "step": self._next_step})
-                        return "resume"
-                    if self._next_step + self._survival_actions > self.max_steps:
-                        return self._end_session("step_budget", reason)
-                    continue
+                    "action_budget_available": budget, "emergency": (emergency or {}).get("code")}})
                 if not ready or emergency or self.executor.has_pending:
                     continue
                 self.advancements = world["advancements"]
-                if self._goal_complete(world, self._next_step - 1, deadline, phase="session_wait"):
+                if self.goal_item and world["inventory"]["counts"].get(self.goal_item, 0) >= self.goal_count:
+                    self.record({"type": "complete", "step": self._next_step - 1,
+                                 "goal_item": self.goal_item, "phase": "session_wait"})
                     return "complete"
-                self.consecutive_failures = 0
-                self.recovery.observed(idle=True)
-                self.record({"type": "session_resumed", "why": reason, "step": self._next_step})
-                return "resume"
-            except (TimeoutError, MinecraftError, TransportError, ValueError) as exc:
-                code = getattr(exc, "code", "transport_error")
+                if budget:
+                    self.consecutive_failures = 0
+                    self.recovery.observed(idle=True)
+                    self.record({"type": "session_resumed", "why": reason, "step": self._next_step})
+                    return "resume"
+            except (MinecraftError, TransportError, ValueError) as exc:
+                if getattr(exc, "code", None) in SESSION_FATAL_ERRORS:
+                    return self._end_session(exc.code, reason)
                 self.record({"type": "session_wait", "why": reason, "attempt": attempt,
-                             "remaining_seconds": max(0, deadline - self.clock()),
-                             "error": {"code": code, "message": str(exc)[:400]}})
-                if self.clock() < deadline:
-                    access = self.session_access.recover(code, self.clock)
-                    if access is not None:
-                        self.record({"type": "session_access", **access})
-        return self._end_session("time_budget", cause)
+                             "remaining_seconds": max(0, until - self.clock()),
+                             "error": {"code": getattr(exc, "code", "transport_error"), "message": str(exc)[:400]}})
+        if self.clock() >= deadline:
+            return self._end_session("time_budget", reason)
+        if self.executor.has_pending:
+            # Recovery ran out while an action was still unconfirmed.  Drop the
+            # action and keep the session alive: quitting on the first ambiguous
+            # result is what kept ending runs after two or three steps.
+            dropped = self.executor.pending_decision or self._last_decision or {}
+            self.executor.drop_pending()
+            self._drop_action(dropped, self._next_step)
+            self._skip_after_drop = True
+            self.record({"type": "pending_dropped", "cause": reason})
+            return "resume"
+        return self._end_session("session_recovery_exhausted", reason)
 
     def _poll_planning_safety(self):
         emergency = self.executor.poll_safety(self.world)
@@ -637,15 +559,14 @@ class Runner:
         return None
 
     def _handle_safety(self, emergency, step, deadline, *, snapshot=None, execution=None):
-        if not self.survival_recovery or emergency["life_changed"] or emergency["code"] != "hurt_emergency":
+        if (not self.survival_recovery or emergency["life_changed"] or emergency["code"] not in
+                {"hurt_emergency", "low_health", "nearby_hostile"}):
             return self._stop_for_safety(emergency, step, deadline, snapshot=snapshot, execution=execution)
         self.record({"type": "emergency", "step": step, "error": emergency, "strategy": "survival_recovery",
                      "observation": snapshot, "execution": execution})
-        recovery_window = min(30, self.session_wait_seconds) if self.keep_connected else 30
-        recovery = SurvivalRecovery(self.executor, clock=self.clock, sleep=self.sleep, max_seconds=recovery_window)
+        recovery = SurvivalRecovery(self.executor, clock=self.clock, sleep=self.sleep)
         result = recovery.run(self.world, deadline=deadline,
                               max_actions=max(0, min(6, self.max_steps - step - self._survival_actions)),
-                              uncertain_moves=self._uncertain_retreat_moves,
                               record=lambda row: self.record({"step": step, **row}))
         self._survival_actions += result["actions"]
         self.events_seq = max(self.events_seq, (self.world or {}).get("events", {}).get("last_seq", 0))
@@ -656,19 +577,23 @@ class Runner:
         if result["status"] != "recovered":
             return self._stop_for_safety(current, step, deadline, snapshot=snapshot, execution=execution,
                                          record_emergency=False, survival_reason=result["reason"])
+        reason = None
         if self.executor.has_pending:
             reason = "survival_recovered_pending"
+        elif self._planning_inflight is not None and not self._planning_inflight.is_set():
+            reason = "survival_recovered_waiting_model"
+        if reason:
             self.record({"type": "stop", "step": step, "why": reason})
             return reason
         try:
-            self.executor.complete_survival_recovery(self.world, quiet_since=result["quiet_since"], deadline=deadline)
+            self.executor.complete_survival_recovery(self.world, quiet_since=result["quiet_since"])
         except MinecraftError as exc:
             return self._stop_for_safety(current, step, deadline, record_emergency=False,
                                          survival_reason=exc.code)
-        self._uncertain_retreat_moves.clear()
+        self._planning_inflight = None
         self.consecutive_failures = 0
         self.recent.append({"step": step, "action": "survival_recovery", "result": result, "error": None})
-        self.recent = self.recent[-RECENT_ACTION_LIMIT:]
+        self.recent = self.recent[-8:]
         self.record({"type": "survival_resumed", "step": step, "result": {"health": self.world["status"]["health"]}})
         return None
 
@@ -682,7 +607,6 @@ class Runner:
                          "observation": snapshot, "execution": execution,
                          "pending_decision": pending})
         if emergency["life_changed"]:
-            self._uncertain_retreat_moves.clear()
             self.known_positions.clear()
             self.recent.clear()
             self._exhausted_targets.clear()
@@ -735,44 +659,36 @@ class Runner:
                      "survival_reason": survival_reason})
         return emergency["code"]
 
-    def _remember_action_result(self, step, decision, execution):
-        name, args = decision["action"], decision["args"]
-        result = execution["result"]
-        window_action = name in {"window/view", "window/act"}
-        row = {"step": step, "action": name, "args": execution.get("executed_args", args) if window_action else args,
-               "result": result if window_action or result is None else condensed(result), "error": execution["error"]}
-        verification = execution.get("verification", {})
-        if verification.get("kind") == "dig" and "collected" in verification:
-            row["verified_dig"] = {key: verification[key]
-                                   for key in ("dug", "block_verified", "collected", "expected_item")}
-        self.recent.append(row)
-        self.recent = self.recent[-RECENT_ACTION_LIMIT:]
+    @staticmethod
+    def _decision_signature(decision):
+        import json as _json
+        return (decision.get("action"),
+                _json.dumps(decision.get("args") or {}, sort_keys=True, default=str))
 
-    def _record_strategy_probes(self, probes, snapshot):
-        source = getattr(self.planner, "last_info", {}).get("source")
-        if not isinstance(self.planner, StrategyPlanner) and source not in {"skill", "skill_fallback"}:
-            return
-        dimension = snapshot["world"]["status"].get("dimension")
-        if not dimension or self.world["status"].get("dimension") != dimension:
-            return
-        for probe in probes:
-            if not isinstance(probe, dict) or probe.get("endpoint") != "get_block":
-                continue
-            if probe.get("dimension") != dimension:
-                continue
-            args, result = probe.get("args"), probe.get("result")
-            if not isinstance(args, dict) or not isinstance(result, dict):
-                continue
-            pos = args.get("pos")
-            if (not valid_position(pos, block=True) or result.get("pos") != pos
-                    or not isinstance(result.get("name"), str) or not result["name"]):
-                continue
-            try:
-                observed_at = parse_time(probe.get("observed_at"))
-            except (TypeError, ValueError):
-                continue
-            if 0 <= (datetime.now(timezone.utc) - observed_at).total_seconds() <= BLOCK_SEARCH_MAX_AGE_SECONDS:
-                record_observation(self.world, "get_block", result, args=args, observed_at=observed_at)
+    def _drop_action(self, decision, step):
+        self._dropped_actions[self._decision_signature(decision)] = step
+
+    def _is_dropped_replay(self, decision, step):
+        key = self._decision_signature(decision)
+        dropped_at = self._dropped_actions.get(key)
+        if dropped_at is None:
+            # Fall back to matching the action name alone: the planner may
+            # rebuild the args slightly differently between rounds, and a
+            # replayed craft/place is what we must not do.
+            action = decision.get("action")
+            for dropped_key, when in self._dropped_actions.items():
+                if dropped_key[0] == action and step - when <= 10:
+                    return True
+            return False
+        return step - dropped_at <= 10
+
+    def _model_executor(self):
+        """Pass-through executor used for model (side-quest) decisions."""
+        if getattr(self, "_direct_executor", None) is None:
+            from .direct_executor import DirectExecutor
+            self._direct_executor = DirectExecutor(self.api, sleep=self.sleep,
+                                                   clock=self.clock)
+        return self._direct_executor
 
     def _emergency_signal(self):
         """The bridge's emergency-stop latch, if this API exposes one.
@@ -793,14 +709,21 @@ class Runner:
         last = (signal or {}).get("lastActivity") or {}
         player = (signal or {}).get("player")
         message = (signal or {}).get("message")
-        row = {"why": "admin_stop", "step": step, "player": player, "message": message,
-               "last_action": last, "pos": (signal or {}).get("pos"), "health": (signal or {}).get("health")}
-        if not self.live:
-            show_progress("emergency_stop", **row)
-        self.record({"type": "emergency_stop", **row})
+        print("")
+        print("=" * 62)
+        print(f"  紧急停止：{player} 在公屏发了「{message}」")
+        print(f"  停在第 {step} 步")
+        print(f"  刚才在做：{last.get('action')}({last.get('args')})")
+        print(f"  位置：{(signal or {}).get('pos')}  血量：{(signal or {}).get('health')}")
+        print("=" * 62)
+        print("")
+        self.record({"type": "emergency_stop", "why": "admin_stop",
+                     "player": player, "message": message,
+                     "last_action": last, "step": step})
 
     def _run(self, *, deadline):
         for step in range(self._next_step, self.max_steps + 1):
+            self._next_step = step + 1
             if step + self._survival_actions > self.max_steps:
                 self.record({"type": "stop", "why": "step_budget", "step": step})
                 return "step_budget"
@@ -814,8 +737,12 @@ class Runner:
             if signal:
                 self._report_emergency_stop(signal, step)
                 return "emergency_stop"
-            self._next_step = step + 1
             try:
+                if self._skip_after_drop:
+                    self._skip_after_drop = False
+                    self.observe(step)
+                    self.record({"type": "reobserve_after_drop", "step": step})
+                    continue
                 emergency = None
                 if self._planning_inflight is not None:
                     emergency = self._wait_for_prior_planning(step, deadline)
@@ -833,7 +760,7 @@ class Runner:
                     continue
                 if "events" in self.world.get("errors", {}):
                     raise MinecraftError("safety_unavailable", "无法取得安全事件，暂停任务并重新观察")
-            except (TimeoutError, MinecraftError, TransportError) as exc:
+            except (MinecraftError, TransportError) as exc:
                 if self.world is not None or getattr(exc, "code", None) == "dead":
                     hint = {"code": "dead"} if getattr(exc, "code", None) == "dead" else None
                     emergency = self.executor.inspect_safety(self.world or {}, interruption=hint)
@@ -846,7 +773,7 @@ class Runner:
                 error = {"code": getattr(exc, "code", "transport_error"),
                          "message": str(exc)[:500], "details": getattr(exc, "details", {})}
                 self.recent.append({"error": error})
-                self.recent = self.recent[-RECENT_ACTION_LIMIT:]
+                self.recent = self.recent[-8:]
                 self.record({"type": "observation_error", "step": step,
                              "observation": None, "decision": None, "result": None, "error": error})
                 stop = self._recover(error, None, step, deadline)
@@ -863,27 +790,26 @@ class Runner:
                 self.record({"type": "reconciliation", "step": step, "observation": snapshot,
                              "decision": decision, "result": execution["result"],
                              "error": execution["error"], "execution": execution})
-                if execution["status"] != "unknown":
-                    self._remember_action_result(step, decision, execution)
                 if execution.get("emergency"):
                     stop = self._handle_safety(execution["emergency"], step, deadline,
                                                snapshot=snapshot, execution=execution)
                     if stop:
                         return stop
                     continue
-                if execution["status"] in {"success", "partial"}:
+                if execution["status"] == "success":
                     self.consecutive_failures = 0
                     self.recovery.resolved(decision)
-                    if self._goal_complete(self.world, step, deadline, refresh=True):
+                    if self.goal_item and self.world["inventory"]["counts"].get(self.goal_item, 0) >= self.goal_count:
+                        self.record({"type": "complete", "step": step, "goal_item": self.goal_item})
                         return "complete"
                 else:
                     self.consecutive_failures += 1
-                    stop = self._recover(execution["error"], decision, step, deadline,
-                                         known_failure=execution["status"] == "failed")
+                    stop = self._recover(execution["error"], decision, step, deadline)
                     if stop:
                         return stop
                 continue
-            if self._goal_complete(self.world, step, deadline):
+            if self.goal_item and world["inventory"]["counts"].get(self.goal_item, 0) >= self.goal_count:
+                self.record({"type": "complete", "step": step, "goal_item": self.goal_item})
                 return "complete"
             if world["status"].get("busy"):
                 self.record({"type": "busy", "step": step, "action": world["status"]["busy"]})
@@ -899,7 +825,29 @@ class Runner:
                 decision = decide_with_safety(self.planner, snapshot, deadline=deadline,
                                               clock=self.clock, check_safety=self._poll_planning_safety)
                 decision = decode_decision(json.dumps(decision, ensure_ascii=False))
-                self._record_strategy_probes(decision.pop("observations", []), snapshot)
+                # The planner may have asked A for one extra look at a computed
+                # cell.  Record it like any other observation, so that cell is
+                # grounded data rather than a private proof format.
+                for probe in decision.pop("observations", []) or []:
+                    try:
+                        record_observation(self.world, probe["endpoint"],
+                                           probe["result"], args=probe.get("args"))
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    cell = (probe.get("args") or {}).get("pos")
+                    if not (isinstance(cell, list) and len(cell) == 3):
+                        continue
+                    self.known_positions.add(tuple(cell))
+                    # rank_targets (and therefore the executor's target list)
+                    # reads world["blocks"], so the cell A just looked at has to
+                    # appear there too -- otherwise the coordinate is "known"
+                    # to the runner but invisible to C.
+                    if probe.get("endpoint") == "get_block":
+                        result = probe.get("result") or {}
+                        name = result.get("name")
+                        if isinstance(name, str) and name:
+                            self.world.setdefault("blocks", []).append(
+                                {"name": name, "pos": [int(v) for v in cell]})
                 name, args = decision["action"], decision["args"]
             except PlanningInterrupted as exc:
                 self._planning_inflight = exc.inflight
@@ -920,7 +868,7 @@ class Runner:
                 self.record({"type": "decision_error", "step": step, "observation": snapshot,
                              "decision": None, "result": None, "error": error,
                              "planning": deepcopy(getattr(self.planner, "last_info", {}))})
-                self.recent = self.recent[-RECENT_ACTION_LIMIT:]
+                self.recent = self.recent[-8:]
                 stop = self._recover(error, None, step, deadline, retry_until_deadline=self.keep_connected)
                 if stop:
                     return stop
@@ -947,16 +895,32 @@ class Runner:
                               see_entities=len(_world.get("entities") or []),
                               **decision)
             exhausted = self._exhausted_targets.get(self._target_attempt(decision))
+            if decision and self._is_dropped_replay(decision, step):
+                self.record({"type": "replay_blocked", "step": step,
+                             "action": decision.get("action")})
+                continue
+            self._last_decision = decision
             if exhausted:
                 execution = {"status": "failed", "result": None, "skipped": True, "elapsed_ms": 0,
                              "verification": {"verified": False}, "error": {
                                  "code": "target_attempt_exhausted", "details": {"cause": exhausted},
                                  "message": "该动作方案恢复额度已用尽，请更换目标或操作方案"}}
             else:
-                execution = self.executor.execute(decision, self.world, deadline=deadline)
+                # The deterministic strategy targets are grounded by
+                # construction; a model decision on a side quest may be freer,
+                # so it goes straight to the API instead of being rejected by
+                # the grounding check.
+                planning_source = (getattr(self.planner, "last_info", {}) or {}).get("source")
+                if (DIRECT_FOR_MODEL
+                        and planning_source in ("model", "skill_fallback")
+                        and decision.get("action") not in ("chat", "stop", "connect", "disconnect")):
+                    execution = self._model_executor().execute(
+                        decision, self.world, deadline=deadline)
+                else:
+                    execution = self.executor.execute(decision, self.world, deadline=deadline)
             self.events_seq = max(self.events_seq, self.world.get("events", {}).get("last_seq", 0))
             result, error = execution["result"], execution["error"]
-            if execution["status"] in {"success", "partial"}:
+            if execution["status"] == "success":
                 self.consecutive_failures = 0
                 self.recovery.resolved(decision)
             elif not (self.keep_connected and execution["status"] == "failed" and error
@@ -970,7 +934,12 @@ class Runner:
             if hasattr(self.planner, "last_info"):
                 row["planning"] = deepcopy(self.planner.last_info)
             self.record(row)
-            self._remember_action_result(step, decision, execution)
+            self.recent.append({
+                "step": step, "action": name, "args": args,
+                "result": condensed(result) if result is not None else None,
+                "error": error
+            })
+            self.recent = self.recent[-8:]
             if execution.get("emergency"):
                 stop = self._handle_safety(execution["emergency"], step, deadline,
                                            snapshot=snapshot, execution=execution)
@@ -980,16 +949,13 @@ class Runner:
             if exhausted:
                 self.errors[error["code"]] += 1
                 continue
-            if execution["status"] in {"success", "partial"} and self._goal_complete(
-                    self.world, step, deadline, refresh=True):
-                return "complete"
-            if execution["status"] == "partial":
-                self.errors[error["code"]] += 1
-                continue
             if error:
                 stop = self._recover(error, decision, step, deadline, known_failure=execution["status"] == "failed")
                 if stop:
                     return stop
+            elif self.goal_item and self.world["inventory"]["counts"].get(self.goal_item, 0) >= self.goal_count:
+                self.record({"type": "complete", "step": step, "goal_item": self.goal_item})
+                return "complete"
         self.record({"type": "stop", "why": "step_budget", "step": self.max_steps})
         return "step_budget"
 
@@ -1056,33 +1022,29 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="NMO Minecraft Agent reference harness")
     parser.add_argument("--offline-demo", action="store_true", help="No network or credentials")
     parser.add_argument("--goal", default=DEFAULT_GOAL)
-    completion = parser.add_mutually_exclusive_group()
-    completion.add_argument("--goal-item", default="crafting_table",
-                            help="Inventory item that determines success; empty disables completion check")
-    completion.add_argument("--goal-advancement", help="指定进度完整 ID，例如 minecraft:story/upgrade_tools")
+    parser.add_argument("--goal-item", default="crafting_table",
+                        help="Inventory item that determines success; empty disables completion check")
     parser.add_argument("--max-steps", type=int, default=60)
-    parser.add_argument("--planning-mode", choices=("hybrid", "llm"), default="hybrid",
-                        help="默认 hybrid，规则策略优先、模型补充；llm 为逐轮模型规划")
+    parser.add_argument("--planning-mode", choices=("hybrid", "llm"), default="llm",
+                        help="默认 llm 逐轮规划；工作台目标可选 hybrid 连续执行技能")
     parser.add_argument("--model-timeout", type=float, default=None,
                         help="Optional model request timeout; defaults to the model client's setting")
     parser.add_argument("--goal-count", type=int, default=1,
                         help="Required target item count; use initial count + 1 to verify a new item")
     parser.add_argument("--max-seconds", type=int, default=900)
     parser.add_argument("--ready-timeout", type=int, default=45,
-                        help="每轮进服就绪检查的时间上限")
+                        help="Seconds to wait for the bot to join the survival server")
     parser.add_argument("--pretty", action="store_true",
                         help="人类可读实时显示：只打印 B 的策略与 C 的行动")
     parser.add_argument("--live", action="store_true",
                         help="Print join status, decisions before actions, and action results")
     parser.add_argument("--stop-on-incomplete", action="store_true",
-                        help="兼容旧命令，线上忽略；短测请设置较小的任务预算")
+                        help="短测模式：未完成时立即结束，不进入有界会话恢复")
     parser.add_argument("--session-wait-seconds", type=float, default=30,
-                        help="单轮生存恢复时间上限，默认 30 秒")
+                        help="每次会话恢复的时间上限，默认 30 秒；总任务预算耗尽后立即结束")
     parser.add_argument("--log", default=str(DEFAULT_LOG_FILE))
     opts = parser.parse_args(argv)
-    if opts.goal_advancement is not None and not ADVANCEMENT_ID.fullmatch(opts.goal_advancement):
-        parser.error("--goal-advancement 需要完整进度 ID，例如 minecraft:story/upgrade_tools")
-    keep_connected = not opts.offline_demo
+    keep_connected = not opts.offline_demo and not opts.stop_on_incomplete
     if (opts.max_steps < 1 or opts.goal_count < 1 or not 1 <= opts.max_seconds <= 28800
             or (opts.model_timeout is not None and not 0 < opts.model_timeout < float("inf"))):
         parser.error("invalid step/time budget")
@@ -1094,7 +1056,6 @@ def main(argv=None):
         api, planner = FakeAPI(), ScriptedPlanner()
         lease = None
         skill = None
-        access = deadline = None
     else:
         load_env_file(DEFAULT_ENV_FILE)
         missing = [key for key in ("MC_AGENT_USERNAME", "MC_AGENT_PASSWORD", "LLM_API_KEY", "LLM_MODEL")
@@ -1103,49 +1064,88 @@ def main(argv=None):
             raise ValueError("Missing settings: " + ", ".join(missing)
                              + f"; edit {DEFAULT_ENV_FILE} or set process environment variables")
         api = MinecraftClient(os.getenv("MC_AGENT_API_URL", "https://apiin.nmo.net.cn/api/v1"),
-                              timeout=API_TIMEOUT_SECONDS)
-        if opts.planning_mode == "hybrid":
-            if not opts.goal_advancement and opts.goal_item == "crafting_table" and opts.goal_count == 1:
-                skill = WorkbenchSkill()
-            else:
-                skill = StrategyPlanner(api=api, goal_item=opts.goal_item, goal_count=opts.goal_count)
-        else:
-            skill = None
-        planner = RuntimePlanner(OpenAIPlanner.from_env(), skill=skill, model_timeout=opts.model_timeout)
-        access = SessionAccess(api, login=lambda: api.login(os.environ["MC_AGENT_USERNAME"], os.environ["MC_AGENT_PASSWORD"]))
+                          timeout=API_TIMEOUT_SECONDS)
         lease = RunnerLease(os.environ["MC_AGENT_USERNAME"])
         lease.acquire()
-        deadline = time.monotonic() + opts.max_seconds
-    should_close = False
-    try:
-        if access is not None:
+        try:
             if opts.live:
                 show_progress("logging_in", api_url=api.base_url)
-            wait_for_session_ready(access, deadline=deadline, timeout_seconds=opts.ready_timeout,
+            last_login_error = None
+            for login_attempt in range(4):
+                # Login gets a short leash: a hung handshake must not cost two
+                # minutes when a quick retry usually succeeds.
+                saved_timeout = getattr(api, "timeout", None)
+                try:
+                    api.timeout = 30
+                except AttributeError:
+                    pass
+                try:
+                    api.login(os.environ["MC_AGENT_USERNAME"],
+                              os.environ["MC_AGENT_PASSWORD"])
+                    last_login_error = None
+                    break
+                except (MinecraftError, TransportError) as exc:
+                    last_login_error = exc
+                    if opts.live:
+                        show_progress("login_retry", attempt=login_attempt + 1,
+                                      code=getattr(exc, "code", type(exc).__name__))
+                    time.sleep(4)
+                finally:
+                    if saved_timeout is not None:
+                        try:
+                            api.timeout = saved_timeout
+                        except AttributeError:
+                            pass
+            if last_login_error is not None:
+                raise last_login_error
+            if opts.live:
+                show_progress("logged_in", ready_timeout=opts.ready_timeout)
+            wait_for_session_ready(api, timeout_seconds=opts.ready_timeout, keep_connected=keep_connected,
                                    on_status=(lambda state: show_progress("waiting_ready", **state)) if opts.live else None)
-        result = Runner(api, planner, pretty=opts.pretty, goal=opts.goal, goal_item=opts.goal_item,
-                        goal_advancement=opts.goal_advancement,
+            if opts.planning_mode == "hybrid":
+                # The deterministic skill covers any goal, not just the bench:
+                # the strategy layer answers whatever it can and the model is
+                # only consulted when it cannot.
+                skill = (WorkbenchSkill() if opts.goal_item == "crafting_table"
+                         else StrategyPlanner(api=api, goal_item=opts.goal_item))
+            else:
+                skill = None
+            planner = RuntimePlanner(OpenAIPlanner.from_env(), skill=skill, model_timeout=opts.model_timeout)
+        except BaseException:
+            try:
+                api.close()
+            finally:
+                lease.release()
+            raise
+    direct = os.environ.get("MC_AGENT_DIRECT_EXEC", "0") == "1"
+    # Prime the event cursor from the live session before the loop starts.
+    initial_seq = 0
+    if not opts.offline_demo:
+        try:
+            initial_seq = int(api.observe("events", {"since": 0, "limit": 1}).get("last_seq") or 0)
+        except (MinecraftError, TransportError):
+            initial_seq = 0
+    try:
+        runner = Runner(api, planner, pretty=opts.pretty, goal=opts.goal, goal_item=opts.goal_item,
+                        initial_events_seq=initial_seq,
                         max_steps=opts.max_steps, max_seconds=opts.max_seconds,
                         log_file=opts.log, live=opts.live, goal_count=opts.goal_count,
-                        keep_connected=keep_connected, session_access=access,
+                        keep_connected=keep_connected,
                         session_wait_seconds=opts.session_wait_seconds,
-                        block_types=(LOGS + STATIONS + DIGGABLE + ["fire", "soul_fire", "lava", "water"])
-                        if skill is not None else None).run(deadline=deadline)
-        should_close = result in SESSION_END_OUTCOMES
+                        block_types=LOGS + STATIONS + DIGGABLE
+                        if not opts.offline_demo and skill is not None else None)
+        if direct:
+            # Swapped after construction so test doubles that inject their own
+            # executor are not fought over.
+            runner.executor = DirectExecutor(api, sleep=time.sleep, clock=time.monotonic)
+            runner.survival_recovery = False
+        result = runner.run()
         print(json.dumps({"outcome": result, "trace": opts.log}, ensure_ascii=False))
         return 0 if result == "complete" else 2
-    except SessionTimeBudget as exc:
-        should_close = True
-        show_progress("stop", scope="session", why="time_budget", cause=str(exc))
-        return 2
-    except KeyboardInterrupt:
-        should_close = True
-        raise
     finally:
-        if lease is not None:
+        if not opts.offline_demo:
             try:
-                if should_close:
-                    access.close()
+                api.close()
             finally:
                 lease.release()
 

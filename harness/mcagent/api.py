@@ -11,7 +11,10 @@ from urllib.request import Request, urlopen
 # adding it here cannot break the hosted endpoint.
 OBSERVE = {"status", "inventory", "events", "stop_signal"}
 QUERY_POST = {"find_blocks", "get_block", "get_entities", "advancements", "window/view"}
-ACTIONS = {"move_to", "dig", "place", "interact", "use_item", "attack",
+# pillar is served by the local LAN bridge (stack a block underfoot and jump).
+# The hosted API has no such action; it answers 404, which the caller treats as
+# a failed action and falls back to digging.
+ACTIONS = {"move_to", "dig", "place", "interact", "use_item", "attack", "pillar",
            "shoot", "craft", "window/act", "equip", "posture",
            "dismount", "drop", "chat", "stop", "connect", "disconnect"}
 ALLOWED = OBSERVE | QUERY_POST | ACTIONS | {"wait"}

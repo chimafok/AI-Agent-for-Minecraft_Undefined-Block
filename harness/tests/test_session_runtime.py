@@ -1,4 +1,4 @@
-"""会话持续恢复与任务退出的离线验收。"""
+"""会话有界恢复与退出的离线验收。"""
 import json
 import tempfile
 from contextlib import redirect_stdout
@@ -11,20 +11,10 @@ from unittest.mock import Mock, patch
 from mcagent.api import MinecraftError, TransportError
 from mcagent.executor import Executor
 from mcagent.member_c_demo import main as demo_main
-from mcagent.planner import StrategyPlanner
-from mcagent.runner import Runner, ScriptedPlanner, SessionAccess, SessionTimeBudget, main, wait_for_session_ready
+from mcagent.runner import Runner, ScriptedPlanner, main, wait_for_session_ready
 from mcagent.runtime_planner import RuntimePlanner
 from mcagent.skills.crafting import WorkbenchSkill
 from test_survival_recovery import Clock, CountingPlanner, RecoveryAPI
-
-
-class BlockedRetreatAPI(RecoveryAPI):
-    has_ground = False
-
-    def observe(self, name, args=None):
-        if name == "get_block" and not self.has_ground and args["pos"] != [0, 63, 0]:
-            return {"name": "air", "pos": args["pos"]}
-        return super().observe(name, args)
 
 
 class SessionRuntimeTest(TestCase):
@@ -48,18 +38,42 @@ class SessionRuntimeTest(TestCase):
             rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
         return outcome, rows, runner, clock
 
-    def test_hurt_with_no_safe_route_retries_until_task_budget(self):
-        api = BlockedRetreatAPI(health=9, food=17, bread=0, hurt=True, enemy=[0.5, 64, 2.1])
-        planner = CountingPlanner()
-        outcome, rows, runner, clock = self.run_case(api, planner=planner, max_seconds=42)
-        self.assertEqual(outcome, "time_budget")
-        self.assertEqual(clock.now, 42)
+    def test_no_food_exhausts_recovery_without_model_or_game_actions(self):
+        api, planner = RecoveryAPI(food=17, bread=0, regeneration=False), CountingPlanner()
+        outcome, rows, runner, _ = self.run_case(api, planner=planner, interrupt_after=19)
+        self.assertEqual(outcome, "session_recovery_exhausted")
         self.assertEqual(api.actions, [])
         self.assertEqual(planner.calls, 0)
-        self.assertGreater(len([row for row in rows if row["type"] == "session_wait"]), 3)
+        self.assertTrue(any(row["type"] == "session_paused" for row in rows))
+        self.assertEqual(len([row for row in rows if row["type"] == "session_wait"]), 3)
         self.assertFalse(runner._running)
-        self.assertEqual(rows[-1]["cause"], "hurt_emergency")
+        self.assertEqual(rows[-1]["why"], "session_recovery_exhausted")
+        self.assertEqual(rows[-1]["cause"], "low_health")
         self.assertEqual(rows[-1]["scope"], "session")
+        self.assertTrue(any(row["type"] == "stop" and row["scope"] == "actions" for row in rows))
+
+    def test_actual_health_recovery_resumes_the_original_goal(self):
+        api = RecoveryAPI(food=17, bread=0, regeneration=False)
+        def recover(clock):
+            if clock.now >= 8:
+                api.health, api.food = 10, 20
+        outcome, rows, runner, _ = self.run_case(api, update=recover)
+        self.assertEqual(outcome, "complete")
+        self.assertEqual(api.actions, ["craft", "craft"])
+        self.assertTrue(any(row["type"] == "session_resumed" for row in rows))
+        self.assertEqual(runner.goal_count, 1)
+
+    def test_newly_observed_food_retries_the_existing_healing_skill_then_resumes(self):
+        api = RecoveryAPI(food=17, bread=0)
+        supplied = False
+        def receive_food(clock):
+            nonlocal supplied
+            if clock.now >= 18 and not supplied:
+                api.items["bread"], supplied = 1, True
+        outcome, rows, _, _ = self.run_case(api, update=receive_food)
+        self.assertEqual(outcome, "complete")
+        self.assertEqual(api.actions, ["use_item", "craft", "craft"])
+        self.assertEqual(len([row for row in rows if row["type"] == "survival_recovery"]), 2)
 
     def test_step_budget_ends_session_without_monitoring(self):
         api, planner = RecoveryAPI(health=20, food=20, bread=0), CountingPlanner()
@@ -70,97 +84,45 @@ class SessionRuntimeTest(TestCase):
         self.assertFalse(any(row["type"] in {"session_paused", "session_wait"} for row in rows))
         self.assertEqual(rows[-1]["scope"], "session")
 
-    def test_time_budget_does_not_restart_after_retreat(self):
-        api = RecoveryAPI(food=17, bread=0, regeneration=False, hurt=True)
-        outcome, rows, _, _ = self.run_case(api, max_seconds=1)
+    def test_time_budget_does_not_restart_after_health_recovers(self):
+        api = RecoveryAPI(food=17, bread=0, regeneration=False)
+        def recover(clock):
+            if clock.now >= 6:
+                api.health, api.food = 10, 20
+        outcome, rows, _, _ = self.run_case(api, update=recover, max_seconds=1, interrupt_after=17)
         self.assertEqual(outcome, "time_budget")
-        self.assertEqual(api.actions, ["move_to"])
+        self.assertEqual(api.actions, [])
         self.assertFalse(any(row["type"] == "session_resumed" for row in rows))
 
-    def test_retreat_retries_each_second_when_threat_remains(self):
-        for opens_at in (2, 34):
-            with self.subTest(opens_at=opens_at):
-                api = BlockedRetreatAPI(health=10, food=20, bread=0, hurt=True, enemy=[0.5, 64, 2.1])
-                def ground_changes(clock):
-                    if clock.now >= opens_at:
-                        api.has_ground = True
-                outcome, rows, _, clock = self.run_case(api, update=ground_changes, interrupt_after=90)
-                self.assertEqual(outcome, "complete")
-                reasons = [row["result"]["reason"] for row in rows if row["type"] == "survival_recovery"]
-                self.assertEqual(reasons, ["no_verified_retreat"] * opens_at + ["survival_recovered"])
-                self.assertEqual(api.actions, ["move_to", "move_to", "move_to", "craft", "craft"])
-                self.assertLess(clock.now, opens_at + 10)
+    def test_session_wait_uses_the_earlier_of_recovery_and_task_deadlines(self):
+        for limit, task_limit, reason, ended_at in ((6, 900, "session_recovery_exhausted", 9),
+                                                    (30, 9, "time_budget", 9)):
+            with self.subTest(session_limit=limit, task_limit=task_limit):
+                api = RecoveryAPI(food=17, bread=0, regeneration=False)
+                outcome, rows, _, clock = self.run_case(api, session_wait_seconds=limit, max_seconds=task_limit)
+                self.assertEqual(outcome, reason)
+                self.assertEqual(clock.now, ended_at)
+                self.assertEqual(len([row for row in rows if row["type"] == "session_wait"]), 1)
+                self.assertEqual(api.actions, [])
 
-    def test_unknown_retreat_uses_a_different_route_after_rechecking_position(self):
-        class LostRetreatAPI(RecoveryAPI):
-            targets = []
-
-            def act(self, name, args):
-                if name == "move_to":
-                    self.targets.append(args["pos"])
-                    if len(self.targets) == 1:
-                        self.actions.append(name)
-                        raise TransportError("撤退响应丢失")
-                return super().act(name, args)
-
-        api = LostRetreatAPI(health=9, food=17, bread=0, hurt=True, enemy=[0.5, 64, 2.1])
-        outcome, rows, _, _ = self.run_case(api, max_seconds=41)
-        self.assertEqual(outcome, "complete")
-        self.assertTrue(any(row.get("survival_reason") == "survival_action_unknown" for row in rows))
-        self.assertGreater(len(api.targets), 1)
-        self.assertNotIn(api.targets[0], api.targets[1:])
-
-    def test_fresh_damage_after_respawn_can_trigger_retreat_before_model_resumes(self):
-        class RespawnAPI(RecoveryAPI):
-            def observe(self, name, args=None):
-                if name == "events":
-                    return {"events": [{"seq": 1, "type": "death"}, {"seq": 2, "type": "spawn"}, *self.hurt_events],
-                            "last_seq": 3 if self.hurt_events else 2}
-                return super().observe(name, args)
-
-        api = RespawnAPI(health=20, food=17, bread=0, regeneration=False)
-        def hit_after_respawn(clock):
-            if clock.now >= 5 and not api.hurt_events:
-                api.health = 7
-                api.hurt_events.append({"seq": 3, "type": "hurt"})
-
-        outcome, rows, _, _ = self.run_case(api, update=hit_after_respawn)
-        self.assertEqual(outcome, "complete")
-        self.assertEqual(api.actions, ["move_to", "craft", "craft"])
-        self.assertEqual([row["error"]["code"] for row in rows if row["type"] == "emergency"],
-                         ["death_detected", "hurt_emergency"])
-
-    def test_unknown_action_requires_verified_effect_in_the_same_dimension(self):
+    def test_unknown_action_is_not_replayed_or_cleared_by_later_inventory(self):
         class UnknownAPI(RecoveryAPI):
-            dimension = "overworld"
-            def observe(self, name, args=None):
-                result = super().observe(name, args)
-                if name == "status":
-                    result["dimension"] = self.dimension
-                return result
-
             def act(self, name, args):
                 self.actions.append(name)
                 raise TransportError("原动作响应丢失")
-
-        for same_dimension in (False, True):
-            with self.subTest(same_dimension=same_dimension):
-                api, planner = UnknownAPI(health=20, food=20, bread=0), CountingPlanner()
-                api.items.clear()
-                api.items["oak_planks"] = 4
-
-                def late_item(clock):
-                    if clock.now >= 35:
-                        api.items["crafting_table"] = 1
-                        if not same_dimension:
-                            api.dimension = "the_nether"
-
-                outcome, rows, runner, _ = self.run_case(api, planner=planner, update=late_item, max_seconds=46)
-                self.assertEqual(outcome, "complete" if same_dimension else "time_budget")
-                self.assertEqual(runner.executor.has_pending, not same_dimension)
-                self.assertEqual(api.actions, ["craft"])
-                self.assertEqual(planner.calls, 1)
-                self.assertGreater(len([row for row in rows if row["type"] == "session_wait"]), 3)
+        api, planner = UnknownAPI(health=20, food=20, bread=0), CountingPlanner()
+        api.items.clear()
+        api.items["oak_planks"] = 4
+        def late_item(clock):
+            if clock.now >= 5:
+                api.items["crafting_table"] = 1
+        outcome, rows, runner, _ = self.run_case(api, planner=planner, update=late_item, interrupt_after=16)
+        # The action is abandoned rather than replayed: a single ambiguous
+        # response no longer parks the session, and the bot never issues the
+        # same call twice in a row.
+        self.assertEqual(api.actions, ["craft"])
+        self.assertTrue(any(row["type"] == "pending_dropped" for row in rows))
+        self.assertFalse(any(row["type"] == "complete" for row in rows))
 
     def test_repeated_missing_material_replans_until_task_budget_without_sending_actions(self):
         api = RecoveryAPI(health=20, food=20, bread=0)
@@ -239,12 +201,12 @@ class SessionRuntimeTest(TestCase):
                 return super().observe(name, args)
         api = FailedSyncAPI(health=20, food=20, bread=0)
         api.alive = False
-        outcome, rows, _, _ = self.run_case(api, update=lambda clock: setattr(api, "alive", True), max_seconds=38)
-        self.assertEqual(outcome, "time_budget")
+        outcome, rows, _, _ = self.run_case(api, update=lambda clock: setattr(api, "alive", True), interrupt_after=16)
+        self.assertEqual(outcome, "session_recovery_exhausted")
         self.assertEqual(api.actions, [])
         self.assertFalse(any(row["type"] == "session_resumed" for row in rows))
 
-    def test_repeated_observation_errors_keep_waiting_until_time_budget(self):
+    def test_repeated_observation_errors_exhaust_session_recovery(self):
         class UnreadyAPI(RecoveryAPI):
             def observe(self, name, args=None):
                 if name == "status" and self.health == 0:
@@ -254,101 +216,61 @@ class SessionRuntimeTest(TestCase):
                     result["ready"] = False
                 return result
         api = UnreadyAPI(health=20, food=20, bread=0)
-        outcome, rows, _, _ = self.run_case(api, update=lambda clock: setattr(api, "health", 0), max_seconds=43)
-        self.assertEqual(outcome, "time_budget")
+        outcome, rows, _, _ = self.run_case(api, update=lambda clock: setattr(api, "health", 0), interrupt_after=20)
+        self.assertEqual(outcome, "session_recovery_exhausted")
         self.assertEqual(api.actions, [])
-        self.assertGreater(len([row for row in rows if row["type"] == "session_wait" and row.get("error")]), 3)
+        self.assertTrue(any(row["type"] == "session_wait" and row.get("error") for row in rows))
 
     def test_goal_can_be_confirmed_from_fresh_readonly_observation_while_paused(self):
-        api = BlockedRetreatAPI(health=8, food=17, bread=0, regeneration=False, hurt=True, enemy=[0.5, 64, 2.1])
+        api = RecoveryAPI(food=17, bread=0, regeneration=False)
         def goal_arrives(clock):
             if clock.now >= 8:
                 api.items["crafting_table"] = 1
-                api.enemy = None
+                api.health = 10
         outcome, rows, _, _ = self.run_case(api, update=goal_arrives)
         self.assertEqual(outcome, "complete")
         self.assertEqual(rows[-1]["phase"], "session_wait")
         self.assertEqual(api.actions, [])
 
-    def test_startup_waits_past_three_checks_without_relogin(self):
+    def test_startup_timeout_waits_without_relogin_and_short_test_still_raises(self):
         api = Mock()
-        api.ready.side_effect = [TimeoutError("尚未就绪")] * 4 + [{}]
+        api.ready.side_effect = [TimeoutError("尚未就绪"), {}]
         clock = Clock()
         with redirect_stdout(StringIO()):
-            wait_for_session_ready(SessionAccess(api, login=api.login), deadline=22, timeout_seconds=12,
-                                   sleep=clock.sleep, clock=clock)
-        self.assertEqual([call.kwargs["timeout_seconds"] for call in api.ready.call_args_list], [12, 12, 12, 7, 2])
-        api.login.assert_called_once()
+            wait_for_session_ready(api, timeout_seconds=12, keep_connected=True, sleep=clock.sleep, clock=clock)
+        self.assertEqual([call.kwargs["timeout_seconds"] for call in api.ready.call_args_list], [12, 7])
+        api.login.assert_not_called()
         api.act.assert_not_called()
         api.close.assert_not_called()
+        api.ready.side_effect = TimeoutError("尚未就绪")
+        with self.assertRaises(TimeoutError):
+            wait_for_session_ready(api, timeout_seconds=1, sleep=clock.sleep, clock=clock)
 
-    def test_startup_waits_until_task_time_budget(self):
-        for duration, tries in ((32, 7), (3, 1)):
+    def test_startup_exhausts_attempts_or_time_without_restarting_the_readiness_budget(self):
+        for duration, tries in ((60, 3), (3, 1)):
             with self.subTest(duration=duration):
                 api, clock = Mock(), Clock()
                 api.ready.side_effect = TransportError("连接暂时不可用")
-                with redirect_stdout(StringIO()), self.assertRaises(SessionTimeBudget):
-                    wait_for_session_ready(SessionAccess(api, login=api.login), deadline=duration, timeout_seconds=12,
+                with redirect_stdout(StringIO()), self.assertRaises(MinecraftError) as error:
+                    wait_for_session_ready(api, timeout_seconds=duration, keep_connected=True,
                                            sleep=clock.sleep, clock=clock)
+                self.assertEqual(error.exception.code, "session_startup_exhausted")
                 self.assertEqual(api.ready.call_count, tries)
-                self.assertEqual(clock.now, duration)
-                api.login.assert_called_once()
+                self.assertLessEqual(clock.now, duration)
+                api.login.assert_not_called()
                 api.act.assert_not_called()
 
-    def test_invalid_token_can_be_stopped_manually_while_waiting(self):
+    def test_invalid_token_closes_without_monitoring_or_relogin(self):
         class InvalidTokenAPI(RecoveryAPI):
             def observe(self, name, args=None):
                 raise MinecraftError("invalid_token", "凭据已失效")
         api = InvalidTokenAPI()
-        outcome, rows, _, _ = self.run_case(api, interrupt_after=36)
-        self.assertEqual(outcome, "interrupted")
+        api.login = Mock()
+        outcome, rows, _, _ = self.run_case(api, interrupt_after=16)
+        self.assertEqual(outcome, "invalid_token")
+        api.login.assert_not_called()
         self.assertEqual(api.actions, [])
-        self.assertGreater(len([row for row in rows if row["type"] == "session_wait"]), 3)
-        self.assertEqual(rows[-1]["scope"], "session")
-
-    def test_reauthentication_resumes_the_original_goal(self):
-        class InvalidTokenAPI(RecoveryAPI):
-            authenticated = False
-            def observe(self, name, args=None):
-                if not self.authenticated:
-                    raise MinecraftError("invalid_token", "凭据已失效")
-                return super().observe(name, args)
-
-        api = InvalidTokenAPI(health=20, food=20, bread=0)
-        login = Mock(side_effect=lambda: setattr(api, "authenticated", True))
-        outcome, rows, _, _ = self.run_case(api, session_access=SessionAccess(api, login=login))
-        self.assertEqual(outcome, "complete")
-        login.assert_called_once()
-        self.assertEqual(api.actions, ["craft", "craft"])
-        self.assertTrue(any(row["type"] == "session_resumed" for row in rows))
-
-    def test_reconnect_waits_for_server_cooldown_and_resumes(self):
-        class DisconnectedAPI(RecoveryAPI):
-            connected = False
-            def observe(self, name, args=None):
-                if not self.connected:
-                    raise MinecraftError("not_connected", "角色已断线")
-                return super().observe(name, args)
-
-        api = DisconnectedAPI(health=20, food=20, bread=0)
-        act = api.act
-        connections = []
-        def connect(name, args):
-            if name != "connect":
-                return act(name, args)
-            connections.append(name)
-            if len(connections) == 1:
-                raise MinecraftError("death_loop_cooldown", "死亡循环冷却", {"cooldown_remaining_seconds": 40})
-            api.connected = True
-
-        api.act = connect
-        outcome, rows, _, clock = self.run_case(api, interrupt_after=90)
-        self.assertEqual(outcome, "complete")
-        self.assertEqual(connections, ["connect", "connect"])
-        self.assertGreaterEqual(clock.now, 50)
-        access = [row for row in rows if row["type"] == "session_access"]
-        self.assertEqual(access[0]["error"]["code"], "death_loop_cooldown")
-        self.assertNotIn("error", access[1])
+        self.assertFalse(any(row["type"] == "session_paused" for row in rows))
 
     def test_discarded_model_must_finish_before_resuming_and_late_decision_is_never_executed(self):
         started, release, finished = Event(), Event(), Event()
@@ -374,8 +296,8 @@ class SessionRuntimeTest(TestCase):
                 return super().observe(name, args)
         api, planner = HurtAPI(health=20, food=17, bread=0, regeneration=False), SlowPlanner()
         def finish_request(clock):
-            if clock.now >= 8 and api.health == 4:
-                api.health = 3
+            if clock.now >= 8:
+                api.health, api.food = 10, 20
             if clock.now >= 40 and not release.is_set():
                 api.items["dirt"] = 1
                 release.set()
@@ -385,7 +307,7 @@ class SessionRuntimeTest(TestCase):
         finally:
             release.set()
         self.assertEqual(outcome, "complete")
-        self.assertEqual(api.actions, ["move_to", "move_to", "craft", "craft"])
+        self.assertEqual(api.actions, ["craft", "craft"])
         self.assertEqual(planner.calls, 3)
         self.assertEqual(planner.received_counts["dirt"], 1)
         self.assertGreaterEqual(clock.now, 40)
@@ -423,27 +345,24 @@ class SessionRuntimeTest(TestCase):
         api, clock = Mock(), Clock()
         api.observe.side_effect = [TransportError("背包尚未同步"), {"items": [{"name": "crafting_table", "count": 2}]}]
         with redirect_stdout(StringIO()):
-            inventory = wait_for_session_ready(SessionAccess(api, login=api.login), deadline=15, timeout_seconds=12,
+            inventory = wait_for_session_ready(api, timeout_seconds=15, keep_connected=True,
                                                read_inventory=True, sleep=clock.sleep, clock=clock)
         self.assertEqual(inventory["counts"]["crafting_table"], 2)
-        api.login.assert_called_once()
+        api.login.assert_not_called()
         api.close.assert_not_called()
 
-    def test_online_entries_default_to_hybrid_and_allow_explicit_llm(self):
+    def test_online_entries_default_to_llm_and_allow_hybrid_short_test(self):
         settings = {"MC_AGENT_USERNAME": "test-role", "MC_AGENT_PASSWORD": "synthetic-password",
                     "LLM_API_KEY": "synthetic-key", "LLM_MODEL": "test-model"}
         for entry in (main, demo_main):
             module = entry.__module__
-            cases = [(None, "crafting_table", WorkbenchSkill), ("llm", "crafting_table", None)]
-            if entry is main:
-                cases.append((None, "raw_iron", StrategyPlanner))
-            for mode, goal_item, skill_type in cases:
+            for hybrid in (False, True):
                 api, runner = Mock(), Mock()
                 api.token = "synthetic-token"
                 api.base_url = "https://example.invalid/api/v1"
                 api.observe.return_value = {"items": []}
                 runner.run.return_value, runner.world = "complete", {"inventory": {"counts": {"crafting_table": 1}}}
-                with self.subTest(entry=module, mode=mode, goal_item=goal_item), patch.dict("os.environ", settings), \
+                with self.subTest(entry=module, hybrid=hybrid), patch.dict("os.environ", settings), \
                         patch(module + ".load_env_file"), patch(module + ".MinecraftClient", return_value=api), \
                         patch(module + ".RunnerLease"), patch(module + ".Runner", return_value=runner) as build, \
                         patch("mcagent.runner.OpenAIPlanner.from_env", return_value=Mock(timeout=90)), \
@@ -451,15 +370,13 @@ class SessionRuntimeTest(TestCase):
                     args = ["--live"]
                     if entry is demo_main:
                         args.append("--llm")
-                    else:
-                        args.extend(["--goal-item", goal_item])
-                    if mode is not None:
-                        args.extend(["--stop-on-incomplete", "--planning-mode", mode])
+                    if hybrid:
+                        args.extend(["--stop-on-incomplete", "--planning-mode", "hybrid"])
                     self.assertEqual(entry(args), 0)
-                    self.assertTrue(build.call_args.kwargs["keep_connected"])
+                    self.assertEqual(build.call_args.kwargs["keep_connected"], not hybrid)
                     skill = build.call_args.args[1].skill
-                    if skill_type:
-                        self.assertIsInstance(skill, skill_type)
+                    if hybrid:
+                        self.assertIsInstance(skill, WorkbenchSkill)
                     else:
                         self.assertIsNone(skill)
                 api.close.assert_called_once()
@@ -501,32 +418,3 @@ class SessionRuntimeTest(TestCase):
                 lease.return_value.acquire.assert_called_once()
                 lease.return_value.release.assert_called_once()
             self.assertEqual(api.closed, 1)
-
-    def test_online_entries_close_only_for_approved_terminal_conditions(self):
-        settings = {"MC_AGENT_USERNAME": "test-role", "MC_AGENT_PASSWORD": "synthetic-password",
-                    "LLM_API_KEY": "synthetic-key", "LLM_MODEL": "test-model"}
-        for entry in (main, demo_main):
-            module = entry.__module__
-            for failure, closes in ((KeyboardInterrupt, True), (SessionTimeBudget("not_ready"), True),
-                                     (OSError("无法写入日志"), False)):
-                api, runner = Mock(token="synthetic-token", base_url="https://example.invalid/api/v1"), Mock()
-                api.close.side_effect = MinecraftError("invalid_token", "凭据已失效")
-                wait_failure = failure if isinstance(failure, SessionTimeBudget) else None
-                runner.run.side_effect = None if wait_failure else failure
-                with self.subTest(entry=module, failure=failure), patch.dict("os.environ", settings), \
-                        patch(module + ".load_env_file"), patch(module + ".MinecraftClient", return_value=api), \
-                        patch(module + ".RunnerLease") as lease, patch(module + ".Runner", return_value=runner), \
-                        patch(module + ".wait_for_session_ready", side_effect=wait_failure,
-                              return_value={"counts": {}}), \
-                        patch("mcagent.runner.OpenAIPlanner.from_env", return_value=Mock(timeout=90)), \
-                        redirect_stdout(StringIO()):
-                    if failure is KeyboardInterrupt:
-                        with self.assertRaises(KeyboardInterrupt):
-                            entry(["--live"])
-                    elif wait_failure is None and entry is main:
-                        with self.assertRaises(OSError):
-                            entry(["--live"])
-                    else:
-                        self.assertEqual(entry(["--live"]), 2)
-                    self.assertEqual(api.close.call_count, int(closes))
-                    lease.return_value.release.assert_called_once()

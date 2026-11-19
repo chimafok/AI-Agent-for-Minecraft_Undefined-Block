@@ -29,6 +29,13 @@ def _counts(world):
     return counts if isinstance(counts, dict) else {}
 
 
+def _pos(world):
+    raw = ((world or {}).get("status") or {}).get("pos")
+    if isinstance(raw, list) and len(raw) == 3:
+        return [math.floor(v) for v in raw]
+    return None
+
+
 def _first(counts, names):
     for name in names:
         if counts.get(name):
@@ -36,21 +43,28 @@ def _first(counts, names):
     return None, 0
 
 
+# Crafting needs the table within arm's reach (the executor enforces 4.5), not
+# merely somewhere in the observed chunk.  Using the same radius here stops the
+# strategy from insisting "the table is placed" while C rejects every craft.
+TABLE_REACH = 4.0
+
+
 def _table_in_reach(world):
-    return _placed(world, "crafting_table", max_distance=tg.CRAFTING_TABLE_REACH)
+    return _placed(world, "crafting_table", max_distance=TABLE_REACH)
 
 
 def _placed(world, name, max_distance=64):
     """True when an observed block of ``name`` is reasonably close."""
-    home = ((world or {}).get("status") or {}).get("pos")
-    if not isinstance(home, list) or len(home) != 3:
+    home = _pos(world)
+    if home is None:
         return False
     for block in (world or {}).get("blocks") or []:
-        if block.get("invalidated") or block.get("name") != name:
+        if block.get("name") != name:
             continue
         pos = block.get("pos")
         if isinstance(pos, list) and len(pos) == 3:
-            if math.dist(pos, home) <= max_distance:
+            if max(abs(pos[0] - home[0]), abs(pos[1] - home[1]),
+                   abs(pos[2] - home[2])) <= max_distance:
                 return True
     return False
 
@@ -141,10 +155,19 @@ def quick_action(world, goal_item=None):
                 "action": "craft", "args": {"item": "stick", "count": 4}}
 
     # --- wooden pickaxe -------------------------------------------------
-    if (_allows(allowed, "wooden_pickaxe") and not has_any_pick and _table_in_reach(world)
+    if (_allows(allowed, "wooden_pickaxe") and not has_any_pick
+            and _table_in_reach(world)
             and total_planks >= 3 and counts.get("stick", 0) >= 2):
         return {"reason": "quick: craft the wooden pickaxe",
                 "action": "craft", "args": {"item": "wooden_pickaxe", "count": 1}}
+
+    # --- iron pickaxe ---------------------------------------------------
+    # Upgrade as soon as iron is affordable: wooden sets waste logs, and a
+    # stone pickaxe cannot mine the ores the later goals need.
+    if (_allows(allowed, "iron_pickaxe") and counts.get("iron_ingot", 0) >= 3
+            and not counts.get("iron_pickaxe") and _table_in_reach(world)):
+        return {"reason": "quick: upgrade to an iron pickaxe",
+                "action": "craft", "args": {"item": "iron_pickaxe", "count": 1}}
 
     # --- stone pickaxe --------------------------------------------------
     has_stone_or_better = any(counts.get(tool) for tool in
