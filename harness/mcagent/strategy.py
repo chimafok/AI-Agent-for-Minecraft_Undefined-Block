@@ -1305,8 +1305,13 @@ def gather_decision(world, target):
                 must_climb = vertical > 1 and (horizontal <= 3.5 or path_failed(world))
                 if must_climb:
                     bag = _counts(world)
+                    # Plan the tower before building it: this many layers need
+                    # this many blocks.  Dig the whole batch first; alternating
+                    # dig/stack one block at a time is the loop we kept hitting.
+                    need_layers = max(1, int(math.ceil(vertical)))
+                    stackable = _placeable_blocks(bag)
                     material = _stack_material(bag)
-                    if material is not None:
+                    if stackable >= need_layers and material is not None:
                         if headroom_ok(world):
                             return {"reason": f"stack up toward {block_pos}",
                                     "action": "pillar",
@@ -1314,12 +1319,11 @@ def gather_decision(world, target):
                         ceiling = ceiling_dig_decision(world)
                         if ceiling is not None:
                             return ceiling
-                    # Nothing spare in the bag: dig a fresh cheap block rather
-                    # than spending mainline stone or wood.
+                    # Short of the planned batch: dig a fresh same-level block.
                     step = pick_step_block(world)
                     if step is not None:
-                        return {"reason": (f"dig {step['name']} to stack toward "
-                                           f"{block_pos}"),
+                        return {"reason": (f"dig {step['name']} toward {block_pos} "
+                                           f"({stackable}/{need_layers} blocks)"),
                                 "action": "dig",
                                 "args": {"pos": [int(v) for v in step["pos"]],
                                          "collect": True}}
