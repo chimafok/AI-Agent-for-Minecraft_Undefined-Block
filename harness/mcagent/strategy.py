@@ -1811,6 +1811,180 @@ def unstick_decision(world):
     return None
 
 
+# ---------------------------------------------------------------------------
+# Stage machine
+# ---------------------------------------------------------------------------
+# The old flow was a tower of ifs: every new rule fought the previous one and
+# the agent kept re-deciding the same thing.  This replaces the "what next"
+# question with an explicit ladder, so progress is monotone and each stage has
+# one job.
+STAGES = ("tools", "stock", "station", "mine", "smelt", "done")
+
+_GEAR_TARGETS = {
+    "wooden": ("wooden_pickaxe",),
+    "stone": ("stone_pickaxe",),
+    "iron": ("iron_pickaxe",),
+}
+
+
+def current_stage(world, goal_item=None):
+    """Which rung of the ladder the bot is on."""
+    counts = _counts(world)
+    if goal_item in (None, ""):
+        # No pinned goal: leave the objective ranking (and the model) alone.
+        return "done"
+    if goal_item == "iron_ingot":
+        # Tools first: nothing else can be mined bare-handed.
+        if not any(counts.get(tool) for tool in
+                   ("stone_pickaxe", "iron_pickaxe", "diamond_pickaxe")):
+            return "tools"
+        if tool_material(counts) == "iron" and not counts.get("iron_pickaxe"):
+            return "tools"
+        # Then supplies, so the mine trip is not interrupted for wood.
+        if any(tg.count_of(counts, name) < target
+               for name, target in SURPLUS_TARGETS.items()):
+            return "stock"
+        # Then the furnace, which needs a table plus eight cobble.
+        if not counts.get("furnace") and not station_available(world, "furnace"):
+            return "station"
+        if not counts.get("iron_ingot"):
+            ore = tg.count_of(counts, "raw_iron")
+            if ore or counts.get("iron_ore"):
+                return "smelt"
+            return "mine"
+        return "done"
+    return "mine"
+
+
+def stage_decision(world, stage, goal_item=None):
+    """One concrete action for the current stage, or None to fall through."""
+    counts = _counts(world)
+    prefix = ""
+    if stage == "tools":
+        material = tool_material(counts)
+        want = _GEAR_TARGETS.get(material, ("stone_pickaxe",))[0]
+        if not counts.get(want):
+            craft = ready_craft({"craft": [{"abstract": want, "item": want,
+                                            "count": 1, "kind": "craft"}]},
+                                counts, world)
+            if craft:
+                return {"reason": f"{prefix}make the {want}",
+                        "action": "craft", "args": {"item": want, "count": 1}}
+            # Materials missing: gather what the recipe needs.
+            recipe = tg.RECIPES.get(want) or {}
+            for ingredient in (recipe.get("inputs") or {}):
+                abstract = _abstract_for_concrete(ingredient)
+                if abstract is None:
+                    continue
+                if tg.count_of(counts, abstract) > 0:
+                    continue
+                target = pick_candidate(world, GATHER_BLOCKS.get(abstract, (ingredient,)))
+                if target:
+                    decision = gather_decision(world, target)
+                    if decision:
+                        return decision
+                radius, limit = search_radius(world, GATHER_BLOCKS.get(abstract, (ingredient,)))
+                if radius is not None:
+                    return {"reason": f"{prefix}need {ingredient} for the {want}",
+                            "action": "find_blocks",
+                            "args": {"types": list(GATHER_BLOCKS.get(abstract, (ingredient,))),
+                                     "radius": radius, "limit": limit}}
+        return None
+
+    if stage == "stock":
+        for name, target in SURPLUS_TARGETS.items():
+            if tg.count_of(counts, name) >= target:
+                continue
+            names = GATHER_BLOCKS.get(name, (name,))
+            target_block = pick_candidate(world, names)
+            if target_block:
+                decision = gather_decision(world, target_block)
+                if decision:
+                    decision["reason"] = f"{prefix}stock up on {name}: " + decision["reason"]
+                    return decision
+            radius, limit = search_radius(world, names)
+            if radius is not None:
+                return {"reason": f"{prefix}stock up on {name}",
+                        "action": "find_blocks",
+                        "args": {"types": list(names), "radius": radius, "limit": limit}}
+        return None
+
+    if stage == "station":
+        # Need a table in reach (or in hand) and eight cobble for the furnace.
+        if counts.get("crafting_table") and not station_available(world, "crafting_table"):
+            return {"reason": f"{prefix}place the crafting table",
+                    "action": "place", "args": {"item": "crafting_table"}}
+        if not station_available(world, "crafting_table"):
+            target_block = pick_candidate(world, ("crafting_table",), max_risk=3,
+                                          avoid_mobs=False)
+            if target_block:
+                return {"reason": f"{prefix}walk to the crafting table",
+                        "action": "move_to",
+                        "args": {"pos": [int(v) for v in target_block["pos"]], "range": 2}}
+            if tg.count_of(counts, "plank") + tg.count_of(counts, "planks") >= 4:
+                return {"reason": f"{prefix}make a crafting table",
+                        "action": "craft", "args": {"item": "crafting_table", "count": 1}}
+            return None
+        if counts.get("cobblestone", 0) < 8:
+            target_block = pick_candidate(world, GATHER_BLOCKS["cobblestone"])
+            if target_block:
+                return gather_decision(world, target_block)
+            return {"reason": f"{prefix}need cobblestone for a furnace",
+                    "action": "find_blocks",
+                    "args": {"types": list(GATHER_BLOCKS["cobblestone"]),
+                             "radius": SEARCH_RADIUS, "limit": 16}}
+        if not counts.get("furnace"):
+            return {"reason": f"{prefix}craft the furnace",
+                    "action": "craft", "args": {"item": "furnace", "count": 1}}
+        return None
+
+    if stage == "mine":
+        # Find the ore.  Underground ore is only visible once we are low
+        # enough, so descending is part of mining rather than a separate task.
+        names = GATHER_BLOCKS.get("raw_iron", ("iron_ore", "deepslate_iron_ore"))
+        ore = pick_candidate(world, names)
+        if ore:
+            decision = gather_decision(world, ore)
+            if decision:
+                return decision
+            return {"reason": f"{prefix}dig the ore at {ore.get('pos')}",
+                    "action": "find_blocks",
+                    "args": {"types": list(names), "radius": SEARCH_RADIUS, "limit": 8}}
+        home = _pos(world)
+        if home is not None and home[1] > 24:
+            descend = descend_decision(world, target_y=16)
+            if descend:
+                return descend
+        return {"reason": f"{prefix}look for iron ore",
+                "action": "find_blocks",
+                "args": {"types": list(names), "radius": SEARCH_RADIUS, "limit": 8}}
+
+    if stage == "smelt":
+        furnace = pick_candidate(world, ("furnace",), max_risk=3, avoid_mobs=False)
+        if furnace:
+            home = _pos(world)
+            pos = furnace.get("pos")
+            gap = _distance(home, pos) if home is not None else None
+            if isinstance(gap, (int, float)) and gap > REACH:
+                return {"reason": f"{prefix}walk to the furnace",
+                        "action": "move_to",
+                        "args": {"pos": [int(v) for v in pos], "range": 2}}
+            recipe = tg.RECIPES.get("iron_ingot") or {}
+            ingredients = [{"op": "put", "from": "inventory", "item": name,
+                            "count": amount}
+                           for name, amount in (recipe.get("inputs") or {}).items()]
+            return {"reason": f"{prefix}smelt the iron",
+                    "action": "window/act",
+                    "args": {"target": {"pos": [int(v) for v in pos]},
+                             "ops": ingredients + [{"op": "take", "from": "output",
+                                                    "item": "iron_ingot", "count": 1}]}}
+        return {"reason": f"{prefix}need a furnace to smelt",
+                "action": "find_blocks",
+                "args": {"types": ["furnace"], "radius": SEARCH_RADIUS, "limit": 4}}
+
+    return None
+
+
 def decide(world, *, goal=None, goal_item=None):
     """Deterministic decision for a routine step, or None to defer to the LLM.
 
@@ -1922,6 +2096,15 @@ def decide(world, *, goal=None, goal_item=None):
     greeting = chat_decision(world)
     if greeting is not None:
         return greeting
+
+    # The stage ladder decides what this session is working on.  It answers
+    # first so the agent stops re-deriving the whole plan every step; only when
+    # the stage has nothing concrete to say does the older plan machinery run.
+    stage = current_stage(world, goal_item)
+    if stage != "done":
+        staged = stage_decision(world, stage, goal_item)
+        if staged is not None:
+            return staged
 
     # Known-good next steps run first; anything unusual falls through to the
     # full plan derivation below.
