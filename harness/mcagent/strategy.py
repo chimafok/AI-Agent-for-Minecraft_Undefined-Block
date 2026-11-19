@@ -2081,6 +2081,13 @@ def current_stage(world, goal_item=None):
             return "tools"   # upgrade to stone next
         if tool_material(counts) == "iron" and not counts.get("iron_pickaxe"):
             return "tools"
+        # With ore in the bag, smelting outranks any remaining stockpiling:
+        # the goal is one ingot, not a full pantry.
+        if (tg.count_of(counts, "raw_iron") or counts.get("iron_ore")
+                or counts.get("iron_ingot")):
+            if not counts.get("iron_ingot"):
+                return "smelt"
+            return "done"
         # Then supplies, so the mine trip is not interrupted for wood.
         if any(tg.count_of(counts, name) < target
                for name, target in SURPLUS_TARGETS.items()):
@@ -2182,6 +2189,8 @@ def stage_decision(world, stage, goal_item=None):
         for name, target in SURPLUS_TARGETS.items():
             if tg.count_of(counts, name) >= target:
                 continue
+            if name == "log" and not _reachable_wood(world):
+                continue
             names = GATHER_BLOCKS.get(name, (name,))
             target_block = pick_candidate(world, names)
             if target_block:
@@ -2265,6 +2274,15 @@ def stage_decision(world, stage, goal_item=None):
                     "args": {"target": {"pos": [int(v) for v in pos]},
                              "ops": ingredients + [{"op": "take", "from": "output",
                                                     "item": "iron_ingot", "count": 1}]}}
+        # The furnace may still be in the bag: put it down before searching
+        # for one that does not exist.
+        if counts.get("furnace"):
+            return {"reason": f"{prefix}place the furnace to smelt",
+                    "action": "place",
+                    "args": {"item": "furnace", "evidence": None}}
+        if counts.get("cobblestone", 0) >= 8 and counts.get("crafting_table"):
+            return {"reason": f"{prefix}make a furnace to smelt",
+                    "action": "craft", "args": {"item": "furnace", "count": 1}}
         return {"reason": f"{prefix}need a furnace to smelt",
                 "action": "find_blocks",
                 "args": {"types": ["furnace"], "radius": SEARCH_RADIUS, "limit": 4}}
