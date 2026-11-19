@@ -64,6 +64,22 @@ class DirectExecutor:
         if not isinstance(name, str) or not isinstance(args, dict):
             return {"status": "failed", "result": None,
                     "error": {"code": "invalid_decision", "message": "action/args 格式不合法"}}
+        # "wait" is a local harness operation, not a server action: sending it
+        # to api.act raised "not an action endpoint" and crashed the run.
+        if name == "wait":
+            seconds = args.get("seconds", 1)
+            try:
+                seconds = max(0.0, min(float(seconds), 5.0))
+            except (TypeError, ValueError):
+                seconds = 1.0
+            if self.sleep is not None:
+                self.sleep(seconds)
+            else:
+                import time as _time
+                _time.sleep(seconds)
+            self.last_result = {"waited": seconds}
+            self.execution_error = None
+            return {"status": "success", "result": {"waited": seconds}, "error": None}
         try:
             if name in OBSERVE | QUERY_POST:
                 result = self.api.observe(name, args)
@@ -78,6 +94,12 @@ class DirectExecutor:
             self.execution_error = "transport_error"
             return {"status": "failed", "result": None,
                     "error": {"code": "transport_error", "message": str(exc)[:400]}}
+        except ValueError as exc:
+            # api.act raises ValueError for non-action endpoints (or bad args);
+            # report it as a failed action instead of crashing the loop.
+            self.execution_error = "invalid_decision"
+            return {"status": "failed", "result": None,
+                    "error": {"code": "invalid_decision", "message": str(exc)[:400]}}
         self.last_result = result
         self.execution_error = None
         return {"status": "success", "result": result, "error": None}
