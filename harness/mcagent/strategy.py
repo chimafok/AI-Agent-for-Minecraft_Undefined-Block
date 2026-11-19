@@ -819,14 +819,33 @@ def survival_decision(world, allow_fight=False):
     """
     status = _status(world)
     health = _health(status)
+    found = threats(world)
+    closest = found[0] if found else None
 
     if health <= CRITICAL_HEALTH:
+        # A mob in reach outranks eating: foraging at 3 HP next to a zombie is
+        # how the bot died mid-plan.  Fight with a weapon, otherwise get under
+        # cover.
+        distance = closest.get("dist") if closest else None
+        if (closest is not None and closest.get("class") == "melee"
+                and isinstance(distance, (int, float)) and distance <= 3
+                and closest.get("id") is not None):
+            if gear_stage(_counts(world)) >= 1:
+                return {"reason": "critical health, cornered: fight back",
+                        "action": "attack", "args": {"entity_id": closest["id"]}}
+            # Unarmed: get under cover, or at least break contact.
+            bunker = bunker_step(world)
+            if bunker is not None:
+                return bunker
+            flee = flee_decision(world, closest, FLEE_MAX_RADIUS)
+            if flee is not None:
+                return flee
+            return {"reason": "critical health, cornered and unarmed: hold out",
+                    "action": "wait", "args": {"seconds": 1}}
         return food_decision(world)
 
-    found = threats(world)
     if not found:
         return None
-    closest = found[0]
     distance = closest.get("dist")
     ranges = threat_range(world)
     trigger = max(FLEE_TRIGGER_RADIUS,
