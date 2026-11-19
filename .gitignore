@@ -69,3 +69,7 @@ bridge/candidates*.json
 
 # Local LAN bridge (not part of the shared code)
 /bridge/
+
+# Local test env variants
+*.env
+harness/test/exit_report.txt
