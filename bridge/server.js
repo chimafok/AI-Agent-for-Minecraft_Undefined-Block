@@ -339,8 +339,17 @@ const handlers = {
     if (!pos) throw Object.assign(new Error("interact needs a pos"), { code: "invalid_target" });
     const block = b.blockAt(makeVec(pos));
     if (!block || block.name === "air") {
-      throw Object.assign(new Error(`nothing to interact at ${JSON.stringify(pos)}`),
-                          { code: "no_station" });
+      // The cell was valid when the plan was built; wait one tick and retry so a
+      // just-placed station is not reported as missing.
+      await new Promise((r) => setTimeout(r, 400));
+      const retry = b.blockAt(makeVec(pos));
+      if (!retry || retry.name === "air") {
+        throw Object.assign(new Error(`nothing to interact at ${JSON.stringify(pos)}`),
+                            { code: "no_station" });
+      }
+      busy = "interact";
+      try { await b.activateBlock(retry); } finally { busy = null; }
+      return { interacted: retry.name, pos };
     }
     busy = "interact";
     try {

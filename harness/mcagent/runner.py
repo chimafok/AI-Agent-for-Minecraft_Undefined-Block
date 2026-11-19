@@ -1044,8 +1044,8 @@ class Runner:
                     continue
             # Staleness check: a dig/place target that no longer exists in the
             # world the batch was built from is dropped rather than replayed.
-            if name in {"dig", "place"}:
-                pos = args.get("pos")
+            if name in {"dig", "place", "interact", "window/act"}:
+                pos = args.get("pos") or (args.get("target") or {}).get("pos")
                 if isinstance(pos, list) and len(pos) == 3:
                     live = _block_at_world(self.world or {}, pos)
                     # Unobserved is as bad as air here: the batch was built from
