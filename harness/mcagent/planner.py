@@ -72,14 +72,27 @@ def decode_decision(text):
         if parts and parts[-1].strip() == fence:
             parts = parts[:-1]
         text = "\n".join(parts)
-    try:
-        doc = json.loads(text)
-    except json.JSONDecodeError:
-        dec = json.JSONDecoder()
-        first = text.find("{")
-        if first < 0:
-            raise ValueError("model did not return JSON")
-        doc, _ = dec.raw_decode(text[first:])
+    dec = json.JSONDecoder()
+    doc = None
+    attempts = [text]
+    # Thinking models like to wrap the JSON in prose.  Try the raw text first,
+    # then every brace that could start a decision, keeping the one that looks
+    # like an action.
+    positions = [i for i, ch in enumerate(text) if ch == "{"]
+    for start in positions:
+        attempts.append(text[start:])
+    for candidate in attempts:
+        try:
+            parsed, _ = dec.raw_decode(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict) and isinstance(parsed.get("action"), str):
+            doc = parsed
+            break
+        if doc is None and isinstance(parsed, dict):
+            doc = parsed
+    if doc is None:
+        raise ValueError("model did not return JSON")
     if not isinstance(doc, dict):
         raise ValueError("model response must be an object")
     action, args = doc.get("action"), doc.get("args", {})
