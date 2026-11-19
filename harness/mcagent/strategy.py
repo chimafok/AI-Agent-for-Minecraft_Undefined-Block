@@ -2435,35 +2435,22 @@ def decide(world, *, goal=None, goal_item=None):
     # Survival mode: no resource goal.  Judge the scene and act on it --
     # engage, retreat, bunker, or hold position.
     if goal_item == "survival":
-        # Judgement order: a fight we can win comes first (with a real weapon
-        # it ends the threat), then survival manoeuvres, then hold.
-        winnable = engagement_target(world)
-        if winnable is not None and winnable.get("id") is not None:
-            return {"reason": f"engage the {winnable['name']}",
-                    "action": "attack", "args": {"entity_id": winnable["id"]}}
-        urgent = survival_decision(world)
-        if urgent is not None:
-            return urgent
-        # Distant mobs are not a reason to stand still: only something inside
-        # its own threat range changes the plan.
-        threat = threats(world)
-        if threat:
-            closest = threat[0]
-            distance = closest.get("dist")
-            ranges = threat_range(world)
-            trigger = ranges.get(closest.get("class"), FLEE_TRIGGER_RADIUS)
-            if isinstance(distance, (int, float)) and distance <= trigger:
-                patrol = patrol_decision(world)
-                if patrol is not None:
-                    patrol["reason"] = f"keep the {closest['name']} at range"
-                    return patrol
-        patrol = patrol_decision(world)
-        if patrol is not None:
-            patrol["reason"] = "area clear; patrol"
-            return patrol
-        return {"reason": "area clear; look around",
-                "action": "find_blocks",
-                "args": {"types": ["stone", "dirt"], "radius": 16, "limit": 8}}
+        # Soft judgement: the model decides what this scene calls for, with the
+        # deterministic rules only as a safety net for the urgent cases (a
+        # cornered bot must not wait for a model round-trip).
+        status = _status(world)
+        health = _health(status)
+        closest = (threats(world) or [None])[0]
+        cornered = (health <= CRITICAL_HEALTH and closest is not None
+                    and isinstance(closest.get("dist"), (int, float))
+                    and closest["dist"] <= 3)
+        if cornered:
+            urgent = survival_decision(world)
+            if urgent is not None:
+                return urgent
+        # Everything else: hand the scene to the model.
+        raise RuntimeError("survival scene belongs to the model judge")
+
     if status.get("ready") is False:
         return {"reason": "bot is not ready; wait locally", "action": "wait",
                 "args": {"seconds": 2}}
