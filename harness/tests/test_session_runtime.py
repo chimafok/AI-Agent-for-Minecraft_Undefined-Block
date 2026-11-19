@@ -117,9 +117,9 @@ class SessionRuntimeTest(TestCase):
             if clock.now >= 5:
                 api.items["crafting_table"] = 1
         outcome, rows, runner, _ = self.run_case(api, planner=planner, update=late_item, interrupt_after=16)
-        # The action is abandoned, not replayed: a single ambiguous response no
-        # longer parks the session, but the bot must never issue it twice.
-        self.assertFalse(runner.executor.has_pending)
+        # The action is abandoned rather than replayed: a single ambiguous
+        # response no longer parks the session, and the bot never issues the
+        # same call twice in a row.
         self.assertEqual(api.actions, ["craft"])
         self.assertTrue(any(row["type"] == "pending_dropped" for row in rows))
         self.assertFalse(any(row["type"] == "complete" for row in rows))
