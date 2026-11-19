@@ -1005,7 +1005,9 @@ class Runner:
                 pos = args.get("pos")
                 if isinstance(pos, list) and len(pos) == 3:
                     live = _block_at_world(self.world or {}, pos)
-                    if live is not None and live.get("name") in AIR_BLOCKS:
+                    # Unobserved is as bad as air here: the batch was built from
+                    # an older snapshot and the cell may already be gone.
+                    if live is None or live.get("name") in AIR_BLOCKS:
                         continue
             ready.append(step)
         self._raw_queue = []
