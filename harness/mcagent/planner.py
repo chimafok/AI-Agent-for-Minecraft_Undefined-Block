@@ -157,11 +157,21 @@ def _goal_item_of(observation):
 
 
 def _goal_chain(counts, goal_item):
-    """Human-readable 'closest missing step' toward the goal item."""
+    """Human-readable 'closest missing step' toward the goal item.
+
+    Later steps supersede earlier ones: once the smelted product is in the bag,
+    the furnace and the ore that fed it are no longer missing.
+    """
     chain = _GOAL_CHAINS.get(goal_item)
     if not chain:
         return ""
-    missing = [label for label, name in chain if not counts.get(name)]
+    superseded = set()
+    if counts.get("iron_ingot") or counts.get("iron_pickaxe"):
+        superseded |= {"furnace", "iron_ore", "deepslate_iron_ore"}
+    if counts.get("iron_pickaxe") or counts.get("diamond_pickaxe"):
+        superseded |= {"stone_pickaxe", "cobblestone", "wooden_pickaxe", "oak_log"}
+    missing = [label for label, name in chain
+               if not counts.get(name) and name not in superseded]
     if not missing:
         return f"已具备通向 {goal_item} 的全部前置"
     return " → ".join(reversed(missing[:4])) + f" → {goal_item}"
