@@ -19,7 +19,7 @@ import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from . import advancements, escape, strategy
+from . import advancements
 from . import task_graph as tg
 from .api import validate_action
 from .perception import utc_now
@@ -100,6 +100,8 @@ def decode_decision(text):
 
 
 def strategy_hint(observation):
+    from . import strategy
+
     """Compact, human-readable strategy block appended to the model input."""
     world = (observation or {}).get("world") or {}
     counts = (world.get("inventory") or {}).get("counts") or {}
@@ -161,6 +163,8 @@ class StrategyPlanner:
         self.goal_count = goal_count
 
     def decide(self, observation):
+        from . import escape, strategy
+
         # `recent` and `known_positions` live at the top of the observation,
         # not inside `world`; the strategy needs them to notice a failed move.
         world = dict((observation or {}).get("world") or {})
@@ -212,6 +216,8 @@ class StrategyPlanner:
         The observation is attached under ``observations``; the runner records
         it into the world ledger before acting.
         """
+        from . import strategy
+
         if self.api is None:
             return decision
         args = decision.get("args")
@@ -315,21 +321,42 @@ class OpenAIPlanner:
         raise last
 
     def _decide_once(self, observation):
+        messages = self.build_messages(observation)
+        content = self._completion(messages, timeout=self.timeout, thinking=self.enable_thinking, report_thinking=True)
+        try:
+            return decode_decision(content)
+        except ValueError as exc:
+            raise RuntimeError("invalid LLM response; check model response format") from exc
+
+    def choose_skill(self, goal, skills, *, timeout):
+        """Select a locally enumerated option by ID."""
+        messages = [
+            {"role": "system", "content": "Select one available skill for the active Minecraft objective. "
+             "Return a JSON object with one integer field named id."},
+            {"role": "user", "content": json.dumps({"objective": goal, "skills": skills}, ensure_ascii=False)},
+        ]
+        content = self._completion(messages, timeout=timeout, thinking=False, report_thinking=False)
+        selection = json.loads(content)
+        if not isinstance(selection, dict) or type(selection.get("id")) is not int:
+            raise ValueError("skill selection requires an integer id")
+        return selection["id"]
+
+    def _completion(self, messages, *, timeout, thinking, report_thinking):
         # Thinking models spend most of the budget inside reasoning_content, so
         # the token ceiling has to be generous or `content` comes back empty.
-        max_tokens = 16384 if self.enable_thinking else 800
+        max_tokens = 16384 if thinking else (800 if report_thinking else 160)
         payload = {
             "model": self.model, "temperature": 0.1, "max_tokens": max_tokens,
-            "messages": self.build_messages(observation),
+            "messages": messages,
         }
-        if self.enable_thinking:
+        if thinking:
             payload["chat_template_kwargs"] = {"enable_thinking": True}
         req = Request(self.endpoint, data=json.dumps(payload, ensure_ascii=False).encode(),
                       headers={"Authorization": "Bearer " + self.api_key,
                                "Content-Type": "application/json",
                                "User-Agent": "mcagent-harness/1.0"}, method="POST")
         try:
-            with urlopen(req, timeout=self.timeout) as response:
+            with urlopen(req, timeout=timeout) as response:
                 raw = json.loads(response.read().decode())
         except HTTPError as exc:
             body = exc.read().decode(errors="replace")[:500]
@@ -339,14 +366,14 @@ class OpenAIPlanner:
                 raise RuntimeError(f"LLM server error ({exc.code}): {body}") from exc
             raise RuntimeError(f"LLM HTTP {exc.code}: {body}") from exc
         except (URLError, OSError, ValueError) as exc:
-            if self.enable_thinking:
+            if thinking:
                 # Thinking ran past the timeout or ate the whole budget.  Drop
                 # back to a plain completion so the run still makes progress.
                 print(json.dumps({"type": "thinking_fallback",
                                   "why": type(exc).__name__}, ensure_ascii=False),
                       flush=True)
                 self.enable_thinking = False
-                return self._decide_once(observation)
+                return self._completion(messages, timeout=timeout, thinking=False, report_thinking=report_thinking)
             raise RuntimeError(f"LLM API unavailable: {exc}") from exc
         try:
             message = raw["choices"][0]["message"]
@@ -354,7 +381,7 @@ class OpenAIPlanner:
             if isinstance(content, list):
                 content = "".join(x.get("text", "") for x in content if isinstance(x, dict))
             reasoning = message.get("reasoning_content") or message.get("reasoning") or ""
-            if reasoning:
+            if reasoning and report_thinking:
                 # Show the model's reasoning in the live stream; it is never
                 # treated as a decision, only as commentary.
                 snippet = str(reasoning).strip()
@@ -368,6 +395,6 @@ class OpenAIPlanner:
                     content = str(reasoning)
                 else:
                     raise ValueError("empty completion")
-            return decode_decision(content)
+            return content
         except (IndexError, KeyError, TypeError, ValueError) as exc:
             raise RuntimeError("invalid LLM response; check model response format") from exc

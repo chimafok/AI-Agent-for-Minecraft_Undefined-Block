@@ -16,15 +16,17 @@ from uuid import uuid4
 from .api import (MinecraftClient, MinecraftError, TransportError, OBSERVE,
                   QUERY_POST, valid_position)
 from .advancements import COMPLETED_QUERY, completed_from_result
+from .curriculum import CurriculumPlanner, PlanBlocked
 from .planner import OpenAIPlanner, StrategyPlanner, decode_decision
 from .config import DEFAULT_ENV_FILE, load_env_file
 from .perception import normalize_inventory, observe_world, parse_time, record_observation
 from .exploration import rank_targets
-from .executor import Executor
+from .executor import ActionManager
 from .recovery import RecoveryPolicy, sanitize, spatial_attempt
 from .state import RunnerLease
-from .runtime_planner import PlanningInterrupted, RuntimePlanner, decide_with_safety
-from .skills.crafting import LOGS, WorkbenchSkill
+from .runtime_planner import PlanningInterrupted, decide_with_safety
+from .skills.crafting import LOGS
+from .simulation import FakeAPI, StorySimulation
 
 # Stations are placed by us, so they must be watched too: without them in the
 # observation the strategy re-crafts and re-places a table forever, because it
@@ -40,7 +42,7 @@ from .skills.survival import FOODS, SurvivalRecovery
 DEFAULT_GOAL = "从空背包开始，通过采集木头，合成并获得 crafting_table；保持存活。"
 DEFAULT_LOG_FILE = Path(__file__).resolve().parents[2] / "test" / "trajectory.jsonl"
 # Outcomes that mean the session is over rather than paused.
-SESSION_END_OUTCOMES = {"complete", "time_budget", "step_budget", "emergency_stop"}
+SESSION_END_OUTCOMES = {"complete", "time_budget", "step_budget", "emergency_stop", "plan_blocked"}
 OBSERVE_RADIUS = 48
 OBSERVE_BLOCK_LIMIT = 80
 # Craft/window requests on the live server routinely take several seconds and
@@ -239,7 +241,7 @@ class Runner:
             self.watch = WatchPrinter()
         self.world = None
         self.clock, self.max_failures = clock, max_failures
-        self.executor = executor or Executor(api, sleep=sleep, clock=clock)
+        self.executor = executor or ActionManager(api, sleep=sleep, clock=clock)
         self.recovery = RecoveryPolicy(max_attempts=recovery_max_attempts,
                                        max_seconds=recovery_max_seconds)
         self.goal_count, self.block_types = goal_count, block_types
@@ -294,7 +296,7 @@ class Runner:
                 self.known_positions.add(tuple(ent["pos"]))
 
     def _carry_block_searches(self, previous, world):
-        """保留仍有效的方块搜索原始证据，优先使用本轮在该格的观察。"""
+        """保留仍有效的搜索、单格探测和放置证据。"""
         dimension = world["status"].get("dimension")
         if not previous or not dimension or previous.get("status", {}).get("dimension") != dimension:
             return
@@ -303,7 +305,8 @@ class Runner:
         now = datetime.now(timezone.utc)
         for block in previous.get("blocks", []):
             source = block.get("source", {})
-            if (source.get("endpoint") != "find_blocks" or source.get("dimension") != dimension
+            if (source.get("endpoint") not in {"find_blocks", "get_block", "place"}
+                    or source.get("dimension") != dimension
                     or block.get("invalidated") or not valid_position(block.get("pos"), block=True)):
                 continue
             cell = tuple(block["pos"])
@@ -929,6 +932,10 @@ class Runner:
                     continue
                 self.record({"type": "stop", "step": step, "why": exc.reason})
                 return exc.reason
+            except PlanBlocked as exc:
+                self.record({"type": "stop", "scope": "session", "step": step, "why": "plan_blocked",
+                             "error": {"code": "plan_blocked", "message": str(exc)}})
+                return "plan_blocked"
             except (RuntimeError, ValueError, KeyError, TimeoutError, TypeError) as exc:
                 if not self.keep_connected:
                     self.consecutive_failures += 1
@@ -988,7 +995,7 @@ class Runner:
                 row["planning"] = deepcopy(self.planner.last_info)
             self.record(row)
             self.recent.append({
-                "step": step, "action": name, "args": args,
+                "step": step, "action": name, "args": args, "reason": decision["reason"],
                 "result": condensed(result) if result is not None else None,
                 "error": error
             })
@@ -1010,46 +1017,6 @@ class Runner:
                 return "complete"
         self.record({"type": "stop", "why": "step_budget", "step": self.max_steps})
         return "step_budget"
-
-
-class FakeAPI:
-    """Small state simulator for wiring tests, not a Minecraft physics simulator."""
-    def __init__(self):
-        self.items = Counter()
-        self.wood_pos = [2, 64, 0]
-        self.has_wood = True
-        self.actions = []
-
-    def observe(self, name, args=None):
-        if name == "status":
-            return {"pos": [0, 64, 0], "health": 20, "food": 20, "alive": True,
-                    "ready": True, "busy": None, "dimension": "overworld"}
-        if name == "inventory":
-            return {"items": [{"name": k, "count": v} for k, v in self.items.items() if v],
-                    "empty_slots": 35}
-        if name == "events": return {"events": [], "last_seq": 0}
-        if name == "advancements": return {"advancements": []}
-        if name == "get_entities": return {"entities": []}
-        if name == "find_blocks":
-            return {"blocks": [{"name": "oak_log", "pos": self.wood_pos, "dist": 2.0}]
-                    if self.has_wood else []}
-        raise MinecraftError("mock_not_implemented", name)
-
-    def act(self, name, args):
-        self.actions.append(name)
-        if name == "dig" and args.get("pos") == self.wood_pos and self.has_wood:
-            self.items["oak_log"] += 1
-            self.has_wood = False
-            return {"dug": "oak_log", "gained": {"oak_log": 1}}
-        if name == "craft" and args.get("item") == "oak_planks" and self.items["oak_log"] >= 1:
-            self.items["oak_log"] -= 1
-            self.items["oak_planks"] += 4
-            return {"crafted": "oak_planks", "gained": 4}
-        if name == "craft" and args.get("item") == "crafting_table" and self.items["oak_planks"] >= 4:
-            self.items["oak_planks"] -= 4
-            self.items["crafting_table"] += 1
-            return {"crafted": "crafting_table", "gained": 1}
-        raise MinecraftError("missing_ingredients", "mock cannot perform requested action")
 
 
 class ScriptedPlanner:
@@ -1081,7 +1048,7 @@ def main(argv=None):
                             help="Server advancement ID; repeat to complete several in order")
     parser.add_argument("--max-steps", type=int, default=60)
     parser.add_argument("--planning-mode", choices=("hybrid", "llm"), default="hybrid",
-                        help="hybrid 优先使用固定技能；llm 逐轮规划")
+                        help="hybrid 默认用确定性技能；llm 让模型从可用技能选项中选择")
     parser.add_argument("--model-timeout", type=float, default=None,
                         help="Optional model request timeout; defaults to the model client's setting")
     parser.add_argument("--goal-count", type=int, default=1,
@@ -1101,8 +1068,6 @@ def main(argv=None):
     opts = parser.parse_args(argv)
     if any(not ADVANCEMENT_ID.fullmatch(goal) for goal in opts.goal_advancement):
         parser.error("--goal-advancement 需要完整进度 ID")
-    if opts.offline_demo and opts.goal_advancement:
-        parser.error("--offline-demo 仅模拟原木和工作台，进度验收请运行离线回归测试")
     keep_connected = not opts.offline_demo and not opts.stop_on_incomplete
     if (opts.max_steps < 1 or opts.goal_count < 1 or not 1 <= opts.max_seconds <= 28800
             or (opts.model_timeout is not None and not 0 < opts.model_timeout < float("inf"))):
@@ -1112,9 +1077,9 @@ def main(argv=None):
     if not 0 < opts.session_wait_seconds < float("inf"):
         parser.error("--session-wait-seconds 必须为有限正数")
     access = lease = deadline = None
-    skill = None
     if opts.offline_demo:
-        api, planner = FakeAPI(), ScriptedPlanner()
+        api = FakeAPI() if not opts.goal_advancement and opts.goal_item == "crafting_table" else StorySimulation()
+        model = None
     else:
         load_env_file(DEFAULT_ENV_FILE)
         missing = [key for key in ("MC_AGENT_USERNAME", "MC_AGENT_PASSWORD", "LLM_API_KEY", "LLM_MODEL")
@@ -1124,18 +1089,16 @@ def main(argv=None):
                              + f"; edit {DEFAULT_ENV_FILE} or set process environment variables")
         api = MinecraftClient(os.getenv("MC_AGENT_API_URL", "https://apiin.nmo.net.cn/api/v1"),
                               timeout=API_TIMEOUT_SECONDS)
-        if opts.planning_mode == "hybrid":
-            if not opts.goal_advancement and opts.goal_item == "crafting_table" and opts.goal_count == 1:
-                skill = WorkbenchSkill()
-            else:
-                skill = StrategyPlanner(api=api, goal_item=opts.goal_item, goal_count=opts.goal_count)
-        planner = RuntimePlanner(OpenAIPlanner.from_env(), skill=skill, model_timeout=opts.model_timeout)
+        model = OpenAIPlanner.from_env()
         access = SessionAccess(api, login=lambda: api.login(os.environ["MC_AGENT_USERNAME"],
                                                             os.environ["MC_AGENT_PASSWORD"]))
         lease = RunnerLease(os.environ["MC_AGENT_USERNAME"])
         lease.acquire()
         deadline = time.monotonic() + opts.max_seconds
         api.deadline = deadline
+    planner = CurriculumPlanner(model, goal_item=None if opts.goal_advancement else opts.goal_item,
+                                goal_count=opts.goal_count, mode=opts.planning_mode,
+                                model_timeout=opts.model_timeout)
     try:
         initial_seq = 0
         if access is not None:
@@ -1154,7 +1117,7 @@ def main(argv=None):
                         log_file=opts.log, live=opts.live, goal_count=opts.goal_count,
                         keep_connected=keep_connected, session_access=access,
                         session_wait_seconds=opts.session_wait_seconds,
-                        block_types=LOGS + STATIONS + DIGGABLE if skill is not None else None)
+                        block_types=LOGS + STATIONS + DIGGABLE if not opts.offline_demo else None)
         result = runner.run(deadline=deadline)
         print(json.dumps({"outcome": result, "trace": opts.log}, ensure_ascii=False))
         return 0 if result == "complete" else 2

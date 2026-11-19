@@ -33,7 +33,7 @@ cd harness
 python -B -m mcagent.runner --goal "采集木头并制作工作台" --goal-item crafting_table --log ..\test\bot-run.jsonl
 ```
 
-默认目标是采集原木、合成木板并获得工作台，最多 60 轮、900 秒。真实模式默认使用 `--planning-mode hybrid`，优先使用工作台技能或成员 B 的策略，无法给出决策时请求模型。`--planning-mode llm` 可逐轮请求模型，两种模式都由同一个执行器核验动作。确认任务完成、步数或总时间用尽、收到 Ctrl+C 或服务器紧急停止信号时，主动断开 Bot 并注销。总时间包括进服和暂停恢复。一个角色同一时间只运行一个控制程序。
+默认目标是取得工作台，最多 60 轮、900 秒。规划器根据当前进度和背包拆解前置任务，复用采集、合成、放置和熔炼技能。默认 `--planning-mode hybrid` 先用确定性技能。选择 `--planning-mode llm` 后，模型可在有多个选项时选择技能编号。动作由同一个管理器执行和核验。总时限包括进服、游戏动作和会话恢复。
 
 游戏 API 默认是校内端点 `https://apiin.nmo.net.cn/api/v1`。校外运行前设置 `MC_AGENT_API_URL=https://mc-api.windywindie.top/api/v1`。模型 API 默认使用 `https://api.nju-aia.com/v1`，也可通过 `LLM_BASE_URL` 指定兼容 Chat Completions 的服务地址。
 
@@ -45,10 +45,7 @@ PowerShell 测试脚本、临时日志、缓存和整合备份集中放在根目
 
 观察数据保持仓库统一格式：`world.status`、`world.inventory`、`world.events` 和 `world.advancements`。背包同时提供 `items` 槽位明细和 `counts` 物品总数；`goal`、`step`、`recent`、`known_positions` 位于外层。模型提示词、离线规划器和完成判断使用同一结构。
 
-主程序默认通过成员 A 的 `observe_world` 获取观察，并用 `rank_targets` 提供
-`world.blocks/entities/candidates`、来源时间及 `issues/errors`。原始观察账本保存在
-当前 `runner.world`，不会整份发送给模型。现有启动命令和决策格式继续兼容。
-感知接入见 [成员 A 说明](docs/MEMBER_A_README.md)，执行、恢复和日志接口见 [成员 C 接口参考](docs/MEMBER_C_INTERFACES.md)。
+主程序用 `observe_world` 和 `rank_targets` 获取并核验方块、实体和工作站的观察证据。模型仅接收本轮的目标和可选技能。日志保留实际动作、验证结果和任务完成事件。架构见 [Harness 说明](harness/README.md)。
 
 游戏 API 和模型 API 请求均发送 `mcagent-harness/1.0` 客户端标识。游戏 API 的网关错误会显示 HTTP 状态及错误信息。状态改变请求在超时后不会自动重放。
 
@@ -72,10 +69,10 @@ python -B -m mcagent.runner --live --goal-advancement minecraft:story/mine_stone
 
 ## 离线验证
 
-离线演示不连接游戏或模型服务，在 `harness` 目录执行：
+在 `harness` 目录执行以下命令，可用同一规划器和动作管理器离线验证三项进度。
 
 ```powershell
-python -B -m mcagent.runner --offline-demo --log ../test/offline-demo.jsonl
+python -B -m mcagent.runner --offline-demo --goal-advancement minecraft:story/mine_stone --goal-advancement minecraft:story/upgrade_tools --goal-advancement minecraft:story/smelt_iron --log ../test/offline-story.jsonl
 ```
 
 运行测试（工作目录为 `harness`）：

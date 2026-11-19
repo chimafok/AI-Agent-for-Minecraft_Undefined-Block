@@ -1,0 +1,257 @@
+"""Select a task from server progress, then execute one step of a registered skill."""
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from math import floor
+
+from . import advancements, task_graph
+from .api import valid_position
+from .exploration import rank_targets
+from .recovery import spatial_attempt
+from .skills.smelting import smelt
+from .skills.survival import FOOD_PRIORITY
+from .skills.workstations import APPROACH_RANGE, placement, stations, within_reach
+
+
+class PlanBlocked(RuntimeError):
+    """The current observations contain no actionable next step."""
+
+
+@dataclass(frozen=True)
+class SkillStep:
+    skill: str
+    target: str
+    action: str
+    args: dict
+
+    def decision(self):
+        return {"reason": f"{self.skill} {self.target}", "action": self.action, "args": self.args}
+
+
+TABLE = "crafting_table"
+FURNACE = "furnace"
+RESOURCES = {**task_graph.GATHER_BLOCKS, "cobblestone": ("stone", "cobblestone")}
+SEARCH_RADII = (24, 48, 64)
+ROUTE_FAILURES = {"path_not_found", "stalled", "postcondition_failed", "out_of_reach",
+                  "no_such_entity", "nothing_to_dig", "invalid_target", "target_attempt_exhausted"}
+PLACEMENT_FAILURES = {"no_support", "occupied", "blocked_by_self", "place_failed", "ungrounded_target"}
+CRAFT_FAILURES = {"need_crafting_table", "missing_ingredients", "no_window", "no_recipe"}
+
+
+class SkillLibrary:
+    """Expand dependencies and offer only steps grounded in current observations."""
+
+    def __init__(self, observation):
+        snapshot = observation["world"]
+        self.world = {**snapshot, "observations": snapshot.get("ledger", snapshot.get("observations", {}))}
+        self.counts = snapshot["inventory"]["counts"]
+        pos = snapshot["status"].get("pos")
+        self.feet = tuple(map(floor, pos)) if valid_position(pos) else None
+        self.recent = observation.get("recent", [])
+        self.blocked = {(action, tuple(pos), reach)
+                        for action, pos, reach in observation.get("exhausted_targets", [])}
+        self.blocked.update(spatial_attempt(row) for row in self.recent
+                            if row.get("action") in {"dig", "move_to"}
+                            and (row.get("error") or {}).get("code") in ROUTE_FAILURES)
+        self.workstations = {name: stations(self.world, name) for name in (TABLE, FURNACE)}
+
+    def allowed(self, step):
+        key = spatial_attempt(step.decision())
+        if key in self.blocked:
+            return False
+        return not any(row.get("action") == step.action and row.get("args") == step.args
+                       and (row.get("error") or {}).get("code") in PLACEMENT_FAILURES
+                       for row in self.recent)
+
+    def craft_rejected(self, step):
+        for row in reversed(self.recent):
+            action, error = row.get("action"), row.get("error") or {}
+            if not error and action in {"craft", "move_to", "dig", "place"}:
+                return False
+            if action == "craft" and row.get("args") == step.args and error.get("code") in CRAFT_FAILURES:
+                return True
+        return False
+
+    def approaches(self, name):
+        steps = [SkillStep("approach_station", name, "move_to", {"pos": t["pos"], "range": APPROACH_RANGE})
+                 for t in self.workstations[name] if not within_reach(t)
+                 and not any(action == "move_to" and pos == tuple(t["pos"])
+                             for action, pos, _ in self.blocked)]
+        return [step for step in steps if self.allowed(step)]
+
+    def ensure_station(self, name):
+        if self.counts.get(name):
+            action = placement(self.world, name, self.recent)
+            if action:
+                step = SkillStep("prepare_station", name, *action)
+                if self.allowed(step):
+                    return [step]
+        return self.approaches(name)
+
+    def plan(self, objective, *, advancement=False, count=1):
+        placed = {name for name, targets in self.workstations.items()
+                  if any(map(within_reach, targets)) or self.approaches(name)}
+        if advancement:
+            plan = task_graph.plan_for_advancement(objective, self.counts, stations_placed=placed)
+        else:
+            plan = task_graph.plan_materials(objective, count, self.counts, stations_placed=placed)
+        return task_graph.next_prerequisite_plan(plan, self.counts, placed)
+
+    def options(self, plan):
+        if plan.get("ready"):
+            if not plan.get("action"):
+                return [SkillStep("confirm_advancement", plan["goal"], "wait", {"seconds": 1})]
+            return []
+        for job in plan["craft"]:
+            recipe = task_graph.RECIPES[job["abstract"]]
+            station = recipe["station"]
+            nearby = next((t for t in self.workstations.get(station, ()) if within_reach(t)), None)
+            if job["kind"] == "smelt" and nearby:
+                action = smelt(job["item"], nearby["pos"], self.counts, self.recent)
+                if action:
+                    step = SkillStep("smelt", job["item"], action["action"], action["args"])
+                    if self.allowed(step):
+                        return [step]
+            # A planned batch can include resources still missing. Do one full
+            # recipe with the inventory we actually have and then replan.
+            if not all(task_graph.count_of(self.counts, item) >= amount for item, amount in recipe["inputs"].items()):
+                continue
+            if station and nearby is None:
+                preparation = self.ensure_station(station)
+                if preparation:
+                    return preparation
+                continue
+            if job["kind"] == "craft":
+                step = SkillStep("craft", job["item"], "craft", {"item": job["item"], "count": recipe["output"]})
+                if not self.craft_rejected(step):
+                    return [step]
+                if station and (preparation := self.ensure_station(station)):
+                    return preparation
+        for item in plan["gather"]:
+            steps = self.collect(item)
+            if steps:
+                return steps
+        for item in plan.get("kill", {}):
+            options = self.hunt(item)
+            if options:
+                return options
+        return []
+
+    def collect(self, item):
+        resource = "log" if any(item == prefix + "_log" for prefix in task_graph.WOOD_PREFIXES) else item
+        types = RESOURCES.get(resource, (item,))
+        choices = []
+        for target in rank_targets(self.world, [*types, "item"], limit=40):
+            if target["kind"] == "entity":
+                label = target.get("item") or ""
+                product, separator, number = label.rpartition("x")
+                if separator and number.isdecimal():
+                    label = product
+                if label not in (types if resource == "log" else (item,)):
+                    continue
+                step = SkillStep("pick_up", label, "move_to", {"entity_id": target["id"]})
+            elif ("dig" not in target or target["risk"] >= 0.75
+                  or (self.feet and (p := target["pos"])[0] == self.feet[0]
+                      and p[2] == self.feet[2] and p[1] < self.feet[1])):
+                continue
+            elif target["distance"] <= 2.5:
+                expected = target["name"] if resource == "log" else item
+                step = SkillStep("collect", expected, "dig", {**target["dig"], "expected_item": expected})
+            else:
+                step = SkillStep("approach_resource", item, "move_to", {"pos": target["pos"], "range": 2})
+            if self.allowed(step):
+                choices.append(step)
+        if choices:
+            return choices[:6]
+        attempted = {row["args"].get("radius") for row in self.recent if row.get("action") == "find_blocks"
+                     and row["args"].get("types") == list(types)}
+        for radius in SEARCH_RADII:
+            if radius not in attempted:
+                return [SkillStep("survey", item, "find_blocks", {"types": list(types), "radius": radius, "limit": 24})]
+        return []
+
+    def hunt(self, item):
+        target = task_graph.KILL_DROPS[item]["target"]
+        return [SkillStep("hunt", target, "attack", {"entity_id": mob["id"]})
+                for mob in rank_targets(self.world, [target], radius=24, limit=3)
+                if mob["kind"] == "entity" and mob["risk"] < 0.75]
+
+
+class CurriculumPlanner:
+    """A model may choose a listed skill. The harness owns the action and arguments."""
+
+    def __init__(self, model=None, *, goal_item=None, goal_count=1, mode="hybrid", model_timeout=None,
+                 clock=time.monotonic):
+        self.model_client = model
+        self.api_key = getattr(model, "api_key", None)
+        self.goal_item, self.goal_count = goal_item, goal_count
+        self.mode, self.model_timeout, self.clock = mode, model_timeout, clock
+        self.deadline, self.model_calls, self.last_info = None, 0, {}
+
+    @property
+    def model(self):
+        return getattr(self.model_client, "model", None)
+
+    def set_deadline(self, deadline):
+        self.deadline = deadline
+
+    def decide(self, observation, *, request_model=False):
+        skills = SkillLibrary(observation)
+        status = skills.world["status"]
+        food = next((name for name in FOOD_PRIORITY if skills.counts.get(name)), None)
+        if food and isinstance(status.get("food"), (int, float)) and status["food"] <= 8:
+            return self._choose("eat", [SkillStep("eat", food, "use_item", {"item": food})], False)
+        goal = observation.get("goal_advancement")
+        if goal or self.goal_item:
+            goal = goal or self.goal_item
+            plan = skills.plan(goal, advancement=bool(observation.get("goal_advancement")), count=self.goal_count)
+            candidates = skills.options(plan) if plan else []
+        else:
+            completed = advancements.completed_from_world(skills.world)
+            ranked = []
+            for objective in task_graph.ADVANCEMENT_PLANS:
+                meta = advancements.get(objective) or {}
+                if (objective in completed or meta.get("scored") != "yes"
+                        or not meta.get("points") or not advancements.requirements_met(objective, completed)):
+                    continue
+                plan = skills.plan(objective, advancement=True)
+                if plan and (steps := skills.options(plan)):
+                    cost = max(1, task_graph.estimate_cost(plan, skills.counts))
+                    ranked.append((meta["points"] / cost, objective, steps))
+            if not ranked and "minecraft:story/mine_stone" not in completed:
+                goal = "minecraft:story/mine_stone"
+                candidates = skills.options(skills.plan(goal, advancement=True))
+            elif ranked:
+                _, goal, candidates = max(ranked, key=lambda candidate: candidate[0])
+            else:
+                goal, candidates = "scored advancements", []
+        if not candidates:
+            self.last_info = {"source": "skill", "objective": goal, "model_calls": self.model_calls}
+            raise PlanBlocked(f"No executable skill for {goal}")
+        return self._choose(goal, candidates, request_model or self.mode == "llm")
+
+    def force_model(self, observation):
+        return self.decide(observation, request_model=True)
+
+    def _choose(self, goal, candidates, consult):
+        started = self.clock()
+        selected = 0
+        source = "skill"
+        if consult and self.model_client is not None and len(candidates) > 1:
+            remaining = self.deadline - started if self.deadline is not None else float("inf")
+            if remaining > 0:
+                timeout = min(self.model_client.timeout, self.model_timeout or float("inf"), remaining)
+                self.model_calls += 1
+                try:
+                    index = self.model_client.choose_skill(goal, [{"id": i, "skill": s.skill, "target": s.target,
+                                                                  "position": s.args.get("pos")}
+                                                                 for i, s in enumerate(candidates)], timeout=timeout)
+                    if type(index) is int and 0 <= index < len(candidates):
+                        selected, source = index, "model_skill"
+                except (RuntimeError, ValueError, TimeoutError):
+                    source = "skill_fallback"
+        step = candidates[selected]
+        self.last_info = {"source": source, "objective": goal, "skill": step.skill, "model_calls": self.model_calls,
+                          "elapsed_ms": round((self.clock() - started) * 1000, 3)}
+        return step.decision()

@@ -15,6 +15,7 @@ from .recovery import sanitize
 from .skills.crafting import prepare_craft
 from .skills.survival import (PASSABLE, SOLID_FLOORS, SurvivalMonitor, check_status,
                              check_survival, prepare_item_action)
+from .skills.workstations import stations, within_reach
 from .state import normalize_event_window
 
 _CONTEXT_LOCK = Lock()
@@ -45,7 +46,7 @@ class _ClientExecution:
         self.survival = SurvivalMonitor(clock=clock)
 
 
-class Executor:
+class ActionManager:
     def __init__(self, api, *, sleep=time.sleep, clock=time.monotonic,
                  verification_attempts=3, verification_interval=0.25,
                  verification_seconds=5):
@@ -446,9 +447,8 @@ class Executor:
         check_survival(name, world["status"], inventory, target)
         if name == "craft":
             spec = prepare_craft(args, inventory)
-            if spec["needs_table"] and not any(target["distance"] <= 4.5
-                                               for target in rank_targets(world, ["crafting_table"])):
-                raise MinecraftError("need_crafting_table", "需要已观察到且在附近的工作台，背包中的工作台尚未放置")
+            if spec["needs_table"] and not any(map(within_reach, stations(world, "crafting_table"))):
+                raise MinecraftError("need_crafting_table", "需要在合成距离内的工作台")
         elif name == "dig":
             expected_item = args.pop("expected_item", None)
             if expected_item is not None and (not isinstance(expected_item, str) or not expected_item.strip()):
@@ -785,3 +785,6 @@ class Executor:
             return outcome
         finally:
             self.context.lock.release()
+
+
+Executor = ActionManager

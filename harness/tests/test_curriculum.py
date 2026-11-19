@@ -1,0 +1,79 @@
+"""Regression checks for the production task and skill path."""
+import json
+import tempfile
+from pathlib import Path
+from unittest import TestCase
+
+from mcagent.curriculum import CurriculumPlanner
+from mcagent.perception import normalize_world
+from mcagent.runner import FakeAPI, Runner
+
+
+def snapshot(pos, *, blocks, counts=None, entities=(), recent=()):
+    world = normalize_world({
+        "status": {"pos": pos, "ready": True, "alive": True, "dimension": "overworld", "health": 20, "food": 20},
+        "inventory": {"items": [{"name": item, "count": count} for item, count in (counts or {}).items()]},
+        "find_blocks": {"blocks": [{"name": name, "pos": cell} for name, cell in blocks]},
+        "get_entities": {"entities": entities},
+    })
+    return {"world": world, "recent": recent, "goal": "Test a local skill"}
+
+
+class CurriculumTest(TestCase):
+    def test_table_at_logged_boundary_requires_movement_and_failed_route_replans(self):
+        table = [-12325, 69, -12236]
+        obs = snapshot([-12321.7, 69, -12232.5],
+                       blocks=[("crafting_table", table)],
+                       counts={"cobblestone": 4, "oak_planks": 3, "stick": 2,
+                               "wooden_pickaxe": 1, "oak_log": 1})
+        planner = CurriculumPlanner(goal_item="stone_pickaxe")
+        attempt = planner.decide(obs)
+        self.assertEqual(attempt["action"], "move_to")
+        self.assertEqual(attempt["args"]["pos"], table)
+        obs["recent"] = [{**attempt, "error": {"code": "postcondition_failed"}}]
+        rebuild = planner.decide(obs)
+        self.assertEqual(rebuild["action"], "craft")
+        self.assertEqual(rebuild["args"]["item"], "oak_planks")
+
+    def test_distant_skeleton_does_not_start_a_shaft(self):
+        obs = snapshot([0, 64, 0], blocks=[("stone", [1, 64, 0]), ("stone", [0, 63, 0])],
+                       counts={"wooden_pickaxe": 1},
+                       entities=[{"name": "skeleton", "type": "hostile", "id": 9, "pos": [0, 64, 19]}])
+        decision = CurriculumPlanner(goal_item="cobblestone").decide(obs)
+        self.assertEqual(decision["args"]["pos"], [1, 64, 0])
+
+    def test_model_returns_an_option_index_and_cannot_supply_game_arguments(self):
+        class Model:
+            timeout = 20
+
+            def choose_skill(self, goal, options, *, timeout):
+                self.options = options
+                self.timeout_used = timeout
+                return self.result
+
+        obs = snapshot([0, 64, 0], blocks=[("oak_log", [1, 64, 0]), ("birch_log", [2, 64, 0])])
+        model = Model()
+        agent = CurriculumPlanner(model, goal_item="crafting_table", mode="llm",
+                                  model_timeout=3, clock=lambda: 5)
+        agent.set_deadline(7)
+        model.result = 1
+        self.assertEqual(agent.decide(obs)["args"]["pos"], [2, 64, 0])
+        self.assertEqual(model.timeout_used, 2)
+        self.assertEqual({choice["skill"] for choice in model.options}, {"collect"})
+        model.result = {"action": "dig", "args": {"pos": [100, 64, 0]}}
+        self.assertEqual(agent.decide(obs)["args"]["pos"], [1, 64, 0])
+
+    def test_exhausted_search_ends_with_an_explicit_blocker(self):
+        api = FakeAPI()
+        api.has_wood = False
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "blocked.jsonl"
+            runner = Runner(api, CurriculumPlanner(goal_item="crafting_table"),
+                            max_steps=15, keep_connected=True, log_file=path)
+            outcome = runner.run()
+            rows = [json.loads(line) for line in path.read_text("utf-8").splitlines()]
+        self.assertEqual(outcome, "plan_blocked")
+        self.assertEqual([r["decision"]["args"]["radius"] for r in rows if r["type"] == "trace"],
+                         [24, 48, 64])
+        self.assertEqual(rows[-1]["why"], "plan_blocked")
+        self.assertEqual(api.actions, [])
