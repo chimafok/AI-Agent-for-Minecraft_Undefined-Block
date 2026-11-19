@@ -1099,11 +1099,16 @@ def pick_candidate(world, names, max_risk=2, avoid_mobs=True):
     """
     best = None
     fallback = None
+    abandoned = world.get("_abandoned") or set()
     for target in _candidates(world):
         if target.get("kind") != "block":
             continue
         if target.get("name") not in names:
             continue
+        if abandoned:
+            key = (target.get("name"), tuple(target.get("pos") or ()))
+            if key in abandoned:
+                continue
         risk = target.get("risk")
         if isinstance(risk, (int, float)) and risk > max_risk:
             continue

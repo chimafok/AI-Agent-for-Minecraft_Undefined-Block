@@ -411,6 +411,25 @@ const handlers = {
         const y = pos[1] === undefined || pos[1] === null
           ? (b.entity ? b.entity.position.y : 64) : pos[1];
         const range = args.range === undefined ? 1 : args.range;
+        // Getting off a tower: the pathfinder refuses a 3+ block drop, so the
+        // bot sits up there forever.  When the target is clearly below, step
+        // off the edge first and let gravity do the work.
+        if (b.entity && y < b.entity.position.y - 2) {
+          const here = b.entity.position;
+          const bx0 = Math.floor(here.x), by0 = Math.floor(here.y), bz0 = Math.floor(here.z);
+          const sides = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+          for (const [dx, dz] of sides) {
+            const below = b.blockAt(new Vec3(bx0 + dx, by0 - 1, bz0 + dz));
+            const air = b.blockAt(new Vec3(bx0 + dx, by0, bz0 + dz));
+            if (air && air.name === "air" && below && below.name === "air") {
+              b.setControlState("forward", true);
+              await new Promise((r) => setTimeout(r, 400));
+              b.setControlState("forward", false);
+              await new Promise((r) => setTimeout(r, 700));
+              break;
+            }
+          }
+        }
         await Promise.race([b.pathfinder.goto(new goals.GoalNear(
           Math.floor(pos[0]), Math.floor(y), Math.floor(pos[2]), Math.max(1, range))), expired]);
       }
@@ -456,17 +475,57 @@ const handlers = {
       // first reachable spot next to the bot with solid ground under it.
       const home = b.entity.position;
       const bx = Math.floor(home.x), by = Math.floor(home.y), bz = Math.floor(home.z);
-      const offsets = [[1, 0], [-1, 0], [0, 1], [0, -1], [0, 0]];
-      for (const [dx, dz] of offsets) {
-        const cell = b.blockAt(new Vec3(bx + dx, by, bz + dz));
-        const ground = b.blockAt(new Vec3(bx + dx, by - 1, bz + dz));
-        if (cell && cell.name === "air" && ground && ground.name !== "air") {
-          pos = [bx + dx, by, bz + dz];
-          break;
+      // Never the cell the bot stands in: it is occupied and the server
+      // refuses the placement there.
+      const offsets = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+      // Try the feet level first, then one above: on uneven ground the only
+      // free cell with a solid floor is often beside the head, not the feet.
+      for (const dy of [0, 1, -1]) {
+        for (const [dx, dz] of offsets) {
+          const cell = b.blockAt(new Vec3(bx + dx, by + dy, bz + dz));
+          const ground = b.blockAt(new Vec3(bx + dx, by + dy - 1, bz + dz));
+          if (cell && cell.name === "air" && ground && ground.name !== "air") {
+            pos = [bx + dx, by + dy, bz + dz];
+            break;
+          }
+        }
+        if (pos) break;
+      }
+      if (!pos) {
+        // No ready support nearby: make one.  Put a block down next to the feet
+        // if we carry one, otherwise dig a step out of the column we stand on
+        // so the next placement has a surface.
+        const home2 = b.entity.position;
+        const bx2 = Math.floor(home2.x), by2 = Math.floor(home2.y), bz2 = Math.floor(home2.z);
+        // Any building block will do as a footing, planks included: a table
+        // that cannot be placed is worth less than two planks.
+        const spare = b.inventory.items().find((it) =>
+          ["dirt", "cobblestone", "cobbled_deepslate", "gravel", "sand", "stone"].includes(it.name)
+          || it.name.endsWith("_planks") || it.name.endsWith("_log"));
+        if (spare) {
+          await b.equip(spare, "hand");
+          const side = b.blockAt(new Vec3(bx2 + 1, by2 - 1, bz2));
+          if (side && side.name !== "air") {
+            const targetCell = b.blockAt(new Vec3(bx2 + 1, by2, bz2));
+            if (targetCell && targetCell.name === "air") {
+              try { await b.placeBlock(side, new Vec3(0, 1, 0)); } catch (_) {}
+              await new Promise((r) => setTimeout(r, 250));
+              pos = [bx2 + 1, by2, bz2];
+            }
+          }
+        }
+        if (!pos) {
+          // Last resort: dig the cell beside the feet so its floor becomes the
+          // support surface for the next call.
+          const sideCell = b.blockAt(new Vec3(bx2 + 1, by2 - 1, bz2));
+          if (sideCell && sideCell.name !== "air") {
+            try { await b.dig(sideCell, true); } catch (_) {}
+          }
+          throw Object.assign(new Error("no_support"), { code: "no_support" });
         }
       }
-      if (!pos) throw Object.assign(new Error("no_support"), { code: "no_support" });
     }
+    if (!pos) throw Object.assign(new Error("no_support"), { code: "no_support" });
     const target = b.blockAt(makeVec(pos));
     const base = b.blockAt(makeVec([pos[0], pos[1] - 1, pos[2]]));
     if (!base || base.name === "air") {

@@ -168,6 +168,11 @@ class Runner:
         self._last_decision = None
         # Recent decision signatures, for loop detection.
         self._recent_signatures = []
+        # Target -> consecutive attempts.  A target that consumes this many
+        # steps without progress is abandoned: a different tree is cheaper
+        # than turning one awkward tree into a scaffolding project.
+        self._target_attempts = {}
+        self._abandoned_targets = set()
         self._loop_pending = False
         # Set when an unconfirmed action is abandoned: the next loop iteration
         # observes first instead of immediately re-deciding the same call.
@@ -679,6 +684,26 @@ class Runner:
         window = self._recent_signatures[-4:]
         return len(window) == 4 and len(set(window)) == 1
 
+    TARGET_PATIENCE = 10
+
+    def _track_target(self, decision, step):
+        """Abandon a target that keeps consuming steps without finishing."""
+        if not decision or decision.get("action") in {"wait"}:
+            return
+        args = decision.get("args") or {}
+        pos = args.get("pos")
+        key = (decision.get("action"), tuple(pos) if isinstance(pos, list) else None)
+        if key[1] is None:
+            return
+        self._target_attempts[key] = self._target_attempts.get(key, 0) + 1
+        if self._target_attempts[key] >= self.TARGET_PATIENCE:
+            self._abandoned_targets.add((decision.get("action"), key[1]))
+            self._target_attempts.pop(key, None)
+            self.world["_abandoned"] = self._abandoned_targets
+            self.record({"type": "target_abandoned", "step": step,
+                         "action": key[0], "pos": list(key[1]),
+                         "attempts": self.TARGET_PATIENCE})
+
     def _drop_action(self, decision, step):
         self._dropped_actions[self._decision_signature(decision)] = step
 
@@ -865,6 +890,7 @@ class Runner:
                     self._loop_pending = True
                     self.record({"type": "loop_detected", "step": step,
                                  "action": decision.get("action")})
+                self._track_target(decision, step)
                 # The planner may have asked A for one extra look at a computed
                 # cell.  Record it like any other observation, so that cell is
                 # grounded data rather than a private proof format.
