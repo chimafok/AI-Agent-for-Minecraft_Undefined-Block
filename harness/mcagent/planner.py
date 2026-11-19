@@ -58,7 +58,9 @@ move_to 和 dig 的坐标必须来自 world.candidates 或 known_positions；自
 若本轮的策略提示已经给出明确的下一步（材料清单、候选坐标），直接执行它，
 不要推翻；只有提示缺失、失败、或出现新危险时才重新规划。
 不能把推测当成已完成进度；不能声称没有观察到的 Advancement 已完成。
-禁用 markdown 代码块。"""
+禁用 markdown 代码块。
+输出必须以一个完整的 JSON 对象结尾（{"reason":...,"action":...,"args":{...}} 或 {"steps":[...]}）；
+如果本次思考让你接近输出上限，立刻停止思考并输出这个 JSON，不要写解释。"""
 
 
 # The planner may answer with a short plan instead of one action: executing a
@@ -383,7 +385,7 @@ class OpenAIPlanner:
         # Reasoning models spend most of a small budget on hidden thinking and
         # return an empty content, which reads as an invalid response.  Keep a
         # generous ceiling for both modes.
-        max_tokens = 16384 if self.enable_thinking else 4096
+        max_tokens = 16384 if self.enable_thinking else 8192
         payload = {
             "model": self.model, "temperature": 0.1, "max_tokens": max_tokens,
             "messages": self.build_messages(observation),

@@ -131,10 +131,27 @@ class RuntimePlanner:
             try:
                 return self.skill.decide(observation)
             except (RuntimeError, ValueError, KeyError) as skill_exc:
-                # Both the model and the deterministic layer declined this step
-                # (model-judge mode makes the skill abstain by design).  Keep
-                # the loop alive with a short local pause instead of crashing
-                # the session on every model hiccup.
+                # Both the model and the deterministic layer declined this
+                # step.  Try the model one more time before pausing: most of
+                # these are truncated replies, not real outages.
+                try:
+                    remaining = (self.deadline - self.clock()
+                                 if self.deadline is not None else float("inf"))
+                    if remaining > 0:
+                        previous_timeout = self.planner.timeout
+                        self.planner.timeout = min(
+                            previous_timeout, self.model_timeout or float("inf"),
+                            remaining)
+                        self.model_calls += 1
+                        try:
+                            attempt = self.planner.decide(observation)
+                        finally:
+                            self.planner.timeout = previous_timeout
+                        if isinstance(attempt, dict) and attempt.get("action"):
+                            self.last_info.update(source="model_retry")
+                            return attempt
+                except (RuntimeError, ValueError, KeyError, TimeoutError):
+                    pass
                 self.last_info.update(source="safe_fallback",
                                       skill_error=str(skill_exc)[:200])
                 return {"reason": "planner unavailable; pause briefly",
