@@ -343,10 +343,28 @@ def next_task(counts, completed=(), wood=None):
     """
     counts = counts or {}
     done = set(completed or ())
-    if counts.get("stone_pickaxe") or counts.get("iron_pickaxe"):
-        done |= {"crafting_table", "wooden_pickaxe"}
+    # A higher tier supersedes the whole earlier chain: holding an ingot means
+    # the ore was already mined and smelted, holding an iron pickaxe means the
+    # stone tier is behind us.
+    if counts.get("iron_pickaxe") or counts.get("diamond_pickaxe"):
+        done |= {"crafting_table", "wooden_pickaxe", "stone_pickaxe",
+                 "iron_ore", "furnace", "iron_pickaxe"}
+    elif counts.get("iron_ingot") or counts.get("iron_pickaxe"):
+        done |= {"crafting_table", "wooden_pickaxe", "stone_pickaxe",
+                 "iron_ore", "furnace"}
+    elif counts.get("stone_pickaxe"):
+        done |= {"crafting_table", "wooden_pickaxe", "stone_pickaxe"}
     elif counts.get("wooden_pickaxe"):
-        done |= {"crafting_table"}
+        done |= {"crafting_table", "wooden_pickaxe"}
+    # torch / diamond: owning the smelted or mined result satisfies the step
+    if counts.get("diamond") or counts.get("diamond_pickaxe"):
+        done |= {"diamond", "torch"}
+    if counts.get("torch"):
+        done |= {"torch"}
+    if counts.get("furnace"):
+        done |= {"furnace"}
+    if counts.get("raw_iron") or counts.get("iron_ore"):
+        done |= {"iron_ore"}
     for item in TASK_ROUTE:
         if item in done:
             continue

@@ -733,6 +733,31 @@ JUNK_ITEMS = {"oak_button", "birch_button", "spruce_button", "stone_button",
               "fermented_spider_eye", "bone_meal", "string"}
 
 
+def pickup_drop_decision(world):
+    """Walk over a nearby dropped item before doing anything else.
+
+    A dropped crafting table or a lost ore is real progress; the entity list
+    reports it as a passive "item" entity within reach.
+    """
+    home = _pos(world)
+    if home is None:
+        return None
+    drops = []
+    for entity in (world or {}).get("entities") or []:
+        if not isinstance(entity, dict) or entity.get("name") != "item":
+            continue
+        pos = entity.get("pos")
+        gap = entity.get("dist")
+        if isinstance(pos, list) and isinstance(gap, (int, float)) and gap <= 8:
+            drops.append((gap, pos))
+    if not drops:
+        return None
+    gap, pos = min(drops, key=lambda item: item[0])
+    return {"reason": "pick up the dropped item nearby",
+            "action": "move_to",
+            "args": {"pos": [int(v) for v in pos], "range": 1}}
+
+
 def junk_drop_decision(world):
     """Drop one kind of useless item when the bag is getting full."""
     counts = _counts(world)
@@ -2625,6 +2650,9 @@ def decide(world, *, goal=None, goal_item=None):
 
     # Keep the mine lit: a torch in reach is worth more than three more metres
     # of tunnel, because unlit corridors spawn mobs behind us.
+    pickup = pickup_drop_decision(world)
+    if pickup is not None:
+        return pickup
     junk = junk_drop_decision(world)
     if junk is not None:
         return junk
