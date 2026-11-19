@@ -177,6 +177,28 @@ function itemCounts() {
   return { counts, items, emptySlots: bot.inventory.emptySlotCount() };
 }
 
+// ---- drop pickup ---------------------------------------------------------
+
+async function collectNearbyDrops(b, budgetMs) {
+  const deadline = Date.now() + budgetMs;
+  while (Date.now() < deadline) {
+    const home = b.entity && b.entity.position;
+    if (!home) return;
+    const drops = Object.values(b.entities).filter(
+      (e) => e && e.name === "item" && e.position && home.distanceTo(e.position) <= 6);
+    if (!drops.length) return;
+    drops.sort((a, c) => home.distanceTo(a.position) - home.distanceTo(c.position));
+    const target = drops[0];
+    try {
+      await b.pathfinder.goto(new goals.GoalNear(
+        target.position.x, target.position.y, target.position.z, 1));
+    } catch (_) {
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 300));
+  }
+}
+
 // ---- action handlers -----------------------------------------------------
 
 const handlers = {
@@ -288,12 +310,25 @@ const handlers = {
       throw Object.assign(new Error(`block at ${JSON.stringify(args.pos)} is air`),
                           { code: "nothing_to_dig" });
     }
+    const before = itemCounts().counts;
     busy = "dig";
     try {
       await b.dig(block, true);
+      // The hosted API honours collect=true by picking drops up; do the same
+      // here so the executor's "inventory gained" postcondition holds.
+      if (args.collect !== false) {
+        await collectNearbyDrops(b, 2500);
+      }
     } finally { busy = null; }
-    const after = itemCounts();
-    return { dug: block.name, gained: after.counts, tool: b.heldItem ? b.heldItem.name : "hand" };
+    const after = itemCounts().counts;
+    const gained = {};
+    for (const [name, count] of Object.entries(after)) {
+      const delta = count - (before[name] || 0);
+      if (delta > 0) gained[name] = delta;
+    }
+    return { dug: block.name, gained,
+             inventory: after,
+             tool: b.heldItem ? b.heldItem.name : "hand" };
   },
 
   async move_to(args) {
@@ -323,14 +358,22 @@ const handlers = {
     const item = b.registry.itemsByName[args.item];
     if (!item) throw Object.assign(new Error("unknown item " + args.item), { code: "invalid_target" });
     const count = args.count || 1;
+    // A nearby crafting table must be passed to recipesFor, otherwise 3x3
+    // recipes (tools, furnace) come back empty and craft() asserts.
+    const table = b.findBlock({
+      matching: (blk) => blk.name.endsWith("crafting_table"),
+      maxDistance: 4,
+    });
+    const recipes = b.recipesFor(item.id, null, 1, table || null);
+    if (!recipes.length) {
+      throw Object.assign(
+        new Error(table ? "no recipe for " + args.item
+                        : "no recipe for " + args.item + " (need a crafting table)"),
+        { code: table ? "no_recipe" : "need_crafting_table" });
+    }
     busy = "craft";
     try {
-      const table = b.findBlock({ matching: (blk) => blk.name.endsWith("crafting_table"), maxDistance: 4 });
-      if (table) {
-        await b.craft(b.recipesFor(item.id, null, 1, null)[0], count, table);
-      } else {
-        await b.craft(b.recipesFor(item.id, null, 1, null)[0], count, null);
-      }
+      await b.craft(recipes[0], count, table || null);
     } finally { busy = null; }
     return { crafted: args.item, gained: count, inventory: itemCounts().counts };
   },
