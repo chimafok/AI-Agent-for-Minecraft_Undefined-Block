@@ -428,10 +428,12 @@ class Runner:
             cause = (self._last_stop_error or reason) if reason == "recovery_exhausted" else reason
             if self.executor.has_pending:
                 # An unconfirmed action is dropped and the run continues: a
-                # single ambiguous placement must not end the session.
+                # single ambiguous placement must not end the session.  The
+                # caller treats anything other than "resume" as a stop, so this
+                # has to be the resume sentinel -- returning None ended runs.
                 self.executor.drop_pending()
                 self.record({"type": "pending_dropped", "cause": cause})
-                return None
+                return "resume"
             return self._end_session(reason, cause)
         until = min(deadline, quiet_since + self.session_wait_seconds)
         self.record({"type": "session_paused", "why": reason, "connected_policy": "bounded_recovery",
@@ -512,7 +514,12 @@ class Runner:
         if self.clock() >= deadline:
             return self._end_session("time_budget", reason)
         if self.executor.has_pending:
-            return self._end_session("pending_action_unresolved", reason)
+            # Recovery ran out while an action was still unconfirmed.  Drop the
+            # action and keep the session alive: quitting on the first ambiguous
+            # result is what kept ending runs after two or three steps.
+            self.executor.drop_pending()
+            self.record({"type": "pending_dropped", "cause": reason})
+            return "resume"
         return self._end_session("session_recovery_exhausted", reason)
 
     def _poll_planning_safety(self):
