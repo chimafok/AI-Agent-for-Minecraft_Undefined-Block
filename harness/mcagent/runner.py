@@ -21,7 +21,7 @@ from .config import DEFAULT_ENV_FILE, load_env_file
 from .perception import normalize_inventory, observe_world, parse_time, record_observation
 from .exploration import rank_targets
 from .executor import Executor
-from .recovery import RecoveryPolicy, sanitize
+from .recovery import RecoveryPolicy, sanitize, spatial_attempt
 from .state import RunnerLease
 from .runtime_planner import PlanningInterrupted, RuntimePlanner, decide_with_safety
 from .skills.crafting import LOGS, WorkbenchSkill
@@ -227,8 +227,7 @@ class Runner:
         self.max_steps, self.max_seconds = max_steps, max_seconds
         self.sleep, self.log_file = sleep, Path(log_file)
         self.recent, self.known_positions = [], set()
-        self._last_attempt = None
-        self._repeated_attempts = 0
+        self._recent_attempts = []
         self._loop_pending = False
         self.events_seq = 0
         self.errors, self.advancements = Counter(), []
@@ -371,6 +370,10 @@ class Runner:
         pending = next((goal for goal in self.goal_advancements if goal not in self.advancements), None)
         if pending:
             snapshot["goal_advancement"] = pending
+        exhausted = [attempt[1:] for attempt in self._exhausted_targets
+                     if attempt[0] == status.get("dimension")]
+        if exhausted:
+            snapshot["exhausted_targets"] = exhausted
         return snapshot
 
     def _update_advancements(self, world):
@@ -448,17 +451,8 @@ class Runner:
             raise ValueError("coordinate is not grounded in observed blocks/entities")
 
     def _target_attempt(self, decision):
-        if not decision or decision["action"] not in {"move_to", "dig"}:
-            return None
-        name, args = decision["action"], decision["args"]
-        status = self.world["status"]
-        if name == "move_to" and "entity_id" in args:
-            destination = (args["entity_id"],)
-            reach = max(2, args.get("range", 1))
-        else:
-            destination = tuple(args.get("pos", [args.get(axis) for axis in ("x", "y", "z")]))
-            reach = args.get("range", 1) if name == "move_to" else None
-        return status.get("dimension"), name, destination, reach
+        attempt = spatial_attempt(decision)
+        return (self.world["status"].get("dimension"), *attempt) if attempt else None
 
     def _recover(self, error, decision, step, deadline, *, known_failure=False, retry_until_deadline=False):
         now = self.clock()
@@ -793,16 +787,17 @@ class Runner:
 
     def _track_progress(self, decision, snapshot, step):
         name = decision["action"]
-        if name in OBSERVE or name in {"wait", "window/view"}:
-            self._last_attempt, self._repeated_attempts = None, 0
+        if name in OBSERVE | QUERY_POST or name == "wait":
+            self._recent_attempts.clear()
             return
         world = snapshot["world"]
         state = (world["status"].get("pos"), world["inventory"]["counts"], snapshot.get("goal_advancement"))
-        attempt = (name, decision["args"], state)
-        self._repeated_attempts = self._repeated_attempts + 1 if attempt == self._last_attempt else 1
-        self._last_attempt = attempt
-        if self._repeated_attempts == 4:
+        self._recent_attempts.append((name, decision["args"], state))
+        self._recent_attempts = self._recent_attempts[-6:]
+        recent = self._recent_attempts
+        if recent[-4:] == recent[-1:] * 4 or recent == recent[-2:] * 3:
             self._loop_pending = True
+            recent.clear()
             self.record({"type": "loop_detected", "step": step, "action": name})
 
     def _emergency_signal(self):

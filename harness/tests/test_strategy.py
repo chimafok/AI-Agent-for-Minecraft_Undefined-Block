@@ -645,7 +645,7 @@ class UnstickTest(unittest.TestCase):
     """Two escape primitives: dig through, or stack up."""
 
     def test_dig_through_a_blocking_block(self):
-        w = world()
+        w = world(counts={"wooden_pickaxe": 1})
         w["candidates"] = [{"kind": "block", "name": "stone", "pos": [1, 64, 0],
                             "distance": 1.0, "score": 1.0, "risk": 0,
                             "dig": {"pos": [1, 64, 0], "collect": True}}]
@@ -687,13 +687,13 @@ class UnstickTest(unittest.TestCase):
 
 
     def test_unstick_prefers_digging(self):
-        w = world(counts={"dirt": 2})
+        w = world(counts={"dirt": 2, "wooden_pickaxe": 1})
         w["candidates"] = [{"kind": "block", "name": "stone", "pos": [1, 64, 0],
                             "distance": 1.0, "dig": {"pos": [1, 64, 0]}}]
         self.assertEqual(strat.unstick_decision(w)["action"], "dig")
 
     def test_unstick_uses_an_observed_neighbour(self):
-        w = world(counts={"dirt": 2})
+        w = world(counts={"dirt": 2, "wooden_pickaxe": 1})
         w["status"]["pos"] = [0, 64, 0]
         w["blocks"] = [{"name": "stone", "pos": [0, 63, 0]}]
         d = strat.unstick_decision(w)

@@ -49,6 +49,26 @@ class RunnerTest(TestCase):
             rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
         return outcome, rows, runner
 
+    def test_alternating_failures_trigger_model_replanning(self):
+        class AlternatingPlanner:
+            decisions = 0
+            calls = 0
+
+            def decide(self, observation):
+                self.decisions += 1
+                return {"reason": "repeat rejected actions",
+                        "action": "dig" if self.decisions % 2 else "move_to",
+                        "args": {"pos": [9, 64, 0]}}
+
+            def force_model(self, observation):
+                self.calls += 1
+                return {"reason": "model reevaluates", "action": "wait", "args": {"seconds": 0}}
+
+        planner = AlternatingPlanner()
+        _, rows, _ = self.run_case(planner=planner, goal_item=None, keep_connected=True, max_steps=7)
+        self.assertEqual(planner.calls, 1)
+        self.assertEqual([row["step"] for row in rows if row["type"] == "forced_model"], [7])
+
     def test_real_runner_records_pre_action_observation_and_verified_result(self):
         outcome, rows, runner = self.run_case()
         self.assertEqual(outcome, "complete")

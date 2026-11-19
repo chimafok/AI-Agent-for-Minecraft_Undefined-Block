@@ -6,6 +6,17 @@ import re
 from collections import Counter
 
 
+def spatial_attempt(decision):
+    """Identify a dig or move across retries, independent of its reason."""
+    if not decision or decision["action"] not in {"move_to", "dig"}:
+        return None
+    name, args = decision["action"], decision["args"]
+    if name == "move_to" and "entity_id" in args:
+        return name, (args["entity_id"],), max(2, args.get("range", 1))
+    pos = args.get("pos", [args.get(axis) for axis in ("x", "y", "z")])
+    return name, tuple(pos), args.get("range", 1) if name == "move_to" else None
+
+
 def sanitize(value, secrets=()):
     if isinstance(value, dict):
         sensitive = {"password", "passwd", "token", "authorization", "api_key", "access_token",

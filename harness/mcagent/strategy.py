@@ -21,6 +21,7 @@ import random
 from . import advancements as adv
 from . import quick_actions
 from . import task_graph as tg
+from .recovery import spatial_attempt
 from .skills.smelting import smelt
 
 # Intent labels, ordered by urgency.
@@ -269,10 +270,9 @@ FLEE_TRIGGER_RADIUS = 10    # any hostile this close and we break contact
 FLEE_SAFE_RADIUS = 16       # distance that counts as "got away"
 FLEE_MAX_RADIUS = 32        # keep going this far before hiding
 LONER_RADIUS = 12
-# Error codes that mean the bot cannot walk where it wants (	arget_attempt_exhausted#n# is the runtime's wrapper around a failed path search).
 # Drops sit on the ground and are only collected within about one block.
 PICKUP_RADIUS = 1.2
-TRAPPED_CODES = {'path_not_found', 'stalled', 'out_of_reach', 'target_attempt_exhausted', 'interrupted'}           # a mob counts as alone when no other is this close
+TRAPPED_CODES = {"path_not_found", "stalled", "out_of_reach", "interrupted"}
 
 FOOD_BLOCKS = ("hay_block", "sweet_berry_bush", "carrots", "potatoes", "wheat", "melon")
 FOOD_ANIMALS = ("cow", "pig", "chicken", "sheep", "rabbit")
@@ -1006,7 +1006,7 @@ def _candidates(world):
     return out
 
 
-def search_radius(world, names):
+def search_radius(world, names, *, usable_results=True):
     """Next radius to try for ``names``: (radius, limit), or (None, None).
 
     Walks SEARCH_STAGES upward while the same query keeps coming back empty;
@@ -1026,7 +1026,7 @@ def search_radius(world, names):
             break
         total = result.get("total") or len(result.get("blocks") or [])
         previous = args.get("radius") or stage
-        if total:
+        if total and usable_results:
             return previous, SEARCH_LIMITS.get(previous, 12)
         index = SEARCH_STAGES.index(previous) if previous in SEARCH_STAGES else 0
         if index >= len(SEARCH_STAGES) - 1:
@@ -1091,7 +1091,7 @@ def wander_decision(world):
             "action": "move_to", "args": {"pos": target, "range": 2}}
 
 
-def pick_candidate(world, names, max_risk=2, avoid_mobs=True):
+def pick_candidate(world, names, max_risk=2, avoid_mobs=True, *, excluded=()):
     """Closest acceptable candidate whose block name is in ``names``.
 
     With ``avoid_mobs`` set, blocks inside a mob's danger radius are avoided --
@@ -1104,6 +1104,8 @@ def pick_candidate(world, names, max_risk=2, avoid_mobs=True):
         if target.get("kind") != "block":
             continue
         if target.get("name") not in names:
+            continue
+        if tuple(target["pos"]) in excluded:
             continue
         risk = target.get("risk")
         if isinstance(risk, (int, float)) and risk > max_risk:
@@ -1256,12 +1258,6 @@ def gather_decision(world, target):
     if isinstance(distance, (int, float)) and distance <= DIG_REACH and dig:
         return {"reason": f"dig nearby {name} at {target.get('pos')}",
                 "action": "dig", "args": dict(dig)}
-    # The way there is blocked: break the block in the direction of the target
-    # instead of walking into a wall again.
-    if _last_error_code(world) in TRAPPED_CODES:
-        tunnel = approach_dig(world, target.get("pos"))
-        if tunnel is not None:
-            return tunnel
     if move:
         args = dict(move)
         if "pos" not in args and all(k in args for k in ("x", "y", "z")):
@@ -1412,6 +1408,14 @@ def _pillar_ok(world):
     return _neighbor_block(world, (0, -1, 0)) is not None
 
 
+def can_dig(world, block):
+    if block is None:
+        return False
+    name = block.get("name")
+    return (bool(name) and name not in DANGER_BLOCKS and name not in {"air", "cave_air", "void_air"}
+            and tg.has_tool(_counts(world), tg.TOOL_FOR_BLOCK.get(name)))
+
+
 def approach_dig(world, goal_pos):
     """Dig one step toward ``goal_pos`` when walking there is blocked.
 
@@ -1465,7 +1469,7 @@ def approach_dig(world, goal_pos):
         if cell is None:
             continue
         block = _block_at(world, [float(v) for v in cell])
-        if block is None or block.get("name") in DANGER_BLOCKS:
+        if not can_dig(world, block):
             continue
         # Only a downward dig can drop us: then the target cell needs a floor
         # within a short fall.  A side wall is safe to break from a ledge.
@@ -1737,7 +1741,7 @@ def path_clear_decision(world, max_distance=2.5):
         if not isinstance(distance, (int, float)) or distance > max_distance:
             continue
         dig = candidate.get("dig")
-        if not dig:
+        if not dig or not can_dig(world, candidate):
             continue
         return {"reason": f"blocked: dig through {candidate.get('name')}",
                 "action": "dig", "args": dict(dig)}
@@ -1745,14 +1749,14 @@ def path_clear_decision(world, max_distance=2.5):
     # caller should pick another approach instead of sending an ungrounded dig.
     for offset, label in (((0, 1, 0), "above"), ((0, -1, 0), "below")):
         block = _neighbor_block(world, offset)
-        if block is not None:
+        if can_dig(world, block):
             return {"reason": f"blocked: dig out {label} through {block.get('name')}",
                     "action": "dig",
                     "args": {"pos": [int(v) for v in block["pos"]], "collect": True}}
     # Not observed: compute the cell anyway.  StrategyPlanner verifies it with
     # get_block and ships the proof, so the executor still gets a grounded cell.
     home = _pos(world)
-    if home is not None:
+    if home is not None and _neighbor_block(world, (0, -1, 0)) is None:
         below = [home[0], home[1] - 1, home[2]]
         return {"reason": f"blocked: dig out downward at {below}",
                 "action": "dig", "args": {"pos": below, "collect": True}}
@@ -1792,7 +1796,7 @@ def is_trapped(world):
     # Count consecutive move failures across the recent history (an explicit
     # error code and a silent no-progress move both count).
     streak = 0
-    for entry in recent_actions(world):
+    for entry in reversed(recent_actions(world)):
         if entry.get("action") != "move_to":
             break
         result = _entry_result(entry)
@@ -1813,7 +1817,7 @@ def is_trapped(world):
 
 def last_move_target(world):
     """Where the last move was trying to go, as a cell, or None."""
-    for entry in recent_actions(world):
+    for entry in reversed(recent_actions(world)):
         if entry.get("action") != "move_to":
             continue
         args = entry.get("args") or {}
@@ -1837,11 +1841,9 @@ def is_actually_trapped(world):
     pos = _pos(world)
     if pos is None:
         return False
-    solid = 0
-    for offset in SIDE_OFFSETS:
-        if _neighbor_block(world, offset) is not None:
-            solid += 1
-    return solid == len(SIDE_OFFSETS)
+    return all((block := _neighbor_block(world, offset)) is not None
+               and block.get("name") not in {"air", "cave_air", "void_air"}
+               for offset in SIDE_OFFSETS)
 
 
 def unstick_decision(world):
@@ -1864,18 +1866,18 @@ def unstick_decision(world):
             break
     up = _neighbor_block(world, (0, 1, 0))
     down = _neighbor_block(world, (0, -1, 0))
-    if last_action == "dig" and up is not None:
+    if last_action == "dig" and can_dig(world, up):
         return {"reason": "trapped: floor is open, dig upward out of the pit",
                 "action": "dig",
                 "args": {"pos": [int(v) for v in up["pos"]], "collect": True}}
-    if last_action == "place" and down is not None:
+    if last_action == "place" and can_dig(world, down):
         return {"reason": "trapped: no material to stack, dig downward",
                 "action": "dig",
                 "args": {"pos": [int(v) for v in down["pos"]], "collect": True}}
     forward = path_clear_decision(world)
     if forward is not None:
         return forward
-    if pos is not None:
+    if up is None and down is None:
         # Nothing observed: compute and let the planner prove it live.
         cell = [pos[0], pos[1] + 1, pos[2]] if last_action == "dig" else [pos[0], pos[1] - 1, pos[2]]
         return {"reason": "trapped: dig the computed neighbour out",
@@ -2116,22 +2118,20 @@ def decide(world, *, goal=None, goal_item=None, goal_count=1, goal_advancement=N
 
     # The current best objective decides whether closing in is allowed: only a
     # kill task may approach a mob, everything else breaks contact.
-    preview = choose_objective(world)
-    kill_task = (bool(preview and (preview.get("plan") or {}).get("action") == "attack")
-                 or engagement_target(world) is not None)
+    preview = choose_objective(world) if not goal_advancement else None
+    if goal_advancement:
+        kill_task = (tg.ADVANCEMENT_PLANS.get(goal_advancement) or {}).get("action") == "attack"
+    else:
+        kill_task = (bool(preview and (preview.get("plan") or {}).get("action") == "attack")
+                     or engagement_target(world) is not None)
     urgent = survival_decision(world, allow_fight=kill_task)
     if urgent is not None:
         return urgent
 
-    # The last move failed to find a path: we are boxed in, so dig out before
-    # trying anything else (a task that needs walking is unreachable).
-    # A silent no-op move (same position twice) counts as trapped as well.
-    # `target_attempt_exhausted` is the wrapper the runtime reports once the
-    # per-target recovery budget runs out; its cause is still path_not_found.
-    # Navigation failing *is* being trapped: there is no separate "stuck"
-    # concept, whether the cause is a wall, a drop or a corridor the pathfinder
-    # refuses.  The response is the same -- dig toward where we were going.
-    if path_failed(world):
+    # A remote target can be unreachable even when the bot can still walk.
+    # For explicit tasks, switch resource targets unless the local cells show a trap.
+    pinned = bool(goal_advancement or goal_item)
+    if path_failed(world) and (not pinned or is_actually_trapped(world)):
         if not is_trapped(world):
             # A failed move means the straight line is blocked.  Do not idle:
             # fall through so the task layer can stack up or dig toward the
@@ -2143,28 +2143,31 @@ def decide(world, *, goal=None, goal_item=None, goal_count=1, goal_advancement=N
         if tunnel is not None:
             tunnel["reason"] = "[trapped] " + tunnel["reason"]
             return tunnel
-        # Never idle here: if we cannot walk to the goal, break toward it or
-        # pick a different heading.  Waiting just burns the budget in place.
         escape = unstick_decision(world)
         if escape is not None:
             escape["reason"] = "[trapped] " + escape["reason"]
             return escape
-        wander = wander_decision(world)
-        if wander is not None:
-            wander["reason"] = "[trapped] " + wander["reason"]
-            return wander
-        return {"reason": "trapped: turn and move elsewhere",
-                "action": "move_to",
-                "args": {"pos": [int(v + (3 if i == 0 else 2)) for i, v in
-                                 enumerate(_pos(world) or [0, 64, 0])],
-                         "range": 1}}
+        if not pinned:
+            wander = wander_decision(world)
+            if wander is not None:
+                wander["reason"] = "[trapped] " + wander["reason"]
+                return wander
+
+    if goal_advancement:
+        pickup = loot_decision(world) or death_loot_decision(world)
+        if pickup and spatial_attempt(pickup) not in (world.get("exhausted_targets") or ()):
+            return pickup
+        spec = adv.get(goal_advancement) or {}
+        plan = tg.plan_for_advancement(goal_advancement, _counts(world),
+                                       stations_placed=completed_stations(world))
+        if plan is None:
+            return None
+        return _decide_for(world, {"id": goal_advancement, "points": spec.get("points", 0), "plan": plan})
 
     # A station behind us is worth more in the bag than in the ground: rebuild
     # cost is small, but walking back from a new mine is not.  Trigger when the
     # current objective's target sits well past a nearby station.
-    objective = choose_objective(world)
-    if objective is not None:
-        plan = objective.get("plan") or {}
+    if preview is not None and not pinned:
         far_target = None
         home = _pos(world)
         if home is not None:
@@ -2217,14 +2220,6 @@ def decide(world, *, goal=None, goal_item=None, goal_count=1, goal_advancement=N
     greeting = chat_decision(world)
     if greeting is not None:
         return greeting
-
-    if goal_advancement:
-        spec = adv.get(goal_advancement) or {}
-        plan = tg.plan_for_advancement(goal_advancement, _counts(world),
-                                       stations_placed=completed_stations(world))
-        if plan is None:
-            return None
-        return _decide_for(world, {"id": goal_advancement, "points": spec.get("points", 0), "plan": plan})
 
     # The stage ladder decides what this session is working on.  It answers
     # first so the agent stops re-deriving the whole plan every step; only when
@@ -2311,28 +2306,6 @@ def _decide_for(world, objective):
     plan = tg.next_prerequisite_plan(objective["plan"], counts, completed_stations(world))
     if plan is None:
         return None
-    # The first rule of vertical movement: if the target is far above us and we
-    # carry blocks, stack up.  Checked before any plan branch so a craft plan
-    # that is merely missing wood cannot send the bot tunnelling downward.
-    home = _pos(world)
-    if home is not None:
-        wanted = set()
-        for abstract, names in GATHER_BLOCKS.items():
-            wanted.update(names)
-        # Stacking is for targets that are both high AND far.  A tree two
-        # blocks to the side is a two-step walk plus a dig, not a tower.
-        above = [c for c in _candidates(world)
-                 if c.get("name") in wanted
-                 and isinstance(c.get("pos"), list)
-                 and c["pos"][1] > home[1] + 2
-                 and _horizontal_gap(home, c["pos"]) > STACK_MIN_GAP] if path_failed(world) else []
-        if above:
-            stackable = _placeable_blocks(counts)
-            if stackable >= 2:
-                return {"reason": f"stack up toward {above[0]['pos']}",
-                        "action": "pillar",
-                        "args": {"item": _stack_material(_counts(world))}}
-
     prefix = f"[{objective['id'].split('/')[-1]} {objective['points']}分] "
 
     if plan.get("ready"):
@@ -2423,16 +2396,20 @@ def _decide_for(world, objective):
             return {"reason": f"{prefix}need {concrete}; no {mob} in sight yet",
                     "action": "wait", "args": {"seconds": 2}}
         names = GATHER_BLOCKS.get(abstract, (concrete,))
-        target = pick_candidate(world, names)
-        if target:
+        excluded = set()
+        exhausted = world.get("exhausted_targets") or ()
+        while target := pick_candidate(world, names, excluded=excluded):
             decision = gather_decision(world, target)
-            if decision:
+            if decision and spatial_attempt(decision) not in exhausted:
                 decision["reason"] = prefix + decision["reason"]
                 return decision
-        radius, limit = search_radius(world, names)
+            excluded.add(tuple(target["pos"]))
+        radius, limit = search_radius(world, names, usable_results=not excluded)
         if radius is None:
+            if excluded:
+                return None
             wander = wander_decision(world)
-            if wander is not None:
+            if wander is not None and spatial_attempt(wander) not in exhausted:
                 wander["reason"] = prefix + wander["reason"]
                 return wander
             radius, limit = SEARCH_RADIUS, 12

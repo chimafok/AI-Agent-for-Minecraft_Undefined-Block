@@ -36,6 +36,7 @@ world.candidates 是已按距离、风险和优先级排序的目标候选，字
 kind（block/entity）、name、pos、distance、score（越小越优先）、risk、
 move_to（可直接作为 move_to 的 args）、dig（可直接作为 dig 的 args）、source。
 优先直接使用候选里现成的 move_to / dig 参数，不要再自己编坐标。
+exhausted_targets 中的调用已用尽重试额度，请改选其他目标或路线。
 
 观察：status {}, inventory {}, find_blocks {"types":["oak_log"],"radius":32,"limit":5},
 get_block {"pos":[x,y,z]}, get_entities {"radius":24}, advancements {"status":"completed"},
@@ -169,6 +170,8 @@ class StrategyPlanner:
             # rank_targets can verify candidates instead of returning nothing.
             world["observations"] = ledger
         world["recent"] = (observation or {}).get("recent") or []
+        world["exhausted_targets"] = {(action, tuple(pos), reach) for action, pos, reach
+                                      in (observation or {}).get("exhausted_targets", ())}
         world["known_positions"] = (observation or {}).get("known_positions") or []
         world.setdefault("goal", (observation or {}).get("goal"))
         world.setdefault("step", (observation or {}).get("step"))
@@ -181,7 +184,7 @@ class StrategyPlanner:
         decision = strategy.decide(world, goal=self.goal, goal_item=self.goal_item,
                                    goal_count=self.goal_count,
                                    goal_advancement=(observation or {}).get("goal_advancement"))
-        if decision is None and trapped and self.api is not None:
+        if decision is None and trapped and self.api is not None and strategy.is_actually_trapped(world):
             decision, diagnosis = escape.rescue_decision(self.api, strategy._pos(world))
             if decision is not None:
                 decision = dict(decision)
@@ -224,6 +227,8 @@ class StrategyPlanner:
             return decision
         if not isinstance(result, dict):
             return decision
+        if decision["action"] == "dig" and not strategy.can_dig(world, result):
+            raise RuntimeError("planning probe found no diggable block for the current tools")
         decision.setdefault("observations", []).append(
             {"endpoint": "get_block", "args": {"pos": cell},
              "result": result, "observed_at": utc_now(),

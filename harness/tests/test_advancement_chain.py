@@ -11,6 +11,7 @@ from mcagent.runtime_planner import RuntimePlanner
 
 
 GOALS = ("minecraft:story/mine_stone", "minecraft:story/upgrade_tools", "minecraft:story/smelt_iron")
+ROOT = "minecraft:story/root"
 
 
 class ProgressionAPI(FakeAPI):
@@ -30,9 +31,10 @@ class ProgressionAPI(FakeAPI):
         self.blocks = {(x, 64, z): "stone" for x in (-1, 0, 1) for z in (-1, 0, 1) if x or z}
         self.blocks.update({(2, 64, 0): "oak_log", (2, 65, 0): "oak_log", (2, 64, 1): "oak_log",
                             (2, 64, -1): "stone", (-2, 64, 1): "stone", (0, 64, 2): "stone",
-                            (0, 64, -2): "stone", (-2, 64, 0): "iron_ore", (-2, 64, -1): "coal_ore"})
+                            (0, 64, -2): "stone", (-2, 64, 0): "iron_ore", (-2, 64, -1): "coal_ore",
+                            (20, 64, 0): "stone"})
         self.slots = {"input": [], "fuel": [], "output": []}
-        self.completed = set()
+        self.completed = {ROOT}
         self.burning_views = 0
         self.iron_observations = 0
         self.window_batches = []
@@ -61,7 +63,7 @@ class ProgressionAPI(FakeAPI):
                     self.completed.add(GOALS[2])
             return {"ready": True, "advancements": [
                 {"id": goal, "status": "completed" if goal in self.completed else "not_started"}
-                for goal in GOALS]}
+                for goal in (ROOT, *GOALS)]}
         return super().observe(name, args)
 
     def act(self, name, args):
@@ -131,6 +133,7 @@ class AdvancementChainTest(TestCase):
         self.assertEqual(api.items["wooden_pickaxe"], 1)
         self.assertEqual(api.items["stone_pickaxe"], 1)
         self.assertEqual(api.items["iron_ingot"], 1)
+        self.assertFalse(any("reclaim" in row["decision"]["reason"] for row in traces))
         self.assertEqual(api.iron_observations, 2)
         self.assertEqual(api.window_batches, [
             [{"op": "put", "item": "raw_iron", "count": 1, "to": "input"},
@@ -139,3 +142,45 @@ class AdvancementChainTest(TestCase):
         ])
         self.assertTrue(all(row["execution"]["verification"]["verified"] for row in traces
                             if row["decision"]["action"] in {"dig", "craft", "window/act"}))
+
+    def test_exhausted_walk_switches_trees_instead_of_digging_stone(self):
+        class TwoTrees(FakeAPI):
+            blocked_tree = [3, 64, 0]
+            wood_pos = [6, 64, 0]
+
+            def __init__(self):
+                super().__init__()
+                self.wood_pos = type(self).wood_pos
+                self.pos = [0, 64, 0]
+                self.walks = []
+
+            def observe(self, name, args=None):
+                blocks = [("oak_log", self.blocked_tree), ("oak_log", self.wood_pos), ("stone", [1, 64, 0])]
+                if name == "find_blocks":
+                    return {"blocks": [{"name": block, "pos": pos} for block, pos in blocks]}
+                if name == "get_block":
+                    block = next((block for block, pos in blocks if pos == args["pos"]), "air")
+                    return {"name": block, "pos": args["pos"]}
+                status = super().observe(name, args)
+                if name == "status":
+                    status["pos"] = self.pos
+                return status
+
+            def act(self, name, args):
+                if name == "move_to":
+                    destination = args.get("pos") or [args["x"], self.pos[1], args["z"]]
+                    self.walks.append(destination)
+                    if destination == self.blocked_tree:
+                        raise MinecraftError("path_not_found", "first tree is unreachable")
+                    self.pos = [5, 64, 0]
+                    return {"pos": self.pos}
+                return super().act(name, args)
+
+        api = TwoTrees()
+        with tempfile.TemporaryDirectory() as directory:
+            Runner(api, StrategyPlanner(api=api), goal_advancements=(GOALS[-1],),
+                   max_steps=4, recovery_max_attempts=2, sleep=lambda _: None,
+                   log_file=Path(directory) / "alternate-tree.jsonl").run()
+        self.assertEqual(api.walks, [api.blocked_tree, api.blocked_tree, api.wood_pos])
+        self.assertEqual(api.actions, ["dig"])
+        self.assertEqual(api.items["oak_log"], 1)
