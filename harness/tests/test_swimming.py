@@ -112,3 +112,56 @@ class SwimmingTest(TestCase):
         self.assertEqual(first["reason"], "leave_water surface")
         self.assertEqual(second["reason"], "leave_water shore")
         self.assertTrue(second["args"]["forward"])
+
+    def test_bob_over_water_keeps_swimming_and_ignores_the_route_that_entered_water(self):
+        class Shore(FakeAPI):
+            def __init__(self):
+                super().__init__()
+                self.pos = [0.5, 64, 0.5]
+                self.wet = False
+                self.grounded = True
+                self.stroke = 0
+                self.writes = []
+                self.items["stone_pickaxe"] = 1
+
+            def observe(self, name, args=None):
+                if name == "status":
+                    return {**super().observe(name, args), "pos": self.pos, "in_water": self.wet,
+                            "submerged": False, "on_ground": self.grounded}
+                if name == "find_blocks":
+                    blocks = [{"name": "iron_ore", "pos": [5, 63, 0]}]
+                    if self.stroke >= 2:
+                        blocks.append({"name": "iron_ore", "pos": [2, 64, -1]})
+                    return {"blocks": blocks}
+                return super().observe(name, args)
+
+            def act(self, name, args):
+                self.writes.append((name, args))
+                if name == "move_to" and not self.stroke:
+                    self.pos = [2.5, 62.5, 0.5]
+                    self.wet, self.grounded = True, False
+                    raise MinecraftError("timeout", "Entered the water", {"http_status": 200})
+                if name == "control":
+                    self.stroke += 1
+                    self.wet = False
+                    self.grounded = self.stroke >= 2
+                    self.pos = [2.0 if self.grounded else 2.3, 64, 0.5]
+                    return {"pos": self.pos, "in_water": False}
+                if name == "dig" and args["pos"] == [2, 64, -1] and self.grounded:
+                    self.items["raw_iron"] += 1
+                    return {"dug": "iron_ore", "gained": {"raw_iron": 1}}
+                raise AssertionError((name, args))
+
+        api = Shore()
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "shore.jsonl"
+            result = Runner(api, CurriculumPlanner(goal_item="raw_iron"), goal_item="raw_iron",
+                            max_steps=6, sleep=lambda _: None, log_file=log).run()
+            traces = [r for line in log.read_text("utf-8").splitlines()
+                      if (r := json.loads(line))["type"] == "trace"]
+        self.assertEqual(result, "complete")
+        self.assertEqual([name for name, _ in api.writes], ["move_to", "control", "control", "dig"])
+        self.assertFalse(traces[1]["execution"]["verification"]["dry"])
+        self.assertTrue(traces[2]["observation"]["leaving_water"])
+        self.assertTrue(traces[2]["execution"]["verification"]["dry"])
+        self.assertEqual(traces[-1]["observation"]["wet_ores"], {"raw_iron": [[5, 63, 0]]})

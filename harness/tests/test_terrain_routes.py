@@ -7,7 +7,8 @@ from unittest import TestCase
 
 from mcagent.curriculum import CurriculumPlanner
 from mcagent.runner import FakeAPI, Runner
-from mcagent.skills.navigation import load_access_parents
+from mcagent.skills.navigation import descent_step, load_access_parents
+from test_curriculum import snapshot
 
 
 class TerrainGame(FakeAPI):
@@ -25,6 +26,53 @@ class TerrainGame(FakeAPI):
 
 
 class TerrainRouteTest(TestCase):
+    def test_three_failed_routes_offer_local_exits_to_the_model_in_hybrid_mode(self):
+        class Model:
+            timeout = 1
+
+            def choose_skill(self, context, choices, *, timeout):
+                self.context, self.choices = context, choices
+                return 1
+
+        obs = snapshot([0.5, 64, 0.5], counts={"wooden_pickaxe": 1},
+                       blocks=[("stone", [0, 63, 0]), ("stone", [1, 64, 0]), ("stone", [-1, 64, 0])])
+        obs["navigation_failures"] = 3
+        model = Model()
+        planner = CurriculumPlanner(model, goal_item="oak_log")
+        result = planner.decide(obs)
+        self.assertEqual(planner.model_calls, 1)
+        self.assertEqual(planner.last_info["source"], "model_skill")
+        self.assertEqual(model.context["failed_routes"], 3)
+        self.assertEqual(result["reason"], "escape_terrain oak_log")
+        self.assertEqual(result["args"]["pos"], model.choices[1]["position"])
+        planner.decide(obs)
+        self.assertEqual(planner.model_calls, 1)
+
+    def test_backtrack_repairs_a_missing_stair_support(self):
+        obs = snapshot([1.5, 68, 0.5], counts={"cobblestone": 1},
+                       blocks=[("air", [0, 68, 0]), ("stone", [0, 67, 0])])
+        obs.update(access_parent=[0, 69, 0], navigation_failures=3)
+        result = CurriculumPlanner(goal_item="oak_log").decide(obs)
+        self.assertEqual(result, {"reason": "backtrack oak_log", "action": "place",
+                                  "args": {"pos": [0, 68, 0], "item": "cobblestone"}})
+
+    def test_new_descent_does_not_remove_a_stair_support_reserved_for_the_return(self):
+        support = (0, 67, 0)
+        stone = {"name": "stone", "dig": {}}
+        blocks = {support: stone, (0, 66, 0): stone}
+        action = descent_step((1, 68, 0), [0, 62, 0], blocks, {"stone_pickaxe": 1},
+                              lambda *_: True, reserved={support})
+        self.assertIsNotNone(action)
+        self.assertNotEqual(action[1]["pos"][0], 0)
+
+    def test_mining_skips_the_face_next_to_observed_water(self):
+        obs = snapshot([0.5, 64, 0.5], counts={"stone_pickaxe": 1},
+                       blocks=[("iron_ore", [0, 63, 0]), ("water", [0, 63, 1]),
+                               ("iron_ore", [2, 64, -1])])
+        result = CurriculumPlanner(goal_item="raw_iron").decide(obs)
+        self.assertEqual(result["action"], "dig")
+        self.assertEqual(result["args"]["pos"], [2, 64, -1])
+
     def test_turns_to_stair_access_and_picks_up_a_non_ore_drop(self):
         class FallenLog(TerrainGame):
             drop = [2.5, 67, 0.5]
@@ -73,7 +121,7 @@ class TerrainRouteTest(TestCase):
                             pickups[1]["observation"]["world"]["status"]["pos"])
         self.assertTrue(any(r["observation"].get("access_parent") == [0, 69, 0] for r in traces))
 
-    def test_loads_a_prior_stair_for_a_return_and_rechecks_terrain(self):
+    def test_loads_a_prior_stair_and_uses_a_jump_when_the_verified_move_fails(self):
         class OldStair(TerrainGame):
             def __init__(self):
                 super().__init__()
@@ -82,6 +130,10 @@ class TerrainRouteTest(TestCase):
 
             def act(self, name, args):
                 if name == "move_to" and args.get("pos") == [0, 69, 0]:
+                    return {"pos": self.pos}
+                if name == "control":
+                    if args.get("forward") is not True or args.get("jump") is not True or "land_at" in args:
+                        raise AssertionError(args)
                     self.pos = [0.5, 69, 0.5]
                     self.terrain[(0, 69, 1)] = "oak_log"
                     return {"pos": self.pos}
@@ -108,6 +160,7 @@ class TerrainRouteTest(TestCase):
             rows = [json.loads(line) for line in path.read_text("utf-8").splitlines()]
         self.assertEqual(outcome, "complete")
         returning = [row for row in rows if (row.get("planning") or {}).get("skill") == "backtrack"]
-        self.assertEqual([row["decision"]["action"] for row in returning],
-                         ["get_block", "get_block", "get_block", "move_to"])
-        self.assertEqual(returning[-1]["decision"]["args"]["pos"], [0, 69, 0])
+        self.assertEqual([row["decision"]["action"] for row in returning if row["decision"]["action"] != "get_block"],
+                         ["move_to", "control"])
+        self.assertEqual(returning[-1]["decision"]["args"]["land_at"], [0, 69, 0])
+        self.assertEqual(returning[-1]["execution"]["verification"]["actual_pos"], [0.5, 69, 0.5])

@@ -98,6 +98,8 @@ def validate_action(name, args):
             raise ValueError("control angles must be finite")
         if "ms" in args and (not _integer(args["ms"], 50) or args["ms"] > 3000):
             raise ValueError("control.ms must be an integer within [50,3000]")
+        if "land_at" in args and not valid_position(args["land_at"], block=True):
+            raise ValueError("control.land_at must be a block position")
     if "pos" in args:
         p = args["pos"]
         if not (isinstance(p, list) and len(p) == 3

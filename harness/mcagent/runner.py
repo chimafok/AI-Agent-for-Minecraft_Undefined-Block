@@ -18,7 +18,7 @@ from uuid import uuid4
 from .api import (MinecraftClient, MinecraftError, TransportError, OBSERVE,
                   QUERY_POST, valid_position)
 from .advancements import COMPLETED_QUERY, completed_from_result
-from .curriculum import CurriculumPlanner, PlanBlocked
+from .curriculum import WATER_BLOCKS, CurriculumPlanner, PlanBlocked
 from .planner import OpenAIPlanner, StrategyPlanner, decode_decision
 from .config import DEFAULT_ENV_FILE, load_env_file
 from .perception import normalize_inventory, observe_world, parse_time, record_observation
@@ -29,9 +29,9 @@ from .state import RunnerLease
 from .runtime_planner import PlanningDeadline, decide_before_deadline
 from .skills.crafting import LOGS
 from .skills.memory import SkillMemory
-from .skills.mining import failed_ore_route
+from .skills.mining import failed_ore_route, ore_route
 from .skills.navigation import ACCESS_SKILLS, chunk_at, load_access_parents, local_walk, walk_edge
-from .skills.swimming import in_water, water_cell
+from .skills.swimming import in_water, on_dry_ground, water_cell
 from .skills.workstations import failed_crafting_table
 from .simulation import FakeAPI, StorySimulation
 
@@ -66,7 +66,7 @@ REPLANNABLE_ACTION_ERRORS = TARGET_FAILURES | {
     "need_crafting_table", "station_changed", "need_furnace", "inventory_full", "unsupported_skill", "unsupported_recipe",
     "no_recipe", "no_window", "no_support", "occupied", "place_failed", "blocked_by_self",
     "not_loaded", "not_hungry", "cannot_use", "need_block_target", "bad_args", "invalid_decision",
-    "exploration_origin_changed", "water_state_changed", "target_attempt_exhausted",
+    "exploration_origin_changed", "local_step_changed", "water_state_changed", "target_attempt_exhausted",
 }
 BLOCK_SEARCH_MAX_AGE_SECONDS = 30
 AUTH_ERRORS = {"invalid_token", "unauthorized", "http_401"}
@@ -270,6 +270,8 @@ class Runner:
         self._failed_ore_routes = {}
         self._surveyed_chunks = {}
         self._last_dry_pos = {}
+        self._leaving_water = set()
+        self._wet_ores = {}
         self._access_parents = deepcopy(access_parents) if access_parents else {}
 
     def record(self, row):
@@ -384,19 +386,38 @@ class Runner:
         if pending:
             snapshot["goal_advancement"] = pending
         dimension = status.get("dimension")
+        if in_water(status):
+            self._leaving_water.add(dimension)
+            if self.recent and (wet_ore := ore_route(self.recent[-1])):
+                item, target = wet_ore
+                self._wet_ores.setdefault(dimension, {}).setdefault(item, set()).add(target)
+        elif on_dry_ground(status) or status.get("in_vehicle"):
+            self._leaving_water.discard(dimension)
+        if dimension in self._leaving_water:
+            snapshot["leaving_water"] = True
+        if wet_ores := self._wet_ores.get(dimension):
+            snapshot["wet_ores"] = {item: sorted(points) for item, points in wet_ores.items()}
         if valid_position(status.get("pos")):
             self._surveyed_chunks.setdefault(dimension, set()).add(chunk_at(status["pos"]))
             snapshot["surveyed_chunks"] = sorted(self._surveyed_chunks[dimension])
-            if in_water(status) and dimension in self._last_dry_pos:
+            if dimension in self._leaving_water and dimension in self._last_dry_pos:
                 snapshot["last_dry_pos"] = self._last_dry_pos[dimension]
-            elif status.get("in_water") is False and status.get("on_ground") is True and not in_water(status):
+            elif on_dry_ground(status):
                 self._last_dry_pos[dimension] = status["pos"]
             cell = tuple(map(floor, status["pos"]))
             parents = self._access_parents.get((status.get("username"), dimension), {})
             if cell in parents:
                 snapshot["access_parent"] = list(parents[cell])
+                reserved = []
+                while cell in parents:
+                    cell = parents[cell]
+                    reserved.append((cell[0], cell[1] - 1, cell[2]))
+                snapshot["reserved_supports"] = reserved
         exhausted = [attempt[1:] for attempt in self._exhausted_targets if attempt[0] == dimension]
-        exhausted.extend(self._failed_skill_routes.get(self._route_origin(status), ()))
+        local_failures = self._failed_skill_routes.get(self._route_origin(status), ())
+        if local_failures:
+            snapshot["navigation_failures"] = len(local_failures)
+            exhausted.extend(local_failures)
         if exhausted:
             snapshot["exhausted_targets"] = exhausted
         if tables := self._failed_crafting_tables.get(dimension):
@@ -465,6 +486,12 @@ class Runner:
                 record_observation(world, "find_blocks", found, args=args)
             except (MinecraftError, TransportError, ValueError):
                 continue
+        args = {"types": list(WATER_BLOCKS), "radius": 12, "limit": 32}
+        try:
+            found = self.api.observe("find_blocks", args)
+            record_observation(world, "find_blocks", found, args=args)
+        except (MinecraftError, TransportError, ValueError):
+            pass
 
     def _grounded(self, name, args):
         if name not in {"dig", "get_block", "interact", "window/view", "window/act"}:
@@ -573,6 +600,8 @@ class Runner:
         self._failed_ore_routes.clear()
         self._surveyed_chunks.clear()
         self._last_dry_pos.clear()
+        self._leaving_water.clear()
+        self._wet_ores.clear()
         self._access_parents.clear()
         self.consecutive_failures = 0
 
@@ -879,7 +908,8 @@ class Runner:
             if route_origin:
                 self.recent[-1]["route_origin"] = route_origin[1]
             if name == "control" and valid_position(snapshot["world"]["status"].get("pos")):
-                self.recent[-1]["water_cell"] = water_cell(snapshot["world"]["status"]["pos"])
+                pos = snapshot["world"]["status"]["pos"]
+                self.recent[-1].update(water_cell=water_cell(pos), swim_start=pos)
             if name == "find_blocks" and valid_position(snapshot["world"]["status"].get("pos")):
                 self.recent[-1]["survey_chunk"] = chunk_at(snapshot["world"]["status"]["pos"])
             self.recent = self.recent[-8:]

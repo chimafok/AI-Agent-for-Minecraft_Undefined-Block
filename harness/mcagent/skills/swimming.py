@@ -14,6 +14,10 @@ def in_water(status):
     return not status.get("in_vehicle") and (status.get("in_water") is True or status.get("submerged") is True)
 
 
+def on_dry_ground(status):
+    return status.get("in_water") is False and not in_water(status) and status.get("on_ground") is True
+
+
 def water_cell(pos):
     return floor(pos[0]), floor(pos[2])
 
@@ -32,7 +36,11 @@ def swim_control(world, recent, last_dry):
               if row.get("action") == "control" and row.get("error")
               and tuple(row.get("water_cell", cell)) == cell}
     if status.get("submerged") is True and None not in failed:
-        return "surface", {"jump": True, "ms": SWIM_MS}
+        vertical_starts = [row["swim_start"] for row in recent[-3:] if row.get("action") == "control"
+                           and "yaw" not in row["args"] and row.get("water_cell") == cell
+                           and valid_position(row.get("swim_start"))]
+        if len(vertical_starts) < 2 or pos[1] - vertical_starts[0][1] >= 0.35:
+            return "surface", {"jump": True, "ms": SWIM_MS}
 
     # A floor close to water level is a shore candidate. Prefer the last
     # position actually observed on land when it is still nearby.
@@ -64,7 +72,7 @@ def swim_progress(before, status, yaw):
     dx, dy, dz = (b - a for a, b in zip(start, end))
     forward = -dx * sin(yaw) - dz * cos(yaw) if yaw is not None else 0
     surfaced = before.get("submerged") is True and status.get("submerged") is False
-    dry = status.get("in_water") is False and status.get("submerged") is not True
+    dry = on_dry_ground(status)
     return {"actual_pos": end, "in_water": status.get("in_water"), "submerged": status.get("submerged"),
             "forward_progress": forward, "rise": dy, "dry": dry,
             "progressed": dry or surfaced or (yaw is None and dy >= 0.2) or forward >= 0.2}

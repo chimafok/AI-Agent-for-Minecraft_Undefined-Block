@@ -11,7 +11,8 @@ from .exploration import rank_targets
 from .recovery import local_route, spatial_attempt
 from .skills.memory import SkillMemory
 from .skills.mining import ORE_APPROACH_TIMEOUT_MS, ORE_MATERIALS, failed_ore_route, in_blocked_vein
-from .skills.navigation import can_descend, chunk_at, descent_step, return_step, scout_destinations
+from .skills.navigation import (MAX_DESCENT, WALK_SUPPORT, can_descend, chunk_at, descent_step,
+                                local_exits, return_step, scout_destinations)
 from .skills.smelting import smelt
 from .skills.swimming import in_water, swim_control
 from .skills.workstations import WORKSTATION_REACH, failed_crafting_table, placement, stations, within_reach
@@ -45,6 +46,8 @@ FURNACE = "furnace"
 RESOURCES = {**task_graph.GATHER_BLOCKS, "cobblestone": ("stone", "cobblestone")}
 SEARCH_RADII = (24, 48, 64)
 RESOURCE_REACH = 3
+WATER_BLOCKS = ("water", "bubble_column", "kelp", "kelp_plant", "seagrass", "tall_seagrass")
+NAVIGATION_FAILURE_LIMIT = 3
 ROUTE_FAILURES = {"path_not_found", "stalled", "timeout", "postcondition_failed", "out_of_reach",
                   "out_of_range", "no_such_entity", "nothing_to_dig", "dig_unconfirmed",
                   "undiggable", "protected_region", "invalid_target", "interrupted", "target_attempt_exhausted"}
@@ -63,15 +66,19 @@ class SkillLibrary:
         self.feet = tuple(map(floor, pos)) if valid_position(pos) else None
         self.recent = observation.get("recent", [])
         self.access_parent = observation.get("access_parent")
+        self.reserved_supports = {tuple(cell) for cell in observation.get("reserved_supports", [])}
+        self.wet_ores = observation.get("wet_ores", {})
+        self.navigation_failures = observation.get("navigation_failures", 0)
         self.surveyed_chunks = {tuple(cell) for cell in observation.get("surveyed_chunks", [])}
         self.survey_chunk = chunk_at(pos) if self.feet else None
         self.blocked = {(action, tuple(pos), reach)
                         for action, pos, reach in observation.get("exhausted_targets", [])}
-        self.blocked.update(spatial_attempt(row) for row in self.recent
-                            if row.get("action") in {"dig", "move_to"}
+        self.blocked.update(attempt for row in self.recent
+                            if row.get("action") in {"dig", "move_to", "control"}
                             and (not local_route(row)
                                  or tuple(row.get("route_origin") or self.feet or ()) == self.feet)
-                            and (row.get("error") or {}).get("code") in ROUTE_FAILURES)
+                            and (row.get("error") or {}).get("code") in ROUTE_FAILURES
+                            and (attempt := spatial_attempt(row)) is not None)
         self.workstations = {name: stations(self.world, name) for name in (TABLE, FURNACE)}
         self.failed_tables = {tuple(pos) for pos in observation.get("failed_workstations", [])}
         self.failed_ore_routes = {item: {tuple(pos) for pos in positions}
@@ -186,6 +193,9 @@ class SkillLibrary:
         types = RESOURCES.get(resource, (item,))
         pickup, reachable, approaches, lower_drops, blocked_ores = [], [], [], [], []
         failed = self.failed_ore_routes.get(item, ())
+        wet = self.wet_ores.get(item, ())
+        liquids = {tuple(block["pos"]) for block in rank_targets(self.world, list(WATER_BLOCKS), limit=96)
+                   if block["kind"] == "block"} if item in ORE_MATERIALS else set()
         targets = rank_targets(self.world, [*types, "item"], limit=40)
         if self.feet:
             x, y, z = self.feet
@@ -208,12 +218,21 @@ class SkillLibrary:
                     choices = pickup if target["distance"] <= 6 else approaches
             elif "dig" not in target:
                 continue
+            elif tuple(target["pos"]) in self.reserved_supports:
+                continue
+            elif item in ORE_MATERIALS and (in_blocked_vein(target["pos"], wet)
+                                           or self.wet_mining_face(target, liquids)):
+                continue
             elif target["distance"] <= RESOURCE_REACH:
                 expected = target["name"] if resource == "log" else item
                 step = SkillStep("collect", expected, "dig", {**target["dig"], "expected_item": expected})
                 choices = reachable
-            elif item in ORE_MATERIALS and in_blocked_vein(target["pos"], failed):
+            elif item in ORE_MATERIALS and (in_blocked_vein(target["pos"], failed)
+                                           or (self.feet and self.feet[1] - target["pos"][1] > 8
+                                               and can_descend(self.feet, target["pos"]))):
                 blocked_ores.append(target["pos"])
+                continue
+            elif item in ORE_MATERIALS and self.feet and self.feet[1] - target["pos"][1] > MAX_DESCENT:
                 continue
             else:
                 args = {"pos": target["pos"], "range": 1, "arrive_within": RESOURCE_REACH}
@@ -241,9 +260,15 @@ class SkillLibrary:
             return [step]
         return self.scout(item)
 
-    def terrain_route(self, skill, item, destinations):
+    @staticmethod
+    def wet_mining_face(target, liquids):
+        x, y, z = target["pos"]
+        adjacent = ((x + 1, y, z), (x - 1, y, z), (x, y, z + 1), (x, y, z - 1), (x, y + 1, z))
+        return (target.get("properties") or {}).get("waterlogged") in (True, "true") or any(a in liquids for a in adjacent)
+
+    def terrain_options(self, skill, item, destinations=()):
         if not self.feet or self.world["status"].get("on_ground") is False:
-            return None
+            return []
         blocks = {tuple(block["pos"]): block for block in rank_targets(
             self.world, radius=4, include_open_cells=True, limit=256) if block["kind"] == "block"}
         failed_probes = {tuple(row["args"]["pos"]) for row in self.recent
@@ -255,12 +280,35 @@ class SkillLibrary:
                 return False
             return self.allowed(SkillStep(skill, item, action, args))
 
-        step_toward = return_step if skill == "backtrack" else descent_step
+        if skill == "escape_terrain":
+            if not any(block["distance"] <= 2 and block["name"] in WALK_SUPPORT for block in blocks.values()):
+                return []
+            choices = []
+            for action in local_exits(self.feet, blocks, self.counts, allowed, self.reserved_supports):
+                step = SkillStep(skill, item, *action)
+                if step not in choices:
+                    choices.append(step)
+            return choices
         for destination in destinations:
-            action = step_toward(self.feet, destination, blocks, self.counts, allowed)
+            if skill == "backtrack":
+                action = return_step(self.feet, destination, blocks, self.counts, allowed)
+            else:
+                action = descent_step(self.feet, destination, blocks, self.counts, allowed,
+                                      reserved=self.reserved_supports)
             if action:
-                return SkillStep(skill, item, *action)
-        return None
+                return [SkillStep(skill, item, *action)]
+        return []
+
+    def terrain_route(self, skill, item, destinations):
+        steps = self.terrain_options(skill, item, destinations)
+        return steps[0] if steps else None
+
+    def navigation_recovery(self, goal):
+        continuing = bool(self.recent) and self.recent[-1].get("reason", "").startswith("backtrack ")
+        if self.navigation_failures < NAVIGATION_FAILURE_LIMIT and not continuing:
+            return []
+        returning = self.terrain_options("backtrack", goal, [self.access_parent]) if self.access_parent else []
+        return returning or self.terrain_options("escape_terrain", goal)
 
     def scout(self, item):
         pos = self.world["status"].get("pos")
@@ -290,6 +338,7 @@ class CurriculumPlanner:
         self.mode, self.model_timeout, self.clock = mode, model_timeout, clock
         self.memory = memory if memory is not None else SkillMemory()
         self.active_objective = None
+        self.last_recovery_origin = None
         self.deadline, self.model_calls, self.last_info = None, 0, {}
 
     @property
@@ -302,7 +351,7 @@ class CurriculumPlanner:
     def decide(self, observation, *, request_model=False):
         skills = SkillLibrary(observation)
         goal = observation.get("goal_advancement") or self.goal_item
-        if in_water(skills.world["status"]):
+        if in_water(skills.world["status"]) or observation.get("leaving_water"):
             swim = swim_control(skills.world, skills.recent, observation.get("last_dry_pos"))
             objective = goal or self.active_objective or "exploration"
             if swim:
@@ -312,6 +361,16 @@ class CurriculumPlanner:
             self.last_info = {"source": "skill", "objective": objective, "subtask": "leave_water",
                               "model_calls": self.model_calls}
             raise PlanBlocked("No direction made progress out of the water")
+        objective = goal or self.active_objective or "exploration"
+        if recovery := skills.navigation_recovery(objective):
+            task = Task(objective, "recover_navigation", recovery)
+            origin = (skills.world["status"].get("dimension"), skills.feet)
+            consult = self.mode == "llm" or request_model or origin != self.last_recovery_origin
+            if consult and len(recovery) > 1 and self.model_client is not None:
+                self.last_recovery_origin = origin
+            context = {"position": skills.world["status"].get("pos"), "failed_routes": skills.navigation_failures,
+                       "recovering": True}
+            return self._choose(goal, [(task, step) for step in recovery], consult, skills.recent, context=context)
         if goal:
             plan = skills.plan(goal, advancement=bool(observation.get("goal_advancement")), count=self.goal_count)
             tasks = [self._task(goal, skills, plan)] if plan else []
@@ -356,7 +415,7 @@ class CurriculumPlanner:
     def force_model(self, observation):
         return self.decide(observation, request_model=True)
 
-    def _choose(self, goal, candidates, consult, recent):
+    def _choose(self, goal, candidates, consult, recent, *, context=None):
         started = self.clock()
         selected = 0
         source = "skill"
@@ -375,9 +434,11 @@ class CurriculumPlanner:
                                 "verified_uses": self.memory.count(step.skill, step.target, step.action)}
                                for i, (task, step) in enumerate(candidates)]
                     index = self.model_client.choose_skill(
-                        {"objective": goal, "recent": feedback}, options, timeout=timeout)
+                        {"objective": goal, "recent": feedback, **(context or {})}, options, timeout=timeout)
                     if type(index) is int and 0 <= index < len(candidates):
                         selected, source = index, "model_skill"
+                    else:
+                        source = "skill_fallback"
                 except (RuntimeError, ValueError, TimeoutError):
                     source = "skill_fallback"
         task, step = candidates[selected]

@@ -10,14 +10,18 @@ ORE_APPROACH_TIMEOUT_MS = 15000
 ROUTE_ERRORS = {"stalled", "timeout", "path_not_found", "postcondition_failed", "out_of_reach", "out_of_range"}
 
 
-def failed_ore_route(decision, error):
+def ore_route(decision):
     skill, _, item = decision.get("reason", "").partition(" ")
     if (decision.get("action") == "move_to" and skill == "approach_resource"
-            and item in ORE_MATERIALS and error.get("code") in ROUTE_ERRORS):
+            and item in ORE_MATERIALS):
         pos = decision["args"].get("pos")
         if valid_position(pos, block=True):
             return item, tuple(pos)
     return None
+
+
+def failed_ore_route(decision, error):
+    return ore_route(decision) if error.get("code") in ROUTE_ERRORS else None
 
 
 def in_blocked_vein(pos, failed):

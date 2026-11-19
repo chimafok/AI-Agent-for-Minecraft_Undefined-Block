@@ -7,17 +7,25 @@ from collections import Counter
 
 
 def local_route(decision):
-    if not decision or decision.get("action") != "move_to":
+    if not decision:
         return False
     args = decision["args"]
+    if decision["action"] == "control":
+        return "land_at" in args
+    if decision["action"] != "move_to":
+        return False
     return ("arrive_within" in args or ("entity_id" in args and decision.get("reason", "").startswith("pick_up ")))
 
 
 def spatial_attempt(decision):
     """Identify a dig or move across retries, independent of its reason."""
-    if not decision or decision["action"] not in {"move_to", "dig"}:
+    if not decision:
         return None
     name, args = decision["action"], decision["args"]
+    if name == "control" and "land_at" in args:
+        return name, tuple(args["land_at"]), None
+    if name not in {"move_to", "dig"}:
+        return None
     if name == "move_to" and "entity_id" in args:
         return name, (args["entity_id"],), max(2, args.get("range", 1))
     pos = args.get("pos", [args.get(axis) for axis in ("x", "y", "z")])

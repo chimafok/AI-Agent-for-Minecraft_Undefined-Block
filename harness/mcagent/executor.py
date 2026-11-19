@@ -31,7 +31,7 @@ _ARGUMENTS = {
     "craft": {"item", "count", "station_pos"},
     "dig": {"pos", "x", "y", "z", "collect", "timeout", "expected_item"},
     "move_to": {"pos", "x", "y", "z", "range", "timeout", "entity_id", "arrive_within", "scout"},
-    "control": {"forward", "jump", "yaw", "ms"},
+    "control": {"forward", "jump", "yaw", "ms", "land_at"},
     "place": {"item", "pos", "x", "y", "z", "timeout"},
     "equip": {"item", "slot"},
     "use_item": {"item"},
@@ -249,7 +249,19 @@ class ActionManager:
         inventory = world["inventory"]
         if name == "control":
             status = world["status"]
-            if not in_water(status):
+            landing = args.pop("land_at", None)
+            if landing is not None:
+                if not valid_position(landing, block=True) or not valid_position(status.get("pos")):
+                    raise ValueError("局部跳跃需要有效的位置")
+                landing = list(landing)
+                x, y, z = map(math.floor, status["pos"])
+                if (in_water(status) or status.get("on_ground") is False or abs(x - landing[0]) + abs(z - landing[2]) != 1
+                        or landing[1] not in (y, y + 1)):
+                    raise MinecraftError("local_step_changed", "局部跳跃的起点已改变，请重新规划")
+                target = self._target(world, "move_to", {"pos": landing})
+                return {"kind": "position", "pos": landing, "horizontal": False,
+                        "arrive_within": 0.9, "land_on_block": True}, target
+            if not in_water(status) and (status.get("on_ground") is not False or status.get("in_vehicle")):
                 raise MinecraftError("water_state_changed", "角色已离开水域，请重新规划")
             if args.get("jump") is not True or not valid_position(status.get("pos")):
                 raise ValueError("游泳控制需要跳跃键和当前坐标")
@@ -422,6 +434,8 @@ class ActionManager:
                 if verification is not None:
                     verification.update(distance=distance, required_distance=reach, actual_pos=pos, target_pos=target,
                                         start_pos=spec["start_pos"], dimension=context["dimension"])
+                if spec.get("land_on_block"):
+                    return world["status"].get("on_ground") is True and list(map(math.floor, pos)) == target
                 return distance <= reach
             if not spec.get("walk"):
                 return distance <= spec["range"] + 0.1

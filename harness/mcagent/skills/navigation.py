@@ -1,6 +1,6 @@
 """Plan horizontal exploration and verified local routes through terrain."""
 import json
-from math import dist, floor
+from math import atan2, dist, floor
 
 from ..api import valid_position
 from ..task_graph import TOOL_FOR_BLOCK, has_tool
@@ -11,8 +11,11 @@ MAX_DESCENT = 16
 OPEN = {"air", "cave_air"}
 TERRAIN = {"stone", "deepslate", "andesite", "granite", "diorite", "tuff",
            "dirt", "grass_block", "cobblestone", "cobbled_deepslate"}
+WALK_SUPPORT = TERRAIN | SOLID_FLOORS
 SIDES = ((1, 0), (-1, 0), (0, 1), (0, -1))
 ACCESS_SKILLS = {"open_ore_access", "open_item_access"}
+SUPPORT_BLOCKS = ("cobblestone", "dirt", "cobbled_deepslate", "stone", "deepslate", "andesite", "granite",
+                  "diorite", "tuff")
 
 
 def chunk_at(pos):
@@ -37,20 +40,27 @@ def local_walk(landing):
     return {"pos": list(landing), "range": 0.5, "arrive_within": 0.9}
 
 
-def _terrain_step(landing, clearance, blocks, counts, allowed, *, clear):
+def _terrain_step(landing, clearance, blocks, counts, allowed, *, clear, reserved=(), repair=False, jump_from=None):
     x, y, z = landing
     support = (x, y - 1, z)
     floor_block = blocks.get(support)
-    if floor_block is not None and floor_block["name"] not in (TERRAIN | SOLID_FLOORS):
-        return None
     solids = [cell for cell in clearance if cell in blocks and blocks[cell]["name"] not in OPEN]
     for cell in solids:
         block = blocks[cell]
-        if (not clear or block["name"] not in TERRAIN or "dig" not in block
+        if (not clear or cell in reserved or block["name"] not in TERRAIN or "dig" not in block
                 or not has_tool(counts, TOOL_FOR_BLOCK.get(block["name"]))):
             return None
     move = ("move_to", local_walk(landing))
     if not allowed(*move):
+        if jump_from is None:
+            return None
+        yaw = atan2(jump_from[0] - x, jump_from[2] - z)
+        move = ("control", {"forward": True, "jump": True, "yaw": yaw, "ms": 400, "land_at": list(landing)})
+        if not allowed(*move):
+            return None
+    if floor_block is not None and floor_block["name"] not in WALK_SUPPORT:
+        if repair and floor_block["name"] in OPEN:
+            return _repair_support(support, blocks, counts, allowed)
         return None
     unknown = next((cell for cell in (support, *clearance) if cell not in blocks), None)
     if unknown is not None:
@@ -62,7 +72,23 @@ def _terrain_step(landing, clearance, blocks, counts, allowed, *, clear):
     return action if allowed(*action) else None
 
 
-def descent_step(feet, goal, blocks, counts, allowed):
+def _repair_support(support, blocks, counts, allowed):
+    item = next((name for name in SUPPORT_BLOCKS if counts.get(name)), None)
+    if not item:
+        return None
+    x, y, z = support
+    neighbors = [(x, y - 1, z), *((x + dx, y, z + dz) for dx, dz in SIDES)]
+    if any(blocks.get(cell, {}).get("name") in WALK_SUPPORT for cell in neighbors):
+        action = ("place", {"pos": list(support), "item": item})
+        return action if allowed(*action) else None
+    for cell in neighbors:
+        action = ("get_block", {"pos": list(cell)})
+        if cell not in blocks and allowed(*action):
+            return action
+    return None
+
+
+def descent_step(feet, goal, blocks, counts, allowed, *, reserved=()):
     """Inspect, open or descend one adjacent step toward a block or an entity."""
     if not can_descend(feet, goal):
         return None
@@ -72,7 +98,7 @@ def descent_step(feet, goal, blocks, counts, allowed):
     for dx, dz in sides:
         sx, sz = x + dx, z + dz
         clearance = [(sx, height, sz) for height in (y + 1, y, y - 1)]
-        action = _terrain_step((sx, y - 1, sz), clearance, blocks, counts, allowed, clear=True)
+        action = _terrain_step((sx, y - 1, sz), clearance, blocks, counts, allowed, clear=True, reserved=reserved)
         if action:
             return action
     return None
@@ -82,12 +108,27 @@ def return_step(feet, landing, blocks, counts, allowed):
     """Recheck the landing and jumping clearance before returning up a known step."""
     x, y, z = landing
     clearance = [(x, y, z), (x, y + 1, z), (feet[0], feet[1] + 2, feet[2])]
-    return _terrain_step(landing, clearance, blocks, counts, allowed, clear=False)
+    return _terrain_step(landing, clearance, blocks, counts, allowed, clear=False, repair=True, jump_from=feet)
+
+
+def local_exits(feet, blocks, counts, allowed, reserved):
+    """Find neighboring level or uphill steps when long-distance navigation fails."""
+    x, y, z = feet
+    for height in (y + 1, y):
+        for dx, dz in SIDES:
+            sx, sz = x + dx, z + dz
+            clearance = [(sx, height + 1, sz), (sx, height, sz)]
+            if height > y:
+                clearance.insert(0, (x, y + 2, z))
+            action = _terrain_step((sx, height, sz), clearance, blocks, counts, allowed,
+                                   clear=True, reserved=reserved, jump_from=feet)
+            if action:
+                yield action
 
 
 def walk_edge(decision, execution, status):
     """Extract two adjacent, observed stair cells from a verified movement."""
-    if decision.get("action") != "move_to" or execution.get("status") != "success":
+    if (decision.get("action") not in {"move_to", "control"} or execution.get("status") != "success"):
         return None
     proof = execution.get("verification", {})
     start = proof.get("start_pos", status.get("pos"))
