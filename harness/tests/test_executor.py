@@ -108,7 +108,7 @@ class ExecutorTest(TestCase):
                 self.assertEqual(api.actions, ["craft", "stop"])
                 self.assertEqual(api.items["crafting_table"], 1)
 
-    def test_interrupted_action_preserves_original_error_during_reconciliation(self):
+    def test_interrupted_action_preserves_original_error_for_replanning(self):
         class InterruptedAPI(FakeAPI):
             def act(self, name, args):
                 self.actions.append(name)
@@ -116,10 +116,10 @@ class ExecutorTest(TestCase):
         api, world, executor = self.make_executor(InterruptedAPI())
         api.items["oak_planks"] = 4
         result = executor.execute(decision(item="crafting_table"), world)
-        self.assertEqual(result["status"], "unknown")
-        self.assertEqual(result["verification"]["uncertainty"]["code"], "interrupted")
-        checked = executor.reconcile(world)
-        self.assertEqual(checked["verification"]["uncertainty"]["details"]["cause"], "damage")
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["error"]["code"], "interrupted")
+        self.assertEqual(result["error"]["details"]["cause"], "damage")
+        self.assertFalse(executor.has_pending)
         self.assertEqual(api.actions, ["craft"])
 
     def test_unknown_result_blocks_new_actions_across_executors(self):

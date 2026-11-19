@@ -17,7 +17,7 @@ python -B -m mcagent.runner --offline-demo --goal-advancement minecraft:story/mi
 3. **ActionManager** 串行动作，检查证据、工具和工作站距离，并依据背包、位置或 API 回执核验结果。逾时的写入保留待核验状态。恢复时若服务端仍忙碌，先请求取消并检查动作锁。
 4. **Runner** 管理会话、时限和 JSONL。进度任务以服务器的 `/advancements` 确认。缺少可执行步骤时，记录 `plan_blocked` 并退出。重新规划会排除在当前观察中已经失败的路线。
 
-工作站由规划器和动作管理器共用证据与 4.5 格距离判断。需要部署时优先寻找有支撑的邻近空位。受伤和近距离威胁由会话恢复处理。目标选择、局部拾取和熔炼过程都依据实际观察。
+工作站由规划器和动作管理器共用证据与 4.5 格距离判断。需要部署时优先寻找有支撑的邻近空位。游戏动作默认向官方 API 传入 `stop_on: ["death"]`。动作被打断时，仍以背包和世界变化核验已产生的效果。受伤、血量和敌对生物是普通观察数据。服务器报告死亡后，Runner 等待重生并根据当前背包重新规划。
 
 `--max-seconds` 覆盖进服、动作和恢复。日志默认写到 `test/trajectory.jsonl`。每步的 `planning.skill`、`decision`、`execution` 与 `error` 用于定位问题。`play-bot.ps1`、`run_llm.py`、`prep_stone.py` 和 `iron_agent.py` 都调用同一个 Runner。
 

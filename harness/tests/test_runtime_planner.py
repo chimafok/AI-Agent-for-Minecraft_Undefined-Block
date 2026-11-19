@@ -8,7 +8,7 @@ from unittest import TestCase
 
 from mcagent.perception import observe_world
 from mcagent.runner import FakeAPI, Runner
-from mcagent.runtime_planner import PlanningInterrupted, RuntimePlanner, decide_with_safety
+from mcagent.runtime_planner import PlanningDeadline, RuntimePlanner, decide_before_deadline
 from mcagent.skills.crafting import WorkbenchSkill
 
 
@@ -104,71 +104,10 @@ class RuntimePlannerTest(TestCase):
         observation["world"]["inventory"]["counts"] = {"birch_planks": 4}
         self.assertEqual(skill.decide(observation)["args"], {"item": "crafting_table", "count": 1})
 
-    def test_hybrid_planning_does_not_bypass_hurt_stop(self):
-        class HurtAPI(FakeAPI):
-            def act(self, name, args):
-                return {**super().act(name, args), "interrupted_by": "hurt"}
-        api = HurtAPI()
-        model = Model(api)
-        planner = RuntimePlanner(model, skill=WorkbenchSkill())
-        with tempfile.TemporaryDirectory() as directory:
-            outcome = Runner(api, planner, log_file=Path(directory) / "trace.jsonl").run()
-        self.assertEqual(outcome, "hurt_emergency")
-        self.assertEqual(api.actions, ["dig"])
-        self.assertEqual(model.calls, 0)
-
     def test_invalid_timeout_is_refused(self):
         for value in (0, -1, True, float("nan"), float("inf")):
             with self.assertRaises(ValueError):
                 RuntimePlanner(Model(FakeAPI()), model_timeout=value)
-
-    def test_waiting_for_normal_model_response_has_safety_checks_without_short_timeout(self):
-        release, finished = Event(), Event()
-        class WaitingModel:
-            def decide(self, observation):
-                try:
-                    release.wait(2)
-                    return {"action": "wait", "args": {"seconds": 1}}
-                finally:
-                    finished.set()
-        polls = []
-        def safe_check():
-            polls.append(True)
-            release.set()
-        try:
-            result = decide_with_safety(WaitingModel(), {}, deadline=time.monotonic() + 3,
-                                        clock=time.monotonic, check_safety=safe_check, poll_interval=0.01)
-            self.assertEqual(result["action"], "wait")
-            self.assertTrue(polls)
-        finally:
-            release.set()
-            self.assertTrue(finished.wait(1))
-
-    def test_safety_failure_abandons_response_without_starting_another_model_call(self):
-        release, finished = Event(), Event()
-        class WaitingModel:
-            calls = 0
-            def decide(self, observation):
-                self.calls += 1
-                try:
-                    release.wait(2)
-                    return {"action": "craft", "args": {"item": "crafting_table"}}
-                finally:
-                    finished.set()
-        model = WaitingModel()
-        def failed_check():
-            from mcagent.api import TransportError
-            raise TransportError("安全轮询不可用")
-        try:
-            with self.assertRaises(PlanningInterrupted) as error:
-                decide_with_safety(model, {}, deadline=time.monotonic() + 3, clock=time.monotonic,
-                                   check_safety=failed_check, poll_interval=0.01)
-            self.assertEqual(error.exception.reason, "safety_unavailable")
-            self.assertFalse(finished.is_set())
-            self.assertEqual(model.calls, 1)
-        finally:
-            release.set()
-            self.assertTrue(finished.wait(1))
 
     def test_total_task_budget_can_stop_waiting_for_model(self):
         release, finished = Event(), Event()
@@ -180,10 +119,9 @@ class RuntimePlannerTest(TestCase):
                 finally:
                     finished.set()
         try:
-            with self.assertRaises(PlanningInterrupted) as error:
-                decide_with_safety(WaitingModel(), {}, deadline=time.monotonic() + 0.02,
-                                   clock=time.monotonic, check_safety=lambda: None, poll_interval=0.01)
-            self.assertEqual(error.exception.reason, "time_budget")
+            with self.assertRaises(PlanningDeadline):
+                decide_before_deadline(WaitingModel().decide, {}, deadline=time.monotonic() + 0.02,
+                                       clock=time.monotonic)
             self.assertFalse(finished.is_set())
         finally:
             release.set()

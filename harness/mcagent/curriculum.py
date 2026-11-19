@@ -10,7 +10,6 @@ from .api import valid_position
 from .exploration import rank_targets
 from .recovery import spatial_attempt
 from .skills.smelting import smelt
-from .skills.survival import FOOD_PRIORITY
 from .skills.workstations import WORKSTATION_REACH, failed_crafting_table, placement, stations, within_reach
 
 
@@ -36,7 +35,7 @@ SEARCH_RADII = (24, 48, 64)
 RESOURCE_REACH = 3
 ROUTE_FAILURES = {"path_not_found", "stalled", "postcondition_failed", "out_of_reach",
                   "out_of_range", "no_such_entity", "nothing_to_dig", "dig_unconfirmed",
-                  "invalid_target", "target_attempt_exhausted"}
+                  "invalid_target", "interrupted", "target_attempt_exhausted"}
 PLACEMENT_FAILURES = {"no_support", "occupied", "blocked_by_self", "place_failed", "ungrounded_target"}
 CRAFT_FAILURES = {"missing_ingredients", "no_recipe"}
 
@@ -166,7 +165,12 @@ class SkillLibrary:
         resource = "log" if any(item == prefix + "_log" for prefix in task_graph.WOOD_PREFIXES) else item
         types = RESOURCES.get(resource, (item,))
         choices = []
-        for target in rank_targets(self.world, [*types, "item"], limit=40):
+        targets = rank_targets(self.world, [*types, "item"], limit=40)
+        if self.feet:
+            x, y, z = self.feet
+            targets.sort(key=lambda t: t["kind"] == "block" and t["pos"][0] == x
+                         and t["pos"][2] == z and t["pos"][1] < y)
+        for target in targets:
             if target["kind"] == "entity":
                 label = target.get("item") or ""
                 product, separator, number = label.rpartition("x")
@@ -175,9 +179,7 @@ class SkillLibrary:
                 if label not in (types if resource == "log" else (item,)):
                     continue
                 step = SkillStep("pick_up", label, "move_to", {"entity_id": target["id"]})
-            elif ("dig" not in target or target["risk"] >= 0.75
-                  or (self.feet and (p := target["pos"])[0] == self.feet[0]
-                      and p[2] == self.feet[2] and p[1] < self.feet[1])):
+            elif "dig" not in target:
                 continue
             elif target["distance"] <= RESOURCE_REACH:
                 expected = target["name"] if resource == "log" else item
@@ -200,7 +202,7 @@ class SkillLibrary:
         target = task_graph.KILL_DROPS[item]["target"]
         return [SkillStep("hunt", target, "attack", {"entity_id": mob["id"]})
                 for mob in rank_targets(self.world, [target], radius=24, limit=3)
-                if mob["kind"] == "entity" and mob["risk"] < 0.75]
+                if mob["kind"] == "entity"]
 
 
 class CurriculumPlanner:
@@ -223,10 +225,6 @@ class CurriculumPlanner:
 
     def decide(self, observation, *, request_model=False):
         skills = SkillLibrary(observation)
-        status = skills.world["status"]
-        food = next((name for name in FOOD_PRIORITY if skills.counts.get(name)), None)
-        if food and isinstance(status.get("food"), (int, float)) and status["food"] <= 8:
-            return self._choose("eat", [SkillStep("eat", food, "use_item", {"item": food})], False)
         goal = observation.get("goal_advancement")
         if goal or self.goal_item:
             goal = goal or self.goal_item

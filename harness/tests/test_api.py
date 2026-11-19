@@ -98,6 +98,14 @@ class ApiTest(unittest.TestCase):
                 self.client.observe('window/view', {'target': {'pos': [1,64,1]}})
         self.assertEqual(send.call_count, 1)
 
+    def test_game_actions_use_documented_death_only_interruption_by_default(self):
+        with patch('mcagent.api.urlopen', return_value=Response({'ok': True, 'result': {}})) as send:
+            self.client.act('dig', {'pos': [0, 64, 0]})
+            self.client.observe('window/view', {'target': {'pos': [1, 64, 1]}})
+            self.client.act('move_to', {'pos': [1, 64, 1], 'stop_on': ['hurt', 'death']})
+        bodies = [json.loads(call.args[0].data) for call in send.call_args_list]
+        self.assertEqual([body['stop_on'] for body in bodies], [['death'], ['death'], ['hurt', 'death']])
+
     def test_secrets_redacted_from_repr_errors_details_and_metrics(self):
         self.client.token = 'private-token'
         payload = {'ok': False, 'error': {'code': 'invalid_credentials',

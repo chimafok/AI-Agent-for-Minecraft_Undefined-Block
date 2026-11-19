@@ -114,7 +114,7 @@ class ExplorationTest(unittest.TestCase):
             client.act(decision['action'],decision['args'])
         request=send.call_args.args[0]
         self.assertEqual(request.full_url,'https://example.test/api/v1/move_to')
-        self.assertEqual(json.loads(request.data),{'x':3.5,'y':64,'z':0,'range':0.5})
+        self.assertEqual(json.loads(request.data),{'x':3.5,'y':64,'z':0,'range':0.5,'stop_on':['death']})
         self.assertEqual(w,original)
 
     def test_summary_only_grounds_its_nearest_position(self):

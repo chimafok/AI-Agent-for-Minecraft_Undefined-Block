@@ -3,54 +3,39 @@ from __future__ import annotations
 
 import time
 from queue import Empty, Queue
-from threading import Event, Thread
+from threading import Thread
 
-from .api import MinecraftError, TransportError, _number
+from .api import _number
 from .recovery import sanitize
 
 
-class PlanningInterrupted(Exception):
-    def __init__(self, reason, *, emergency=None, details=None, inflight=None):
-        super().__init__(reason)
-        self.reason, self.emergency, self.details = reason, emergency, details
-        self.inflight = inflight
+class PlanningDeadline(TimeoutError):
+    pass
 
 
-def decide_with_safety(planner, observation, *, deadline, clock, check_safety, poll_interval=0.5, decide=None):
-    """模型线程只产生决策；主线程等待期间检查安全，紧急时丢弃迟到结果。"""
+def decide_before_deadline(decide, observation, *, deadline, clock):
+    """Discard late model answers without polling game state during inference."""
     responses = Queue(maxsize=1)
-    finished = Event()
 
     def infer():
         try:
-            responses.put((True, (decide or planner.decide)(observation)))
+            responses.put((True, decide(observation)))
         except BaseException as exc:
             responses.put((False, exc))
-        finally:
-            finished.set()
 
-    # 迟到的模型响应不持有游戏动作权限，也不会阻止命令行进程退出。
+    remaining = deadline - clock()
+    if remaining <= 0:
+        raise PlanningDeadline()
     Thread(target=infer, name="mcagent-planning", daemon=True).start()
-    while True:
-        remaining = deadline - clock()
-        if remaining <= 0:
-            raise PlanningInterrupted("time_budget", inflight=finished)
-        try:
-            ok, value = responses.get(timeout=min(poll_interval, remaining))
-        except Empty:
-            if deadline - clock() <= 0:
-                raise PlanningInterrupted("time_budget", inflight=finished)
-            try:
-                emergency = check_safety()
-            except (MinecraftError, TransportError, ValueError) as exc:
-                raise PlanningInterrupted("safety_unavailable", inflight=finished, details={
-                    "code": getattr(exc, "code", "transport_error"), "message": str(exc)[:400]}) from None
-            if emergency:
-                raise PlanningInterrupted(emergency["code"], emergency=emergency, inflight=finished)
-            continue
-        if ok:
-            return value
-        raise value
+    try:
+        ok, value = responses.get(timeout=remaining)
+    except Empty:
+        raise PlanningDeadline() from None
+    if clock() >= deadline:
+        raise PlanningDeadline()
+    if ok:
+        return value
+    raise value
 
 
 class RuntimePlanner:

@@ -18,6 +18,7 @@ ACTIONS = {"move_to", "dig", "place", "interact", "use_item", "attack", "pillar"
            "shoot", "craft", "window/act", "equip", "posture",
            "dismount", "drop", "chat", "stop", "connect", "disconnect"}
 ALLOWED = OBSERVE | QUERY_POST | ACTIONS | {"wait"}
+_STOP_ON_DEATH = ACTIONS - {"chat", "connect", "disconnect", "stop", "pillar"}
 
 class MinecraftError(RuntimeError):
     def __init__(self, code, message="", details=None):
@@ -230,7 +231,9 @@ class MinecraftClient:
         validate_observation(path, args)
         # Kept in the legacy query interface, but opening a window may move the
         # bot or change window state. It is not a replay-safe read operation.
-        retries = 0 if path == 'window/view' else 2
+        retries = 0 if path == "window/view" else 2
+        if path == "window/view" and "stop_on" not in args:
+            args = {**args, "stop_on": ["death"]}
         if path == "events" and args:
             payload = self._raw("events?" + urlencode(args), method="GET", retries=retries)
         else:
@@ -247,6 +250,8 @@ class MinecraftClient:
         if path not in ACTIONS: raise ValueError("not an action endpoint")
         args = {} if args is None else args
         validate_action(path, args)
+        if path in _STOP_ON_DEATH and "stop_on" not in args:
+            args = {**args, "stop_on": ["death"]}
         # Never replay side effects: timed-out actions may already have succeeded.
         return self._result(path, self._raw(path, args))
 

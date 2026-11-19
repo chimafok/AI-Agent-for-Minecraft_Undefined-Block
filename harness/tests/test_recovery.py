@@ -47,11 +47,11 @@ class RecoveryTest(TestCase):
     def test_observation_recovery_resets_without_resetting_planner_failures(self):
         policy = RecoveryPolicy(max_attempts=2)
         policy.handle({"code": "transport_error"})
-        policy.handle({"code": "safety_unavailable"})
+        policy.handle({"code": "not_connected"})
         policy.handle({"code": "planner_error"})
         policy.observed(idle=True)
         self.assertNotEqual(policy.handle({"code": "transport_error"})["action"], "stop")
-        self.assertNotEqual(policy.handle({"code": "safety_unavailable"})["action"], "stop")
+        self.assertNotEqual(policy.handle({"code": "not_connected"})["action"], "stop")
         self.assertEqual(policy.handle({"code": "planner_error"})["action"], "stop")
 
     def test_nested_credentials_and_bearer_text_are_redacted(self):
