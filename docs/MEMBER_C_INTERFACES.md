@@ -41,20 +41,21 @@ outcome = runner.run()
 
 - `Runner.observe(step)` 返回 `goal`、`step`、`world`、`recent`、`known_positions`。传给规划器的
   `world` 省略原始 `observations`，执行器使用 `runner.world` 内的完整账本。
-- 方块证据跨轮沿用原 ID、维度和时间戳。`find_blocks` 证据限同一维度、最多 30 秒。同一格的
-  新观察优先，已失效的记录不继承。候选和 `known_positions` 仅供规划，执行时再次验证来源。
+- `find_blocks`、`get_block` 与放置证据以原 ID、维度和时间戳跨轮保留，限同一维度、最多 30 秒。
+  同一格以新观察为准，已失效的记录不继承。`get_block` 可只读查询新坐标，C 核对 API 回传坐标与维度后入账。
+  B 的本地策略可附 `observations` 交付同轮探查，也按相同的坐标、维度和时效要求入账。
 - `dig` 在执行时遇到已过期的方块证据，会用 `get_block` 重查原坐标。确认仍在同一维度且方块类型相同后，
   才使用新证据挖掘。方块变更返回 `invalid_target`，无法查询时保留 API 错误供重新规划。
 - 正式运行每轮读取事件。物品任务每 5 轮读取进度，指定进度时每轮读取，并在动作取得已核验结果后复查。
-  进度模式的 Observation 增加 `goal_advancement`，`recent` 记录动作、参数、脱敏结果和错误。
-  重新规划时可能附 `recovery`。`recent.result` 可能是截断的 JSON 字符串。
+  进度模式的 Observation 增加 `goal_advancement`，`recent` 按 B 的 24 条上限记录动作、参数、脱敏结果和错误。
+  窗口操作保留结构化的 `recent.result`；其他结果可能是截断的 JSON 字符串。重新规划时可能附 `recovery`。
 - `Executor(api).execute(decision, world, deadline=None)` 接收三字段决策和完整观察。
   `deadline` 是单调时钟的绝对截止时间。执行结果中的 `status` 如下。
 
 | `status` | 含义 |
 | --- | --- |
 | `success` | 查询完成或后置条件通过。移动的目标距离已满足时，也可能在原地完成。 |
-| `partial` | 挖掘已确认，待拾取 `pickup_pending` 或未取得预期物品 `expected_item_not_collected`。规划器可据此选择下一步。 |
+| `partial` | 已挖掘但待拾取或未取得预期物品，或 `window_partial` 表示一批窗口操作仅完成一部分。 |
 | `failed` | 前置条件被拒绝、服务端拒绝，或复查后未满足后置条件。结合 `error.code` 判断原因。 |
 | `unknown` | 现有证据不足以确认动作结果。 |
 
@@ -62,13 +63,17 @@ outcome = runner.run()
 `verification` 按动作提供 `kind`、`verified`、`attempts`、库存 `before`/`after` 等字段。
 `dig` 可选 `args.expected_item` 指定本轮目标物品。这一字段由执行器消费。`verification` 中的 `dug`、
 `block_verified`、`collected`、`expected_item` 区分方块变化与入袋结果，同样可在 `recent.verified_dig` 读取。
+采集工具要求以 B 的任务图为准。未验证目标物品已入袋时，B 优先追踪已观察到的掉落物实体 ID。
 部分动作会附 `executed_args`，紧急情况附 `emergency`。只有响应或验证流程确实产生这些字段时才读取。
 `Executor.has_pending` 表示存在未知动作，此时用 `reconcile(world, deadline=...)` 只读核验，
 或让 `Runner` 接管恢复。普通任务总是先处理未知动作。
 
 当前已接入 `dig`、`craft`、`move_to`、`place`、`equip`、`use_item`、`window/view`、`window/act`、`wait` 和只读观察。
-`craft` 使用具体物品 ID，工具配方需要附近已观察到的工作台。`use_item` 仅执行已支持的食物。
-`window/act` 的放入和取出操作同时核对操作回执和背包增减。选择、文字输入、交互和战斗动作以服务端回执为准。
+`craft` 使用具体物品 ID，配方、批次数量和工作台距离按成员 B 的任务图检查。`use_item` 以成员 B 的 `strategy.FOOD_ITEMS` 为准，例如生鸡肉使用 `chicken`；执行器检查背包并验证物品数量减少。
+
+受伤且生命值不高于 10 HP 时，C 接管并调用成员 B 的确定性撤退规划。C 提供地形查询、核验行动并在安全后恢复原任务。若发送前复查未通过，立即按最新观察重新规划单步撤退。服务器确认普通移动中止后，C 在同维度角色空闲时按实际落点结束核验。
+`window/act` 的放入和取出操作同时核对操作回执和背包增减。服务器明确返回 `failed_op`、`done` 与窗口快照时，
+C 核对已完成步骤并把快照交还给 B 继续冶炼；缺少确认时进入未知结果核验。选择、文字输入、交互和战斗动作以服务端回执为准。
 
 ### 恢复与模型适配
 

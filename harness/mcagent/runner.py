@@ -25,6 +25,7 @@ from .state import RunnerLease
 from .runtime_planner import PlanningInterrupted, RuntimePlanner, decide_with_safety
 from .skills.crafting import LOGS, WorkbenchSkill
 from .skills.survival import SurvivalRecovery
+from .strategy import RECENT_ACTION_LIMIT
 
 # Stations are placed by us, so they must be watched too: without them in the
 # observation the strategy re-crafts and re-places a table forever, because it
@@ -55,7 +56,7 @@ REPLANNABLE_ACTION_ERRORS = TARGET_FAILURES | {
     "need_crafting_table", "need_furnace", "inventory_full", "unsupported_skill", "unsupported_recipe",
     "no_recipe", "no_window", "no_support", "occupied", "place_failed", "blocked_by_self",
     "not_loaded", "not_hungry", "cannot_use", "need_block_target", "bad_args", "invalid_decision",
-    "survival_risk", "target_attempt_exhausted",
+    "survival_risk", "target_attempt_exhausted", "interrupted", "window_rejected",
 }
 BLOCK_SEARCH_MAX_AGE_SECONDS = 30
 SESSION_END_OUTCOMES = {"complete", "time_budget", "step_budget", "emergency_stop"}
@@ -275,7 +276,7 @@ class Runner:
                 self.known_positions.add(tuple(ent["pos"]))
 
     def _carry_block_searches(self, previous, world):
-        """保留仍有效的方块搜索原始证据，优先使用本轮在该格的观察。"""
+        """保留仍有效的方块观察与放置证据，优先使用本轮在该格的观察。"""
         dimension = world["status"].get("dimension")
         if not previous or not dimension or previous.get("status", {}).get("dimension") != dimension:
             return
@@ -284,7 +285,8 @@ class Runner:
         now = datetime.now(timezone.utc)
         for block in previous.get("blocks", []):
             source = block.get("source", {})
-            if (source.get("endpoint") != "find_blocks" or source.get("dimension") != dimension
+            if (source.get("endpoint") not in {"find_blocks", "get_block", "place"}
+                    or source.get("dimension") != dimension
                     or block.get("invalidated") or not valid_position(block.get("pos"), block=True)):
                 continue
             cell = tuple(block["pos"])
@@ -352,7 +354,7 @@ class Runner:
             # but member A's contract says the planner snapshot has no
             # "observations" key -- so carry it under another name inside world.
             "world": _planner_world(world),
-            "recent": self.recent[-20:], "known_positions": [list(p) for p in sorted(self.known_positions)[-30:]],
+            "recent": deepcopy(self.recent), "known_positions": [list(p) for p in sorted(self.known_positions)[-30:]],
         }
         if self.goal_advancement:
             snapshot["goal_advancement"] = self.goal_advancement
@@ -559,7 +561,9 @@ class Runner:
                     self.record({"type": "reconciliation", "step": self._next_step - 1,
                                  "decision": decision, "result": execution["result"],
                                  "error": execution["error"], "execution": execution})
-                    if execution["status"] == "success":
+                    if execution["status"] != "unknown":
+                        self._remember_action_result(self._next_step - 1, decision, execution)
+                    if execution["status"] in {"success", "partial"}:
                         self.recovery.resolved(decision)
                     if execution.get("emergency") or self.clock() >= deadline:
                         continue
@@ -664,7 +668,7 @@ class Runner:
         self._uncertain_retreat_moves.clear()
         self.consecutive_failures = 0
         self.recent.append({"step": step, "action": "survival_recovery", "result": result, "error": None})
-        self.recent = self.recent[-8:]
+        self.recent = self.recent[-RECENT_ACTION_LIMIT:]
         self.record({"type": "survival_resumed", "step": step, "result": {"health": self.world["status"]["health"]}})
         return None
 
@@ -731,11 +735,26 @@ class Runner:
                      "survival_reason": survival_reason})
         return emergency["code"]
 
+    def _remember_action_result(self, step, decision, execution):
+        name, args = decision["action"], decision["args"]
+        result = execution["result"]
+        window_action = name in {"window/view", "window/act"}
+        row = {"step": step, "action": name, "args": execution.get("executed_args", args) if window_action else args,
+               "result": result if window_action or result is None else condensed(result), "error": execution["error"]}
+        verification = execution.get("verification", {})
+        if verification.get("kind") == "dig" and "collected" in verification:
+            row["verified_dig"] = {key: verification[key]
+                                   for key in ("dug", "block_verified", "collected", "expected_item")}
+        self.recent.append(row)
+        self.recent = self.recent[-RECENT_ACTION_LIMIT:]
+
     def _record_strategy_probes(self, probes, snapshot):
         source = getattr(self.planner, "last_info", {}).get("source")
         if not isinstance(self.planner, StrategyPlanner) and source not in {"skill", "skill_fallback"}:
             return
         dimension = snapshot["world"]["status"].get("dimension")
+        if not dimension or self.world["status"].get("dimension") != dimension:
+            return
         for probe in probes:
             if not isinstance(probe, dict) or probe.get("endpoint") != "get_block":
                 continue
@@ -745,9 +764,15 @@ class Runner:
             if not isinstance(args, dict) or not isinstance(result, dict):
                 continue
             pos = args.get("pos")
-            if not valid_position(pos, block=True) or result.get("pos") != pos or not probe.get("observed_at"):
+            if (not valid_position(pos, block=True) or result.get("pos") != pos
+                    or not isinstance(result.get("name"), str) or not result["name"]):
                 continue
-            record_observation(self.world, "get_block", result, args=args, observed_at=probe["observed_at"])
+            try:
+                observed_at = parse_time(probe.get("observed_at"))
+            except (TypeError, ValueError):
+                continue
+            if 0 <= (datetime.now(timezone.utc) - observed_at).total_seconds() <= BLOCK_SEARCH_MAX_AGE_SECONDS:
+                record_observation(self.world, "get_block", result, args=args, observed_at=observed_at)
 
     def _emergency_signal(self):
         """The bridge's emergency-stop latch, if this API exposes one.
@@ -821,7 +846,7 @@ class Runner:
                 error = {"code": getattr(exc, "code", "transport_error"),
                          "message": str(exc)[:500], "details": getattr(exc, "details", {})}
                 self.recent.append({"error": error})
-                self.recent = self.recent[-8:]
+                self.recent = self.recent[-RECENT_ACTION_LIMIT:]
                 self.record({"type": "observation_error", "step": step,
                              "observation": None, "decision": None, "result": None, "error": error})
                 stop = self._recover(error, None, step, deadline)
@@ -838,6 +863,8 @@ class Runner:
                 self.record({"type": "reconciliation", "step": step, "observation": snapshot,
                              "decision": decision, "result": execution["result"],
                              "error": execution["error"], "execution": execution})
+                if execution["status"] != "unknown":
+                    self._remember_action_result(step, decision, execution)
                 if execution.get("emergency"):
                     stop = self._handle_safety(execution["emergency"], step, deadline,
                                                snapshot=snapshot, execution=execution)
@@ -851,7 +878,8 @@ class Runner:
                         return "complete"
                 else:
                     self.consecutive_failures += 1
-                    stop = self._recover(execution["error"], decision, step, deadline)
+                    stop = self._recover(execution["error"], decision, step, deadline,
+                                         known_failure=execution["status"] == "failed")
                     if stop:
                         return stop
                 continue
@@ -892,7 +920,7 @@ class Runner:
                 self.record({"type": "decision_error", "step": step, "observation": snapshot,
                              "decision": None, "result": None, "error": error,
                              "planning": deepcopy(getattr(self.planner, "last_info", {}))})
-                self.recent = self.recent[-8:]
+                self.recent = self.recent[-RECENT_ACTION_LIMIT:]
                 stop = self._recover(error, None, step, deadline, retry_until_deadline=self.keep_connected)
                 if stop:
                     return stop
@@ -942,16 +970,7 @@ class Runner:
             if hasattr(self.planner, "last_info"):
                 row["planning"] = deepcopy(self.planner.last_info)
             self.record(row)
-            self.recent.append({
-                "step": step, "action": name, "args": args,
-                "result": condensed(result) if result is not None else None,
-                "error": error
-            })
-            verification = execution.get("verification", {})
-            if verification.get("kind") == "dig" and "collected" in verification:
-                self.recent[-1]["verified_dig"] = {key: verification[key] for key in
-                                                   ("dug", "block_verified", "collected", "expected_item")}
-            self.recent = self.recent[-8:]
+            self._remember_action_result(step, decision, execution)
             if execution.get("emergency"):
                 stop = self._handle_safety(execution["emergency"], step, deadline,
                                            snapshot=snapshot, execution=execution)

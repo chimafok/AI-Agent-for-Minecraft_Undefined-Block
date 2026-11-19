@@ -7,8 +7,10 @@ from unittest.mock import patch
 from mcagent.api import MinecraftError, TransportError
 from mcagent.executor import Executor
 from mcagent.perception import observe_world
+from mcagent.quick_actions import quick_action
 from mcagent.runner import FakeAPI
 from mcagent.skills.crafting import prepare_craft
+from mcagent.strategy import food_decision
 
 
 def decision(action="craft", **args):
@@ -77,6 +79,28 @@ class ExecutorTest(TestCase):
         result = executor.execute(decision(item="crafting_table"), world)
         self.assertEqual(result["error"]["code"], "missing_ingredients")
         self.assertEqual(api.actions, [])
+
+    def test_b_and_c_share_crafting_table_reach(self):
+        class TableAPI(FakeAPI):
+            def observe(self, name, args=None):
+                if name == "find_blocks":
+                    return {"blocks": [{"name": "crafting_table", "pos": [5, 64, 0]}]}
+                result = super().observe(name, args)
+                if name == "status":
+                    result["pos"] = [0.2, 64, 0]
+                return result
+
+            def act(self, name, args):
+                self.actions.append(name)
+                self.items[args["item"]] += 1
+                return {"crafted": args["item"], "gained": 1}
+
+        api = TableAPI()
+        api.items.update(oak_planks=3, stick=2)
+        _, world, executor = self.make_executor(api)
+        plan = quick_action(world, goal_item="wooden_pickaxe")
+        self.assertEqual(plan["args"]["item"], "wooden_pickaxe")
+        self.assertEqual(executor.execute(plan, world)["status"], "success")
 
     def test_inventory_full_stops_before_crafting(self):
         class FullAPI(FakeAPI):
@@ -366,10 +390,14 @@ class ExecutorTest(TestCase):
                 with self.subTest(block=block, collected=collected):
                     api = OreAPI()
                     api.block, api.collected, api.claimed = block, collected, claimed
-                    api.items.update(stone_pickaxe=1, raw_iron=5)
+                    api.items.update(wooden_pickaxe=1, raw_iron=5)
                     api, world, executor = self.make_executor(api)
-                    result = executor.execute(decision("dig", pos=api.wood_pos, collect=True,
-                                                       expected_item="raw_iron"), world)
+                    request = decision("dig", pos=api.wood_pos, collect=True, expected_item="raw_iron")
+                    rejected = executor.execute(request, world)
+                    self.assertEqual(rejected["error"]["details"]["required"], "stone_pickaxe")
+                    self.assertEqual(api.actions, [])
+                    api.items.update(stone_pickaxe=1)
+                    result = executor.execute(request, world)
                     self.assertEqual(result["status"], status)
                     self.assertEqual((result["error"] or {}).get("code"), error)
                     self.assertEqual(result["verification"]["collected"], collected)
@@ -546,6 +574,12 @@ class ExecutorTest(TestCase):
         api, world, executor = self.make_executor(ItemAPI())
         api.items.update(bread=1, wooden_pickaxe=1)
         self.assertEqual(executor.execute(decision("use_item", item="bread"), world)["status"], "success")
+        api.items["chicken"] = 1
+        food = food_decision(observe_world(api))
+        self.assertEqual(food["args"], {"item": "chicken"})
+        eaten = executor.execute(food, world)
+        self.assertEqual(eaten["status"], "success")
+        self.assertEqual(eaten["verification"]["after"].get("chicken", 0), 0)
         self.assertEqual(executor.execute(decision("equip", item="wooden_pickaxe", slot="hand"), world)["status"], "success")
 
     def test_placement_checks_block_and_inventory_not_just_acknowledgement(self):

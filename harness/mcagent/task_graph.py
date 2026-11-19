@@ -22,6 +22,7 @@ WOOD_PREFIXES = (
     "dark_oak", "mangrove", "cherry", "pale_oak",
 )
 DEFAULT_WOOD = "oak"
+CRAFTING_TABLE_REACH = 5
 
 # abstract product -> {"inputs": {abstract: count}, "output": count,
 #                      "station": None | "crafting_table" | "furnace"}
@@ -153,6 +154,12 @@ GATHER_BLOCKS = {
     "emerald": ("emerald_ore", "deepslate_emerald_ore"),
     "wheat": ("wheat",),
 }
+
+# 按任务图的工具要求校验实际方块，包括同类的深板岩矿石。
+TOOL_FOR_BLOCK = {block: tool for material, tool in TOOL_FOR_GATHER.items() if tool
+                  for block in GATHER_BLOCKS.get(material, (material,))}
+TOOL_FOR_BLOCK.update({name: TOOL_FOR_GATHER["stone"]
+                       for name in ("cobblestone", "deepslate", "cobbled_deepslate")})
 
 PICKAXES = ("wooden_pickaxe", "stone_pickaxe", "iron_pickaxe",
             "golden_pickaxe", "diamond_pickaxe", "netherite_pickaxe")

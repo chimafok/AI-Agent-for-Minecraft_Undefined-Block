@@ -7,12 +7,9 @@ import time
 
 from ..api import MinecraftError, TransportError, _number, valid_position
 from ..exploration import rank_targets
+from ..strategy import FOOD_ITEMS
+from ..task_graph import TOOL_FOR_BLOCK, has_tool
 
-PICKAXE_BLOCKS = {"stone", "cobblestone", "deepslate", "cobbled_deepslate", "coal_ore"}
-PICKAXES = {f"{material}_pickaxe" for material in ("wooden", "stone", "iron", "golden", "diamond", "netherite")}
-FOODS = {"bread", "apple", "baked_potato", "carrot", "cooked_beef", "cooked_porkchop",
-         "cooked_chicken", "cooked_mutton", "cooked_rabbit", "cooked_cod", "cooked_salmon",
-         "golden_carrot", "melon_slice", "sweet_berries", "dried_kelp", "golden_apple", "enchanted_golden_apple"}
 EMERGENCY_HEALTH = 10
 QUIET_SECONDS = 2
 PASSABLE = {"air", "cave_air", "void_air", "short_grass", "tall_grass", "fern", "large_fern",
@@ -149,7 +146,7 @@ class SurvivalRecovery:
             uncertain_moves = set()
         actions, failed_targets = 0, set(uncertain_moves)
         initial_health = world.get("status", {}).get("health")
-        first_snapshot = True
+        first_snapshot, retry_one_step = True, False
         monitor = self.executor.context.survival
 
         def finish(status, reason):
@@ -179,16 +176,13 @@ class SurvivalRecovery:
                 if hazards:
                     if actions >= max_actions:
                         return finish("failed", "survival_step_budget")
-                    path, rejected = self.executor.find_retreat_path(world, hazards, failed_targets, deadline=until)
+                    action, rejected = self.executor.plan_survival_retreat(
+                        world, hazards, failed_targets, deadline=until, one_step=retry_one_step)
                     if rejected:
-                        record({"type": "survival_retreat_checks", "result": {"path": path, "rejected": rejected}})
-                    if not path:
+                        record({"type": "survival_retreat_checks",
+                                "result": {"path": (action or {}).get("retreat_path"), "rejected": rejected}})
+                    if action is None:
                         return finish("failed", "no_verified_retreat")
-                    # 有高低差时逐格下发移动，用下一轮实际脚部位置重新选路。
-                    origin_y = math.floor(status["pos"][1])
-                    segments = path[:1] if any(pos[1] != origin_y for pos in path) else path
-                    action = {"action": "move_to", "args": {"pos": segments[-1], "range": 0.5, "timeout": 2000},
-                              "retreat_path": segments, "reason": "生存恢复：沿已检查的相邻地面撤离危险位置"}
                 else:
                     if not self.executor.validate_retreat(world, status.get("pos"), deadline=until):
                         return finish("failed", "unsafe_recovery_position")
@@ -207,11 +201,18 @@ class SurvivalRecovery:
                     uncertain_moves.add(tuple(action["args"]["pos"]))
                     return finish("unknown", "survival_action_unknown")
                 if outcome["status"] != "success":
-                    if (outcome.get("error") or {}).get("code") in {
-                            "path_not_found", "stalled", "out_of_reach", "postcondition_failed"}:
+                    code = (outcome.get("error") or {}).get("code")
+                    if code == "no_verified_retreat" and not outcome.get("action_sent"):
+                        # 威胁或地形变化使旧路线失效，立即重选单步路线。
+                        if retry_one_step:
+                            self.sleep(min(1, max(0, until - self.clock())))
+                        retry_one_step = True
+                        continue
+                    if code in {"path_not_found", "stalled", "out_of_reach", "postcondition_failed"}:
                         failed_targets.add(tuple(action["args"]["pos"]))
                     else:
-                        return finish("failed", (outcome.get("error") or {}).get("code", "survival_action_failed"))
+                        return finish("failed", code or "survival_action_failed")
+                retry_one_step = False
             return finish("failed", "survival_time_budget")
         except (MinecraftError, TransportError, ValueError) as exc:
             emergency = self.executor.inspect_safety(world, interruption={"code": getattr(exc, "code", None)})
@@ -238,17 +239,18 @@ def check_survival(action, status, inventory, target=None):
                                  {"health": health, "food": food})
         if target and target.get("risk", 0) >= 0.75:
             raise MinecraftError("survival_risk", "目标附近存在已观察到的高风险，需重新规划")
-    if action == "dig" and target and target.get("name") in PICKAXE_BLOCKS:
-        if not any(inventory["counts"].get(item, 0) for item in PICKAXES):
-            raise MinecraftError("missing_tool", "采集该方块前需要镐，不能把破坏方块当成获得资源")
+    if action == "dig" and target:
+        tool = TOOL_FOR_BLOCK.get(target.get("name"))
+        if not has_tool(inventory["counts"], tool):
+            raise MinecraftError("missing_tool", "需要符合采集等级的工具", {"required": tool})
 
 
 def prepare_item_action(action, args, inventory):
     item = args.get("item")
     if not isinstance(item, str) or inventory["counts"].get(item, 0) < 1:
         raise MinecraftError("missing_item", "背包中没有要使用或装备的物品")
-    if action == "use_item" and item not in FOODS:
-        raise MinecraftError("unsupported_skill", "当前物品使用技能只支持已知安全食物")
+    if action == "use_item" and item not in FOOD_ITEMS:
+        raise MinecraftError("unsupported_skill", "当前物品使用技能只支持规划器列出的食物")
     slot = args.get("slot", "hand")
     if action == "equip" and (not isinstance(slot, str) or slot not in {"hand", "off-hand", "head", "torso", "legs", "feet"}):
         raise MinecraftError("bad_args", "不支持的装备槽位")

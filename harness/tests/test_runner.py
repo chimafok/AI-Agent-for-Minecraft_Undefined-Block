@@ -12,6 +12,7 @@ from unittest.mock import patch
 from mcagent.api import MinecraftError, TransportError
 from mcagent.executor import Executor
 from mcagent.perception import record_observation
+from mcagent.planner import StrategyPlanner
 from mcagent.runner import FakeAPI, Runner, ScriptedPlanner, main, show_progress
 
 
@@ -59,6 +60,80 @@ class RunnerTest(TestCase):
         self.assertTrue(all(row["execution"]["verification"]["verified"] for row in traces))
         self.assertNotIn("observations", traces[0]["observation"]["world"])
         self.assertTrue(runner.world["observations"])
+
+    def test_get_block_from_first_round_grounds_dig_on_next_round(self):
+        class ProbeAPI(FakeAPI):
+            def observe(self, name, args=None):
+                if name == "find_blocks":
+                    return {"blocks": []}
+                if name == "get_block":
+                    return {"name": "oak_log", "pos": args["pos"]}
+                return super().observe(name, args)
+
+        class ProbePlanner:
+            def decide(self, observation):
+                action = "get_block" if observation["step"] == 1 else "dig"
+                return {"reason": "先观察后采集", "action": action, "args": {"pos": [2, 64, 0]}}
+
+        api = ProbeAPI()
+        outcome, rows, _ = self.run_case(api, ProbePlanner(), goal_item="oak_log", max_steps=2)
+        self.assertEqual(outcome, "complete")
+        traces = [row for row in rows if row["type"] == "trace"]
+        self.assertEqual(api.actions, ["dig"])
+        self.assertEqual(traces[0]["result"]["name"], "oak_log")
+        self.assertEqual(traces[1]["observation"]["world"]["candidates"][0]["source"]["endpoint"], "get_block")
+
+    def test_b_smelts_after_verified_partial_batch_with_large_window(self):
+        class FurnaceAPI(FakeAPI):
+            input = False
+            output = False
+
+            def window(self):
+                return {"window": "furnace", "info": {"burning": False}, "inventory_text": "x" * 4000,
+                        "sections": {"input": [{"name": "raw_iron", "count": 1}] if self.input else [],
+                                     "output": [{"name": "iron_ingot", "count": 1}] if self.output else []}}
+
+            def observe(self, name, args=None):
+                if name == "find_blocks":
+                    return {"blocks": [{"name": "furnace", "pos": [1, 64, 0]}]}
+                if name == "window/view":
+                    return self.window()
+                if name == "advancements" and self.items["iron_ingot"]:
+                    return {"advancements": [{"id": "minecraft:story/smelt_iron"}]}
+                return super().observe(name, args)
+
+            def act(self, name, args):
+                if name != "window/act":
+                    return super().act(name, args)
+                self.actions.append(args["ops"])
+                op = args["ops"][0]
+                if op.get("item") == "raw_iron":
+                    self.items["raw_iron"] -= 1
+                    self.input = True
+                    raise MinecraftError("section_full", "燃料槽暂时不可用", {
+                        "failed_op": 1, "done": [{"op": "put", "put": "raw_iron", "count": 1, "to": "input"}],
+                        "window": self.window(),
+                    })
+                if op.get("item") == "coal":
+                    self.items["coal"] -= 1
+                    self.input, self.output = False, True
+                    done = {"op": "put", "put": "coal", "count": 1, "to": "fuel"}
+                else:
+                    self.items["iron_ingot"] += 1
+                    self.output = False
+                    done = {"op": "take", "took": {"iron_ingot": 1}, "from": "output"}
+                return {"done": [done], "window": self.window()}
+
+        api = FurnaceAPI()
+        api.items.update(raw_iron=1, coal=1)
+        outcome, rows, runner = self.run_case(api, StrategyPlanner(), goal_advancement="minecraft:story/smelt_iron",
+                                               max_steps=6)
+        self.assertEqual(outcome, "complete")
+        self.assertEqual([[op["item"] for op in ops] for ops in api.actions],
+                         [["raw_iron", "coal"], ["coal"], ["iron_ingot"]])
+        partial = next(row for row in rows if row.get("error", {}) and row["error"].get("code") == "window_partial")
+        self.assertEqual(partial["execution"]["verification"]["verified_ops"], 1)
+        self.assertFalse(runner.executor.has_pending)
 
     def test_advancement_cli_confirms_the_id_after_the_last_allowed_action(self):
         goal_advancement = "minecraft:story/upgrade_tools"

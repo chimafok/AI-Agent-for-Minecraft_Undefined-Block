@@ -42,7 +42,8 @@ get_block {"pos":[x,y,z]}, get_entities {"radius":24}, advancements {"status":"c
 events {}, window/view {"target":{"pos":[x,y,z]}}。
 动作：move_to {"pos":[x,y,z],"range":2}, dig {"pos":[x,y,z],"collect":true},
 craft {"item":"crafting_table","count":1}, place {"item":"crafting_table"},
-interact {"pos":[x,y,z]}, use_item {"item":"bread"}, equip {"item":"wooden_pickaxe","slot":"hand"},
+interact {"pos":[x,y,z],"item":"bucket"} 或 {"entity_id":123,"item":"wheat"}，
+use_item {"item":"bread"}, equip {"item":"wooden_pickaxe","slot":"hand"},
 window/act {"target":{"pos":[x,y,z]},"ops":[{"op":"take","from":"output","count":1}]},
 attack {"entity_id":123}, shoot {"entity_id":123,"weapon":"bow"},
 posture {"sneak":true}, wait {"seconds":1}（wait 是本地 harness 操作）。

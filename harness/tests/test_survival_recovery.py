@@ -127,6 +127,28 @@ class SurvivalRecoveryTest(TestCase):
         self.assertIn({"pos": [0, 63, -2], "block": "air", "reason": "unsafe_floor"},
                       checks["result"]["rejected"])
 
+    def test_retreat_replans_one_step_when_the_enemy_moves_before_dispatch(self):
+        class MovingEnemyAPI(RecoveryAPI):
+            checks = 0
+
+            def observe(self, name, args=None):
+                if name == "get_entities" and (args or {}).get("radius") == 16:
+                    self.checks += 1
+                    if self.checks == 2:
+                        self.enemy = [0.5, 64, -2.1]
+                return super().observe(name, args)
+
+        api = MovingEnemyAPI(health=9, food=17, hurt=True, enemy=[0.5, 64, 2.1])
+        outcome, rows, _, _ = self.run_case(api)
+        self.assertEqual(outcome, "complete")
+        rejected, retried, *_ = [row for row in rows if row["type"] == "survival_action"]
+        self.assertEqual(rejected["error"]["details"]["reason"], "insufficient_threat_distance")
+        self.assertFalse(rejected["execution"]["action_sent"])
+        self.assertEqual(retried["step"], rejected["step"])
+        self.assertEqual(retried["decision"]["retreat_path"], [[0.5, 64, 1.5]])
+        self.assertTrue(retried["execution"]["verification"]["verified"])
+        self.assertFalse(any(row["type"] == "session_paused" for row in rows))
+
     def test_retreat_checks_one_block_slopes_and_the_full_clearance(self):
         class SlopeAPI(RecoveryAPI):
             def observe(self, name, args=None):
@@ -276,6 +298,33 @@ class SurvivalRecoveryTest(TestCase):
         self.assertEqual(api.actions, ["craft", "move_to"])
         self.assertTrue(runner.executor.has_pending)
         self.assertEqual(rows[-1]["why"], "survival_recovered_pending")
+
+    def test_confirmed_interrupted_move_allows_planning_after_retreat(self):
+        class InterruptedMoveAPI(RecoveryAPI):
+            def act(self, name, args):
+                if name == "move_to" and not self.actions:
+                    self.actions.append(name)
+                    self.health = 9
+                    raise MinecraftError("interrupted", "受伤打断", {"cause": "hurt"})
+                return super().act(name, args)
+
+        class MoveFirstPlanner(CountingPlanner):
+            def decide(self, observation):
+                if not self.calls:
+                    self.calls += 1
+                    return {"reason": "走向已观察的树", "action": "move_to",
+                            "args": {"pos": [2, 64, 0], "range": 0.5}}
+                return super().decide(observation)
+
+        api = InterruptedMoveAPI(health=20, regeneration=False)
+        outcome, rows, runner, _ = self.run_case(api, planner=MoveFirstPlanner())
+        self.assertEqual(outcome, "complete")
+        self.assertEqual(api.actions, ["move_to", "move_to", "craft", "craft"])
+        self.assertFalse(runner.executor.has_pending)
+        move = next(row for row in rows if row["type"] == "trace")
+        self.assertEqual(move["execution"]["status"], "failed")
+        self.assertTrue(move["execution"]["verification"]["resolved_after_uncertainty"])
+        self.assertTrue(any(row["type"] == "survival_resumed" for row in rows))
 
     def test_late_original_success_is_resolved_before_recovery_writes(self):
         class LateCraftAPI(RecoveryAPI):

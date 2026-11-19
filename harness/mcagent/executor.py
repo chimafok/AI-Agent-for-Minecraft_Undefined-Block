@@ -17,6 +17,8 @@ from .skills.crafting import prepare_craft
 from .skills.survival import (PASSABLE, SOLID_FLOORS, SurvivalMonitor, check_status,
                              check_survival, prepare_item_action)
 from .state import normalize_event_window
+from .strategy import RETREAT_DISTANCE_GAIN, dropped_item_name, plan_retreat
+from .task_graph import CRAFTING_TABLE_REACH
 
 _CONTEXT_LOCK = Lock()
 
@@ -24,7 +26,6 @@ _CONTEXT_LOCK = Lock()
 _SERVER_ACK_ACTIONS = {"attack", "shoot", "interact", "posture", "drop", "dismount"}
 _SUPPORTED = {"dig", "craft", "move_to", "place", "equip", "use_item", "window/view", "window/act"} | _SERVER_ACK_ACTIONS
 _ADMIN = {"chat", "connect", "disconnect", "stop"}
-_RETREAT_DISTANCE_GAIN = 0.1
 _ARGUMENTS = {
     "craft": {"item", "count"},
     "dig": {"pos", "x", "y", "z", "collect", "timeout", "expected_item"},
@@ -116,6 +117,21 @@ class Executor:
         elif endpoint == "events":
             world["events"] = normalize_event_window(result, (args or {}).get("since", 0))
         record_observation(world, endpoint, result, args=args)
+        return result
+
+    def _probe_block(self, world, args):
+        pos = args.get("pos", [args.get(key) for key in ("x", "y", "z")])
+        status = self._observe(world, "status")
+        dimension = status.get("dimension")
+        if status.get("ready") is not True or not dimension:
+            raise MinecraftError("not_ready", "查询方块前需要确认当前维度")
+        result = self.api.observe("get_block", args)
+        if (not isinstance(result, dict) or result.get("pos") != pos
+                or not isinstance(result.get("name"), str) or not result["name"]):
+            raise TransportError("get_block: 方块名称或坐标与请求不符")
+        if self._observe(world, "status").get("dimension") != dimension:
+            raise MinecraftError("ungrounded_target", "查询方块期间维度已改变")
+        record_observation(world, "get_block", result, args=args)
         return result
 
     def _refresh_safety(self, world):
@@ -251,42 +267,20 @@ class Executor:
             previous = cell
         return None
 
-    def find_retreat_path(self, world, hazards, failed_targets, *, deadline):
-        """检查相邻一格或两格的直线路线，优先拉开与最近威胁的距离。"""
+    def plan_survival_retreat(self, world, hazards, failed_targets, *, deadline, one_step=False):
+        """让成员 B 选路线，并向规划器提供当前地形的只读检查。"""
         if not self.context.lock.acquire(blocking=False):
             raise MinecraftError("busy", "执行器正忙")
         try:
             origin = world["status"].get("pos")
             if not valid_position(origin) or world["status"].get("in_vehicle"):
                 return None, [{"reason": "invalid_retreat_origin"}]
-            x, y, z = map(math.floor, origin)
+            blocks = {}
 
-            def distance(pos):
-                return min(math.dist(pos, hazard) for hazard in hazards)
+            def check_path(path):
+                return self._check_retreat_path(world, path, deadline, blocks)
 
-            current_distance = distance(origin)
-            routes = []
-            for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                for first_y in (y, y + 1, y - 1):
-                    first = [x + dx + 0.5, first_y, z + dz + 0.5]
-                    first_distance = distance(first)
-                    if tuple(first) in failed_targets or first_distance < current_distance + _RETREAT_DISTANCE_GAIN:
-                        continue
-                    routes.append([first])
-                    for second_y in (first_y, first_y + 1, first_y - 1):
-                        second = [x + 2 * dx + 0.5, second_y, z + 2 * dz + 0.5]
-                        if tuple(second) not in failed_targets and distance(second) >= first_distance + _RETREAT_DISTANCE_GAIN:
-                            routes.append([first, second])
-            # 同样能拉开距离时，优先水平路线。两格路线逐段核验。
-            routes.sort(key=lambda path: (distance(path[-1]), all(pos[1] == y for pos in path)), reverse=True)
-            blocks, failures = {}, []
-            for path in routes:
-                issue = self._check_retreat_path(world, path, deadline, blocks)
-                if issue is None:
-                    return path, failures
-                if issue not in failures:
-                    failures.append(issue)
-            return None, failures or [{"reason": "insufficient_threat_distance"}]
+            return plan_retreat(origin, hazards, failed_targets, check_path, one_step=one_step)
         finally:
             self.context.lock.release()
 
@@ -331,7 +325,7 @@ class Executor:
                 raise MinecraftError("no_verified_retreat", "撤退路径缺少地面或空间证据", issue)
             origin = status["pos"]
             distances = [min(math.dist(pos, hazard) for hazard in hazards) for pos in [origin, *path]]
-            if any(after < before + _RETREAT_DISTANCE_GAIN for before, after in zip(distances, distances[1:])):
+            if any(after < before + RETREAT_DISTANCE_GAIN for before, after in zip(distances, distances[1:])):
                 raise MinecraftError("no_verified_retreat", "撤退路径未远离危险位置",
                                      {"reason": "insufficient_threat_distance"})
             if self.clock() >= deadline:
@@ -390,17 +384,6 @@ class Executor:
     @staticmethod
     def _is_drop(target):
         return target.get("name") == "item" or target.get("type") == "item"
-
-    @staticmethod
-    def _drop_item(target):
-        label = target.get("item")
-        if not isinstance(label, str):
-            return None
-        item, _, count = label.rpartition("x")
-        item = item.removeprefix("minecraft:")
-        if item and count.isdecimal() and count.lstrip("0"):
-            return item
-        return None
 
     def _pickup_reference(self, world, args):
         """按原观测辨识过期掉落物的 ID，由调用方使用新观察核验位置。"""
@@ -496,7 +479,7 @@ class Executor:
         if target["kind"] == "entity":
             entity_id = target["id"]
             pickup = name == "move_to" and self._is_drop(target)
-            item = self._drop_item(target) if pickup else None
+            item = dropped_item_name(target) if pickup else None
             if pickup and item is None:
                 raise MinecraftError("invalid_target", "掉落物缺少可核验的物品名称")
             entities = self._observe(world, "get_entities", {"radius": 64}).get("entities")
@@ -508,7 +491,7 @@ class Executor:
                            if entry["kind"] == "entity" and entry["id"] == entity_id), None)
             if target is None:
                 raise MinecraftError("no_such_entity", "实体已消失或其位置无法重新验证")
-            if name == "move_to" and (self._is_drop(target) != pickup or (pickup and self._drop_item(target) != item)):
+            if name == "move_to" and (self._is_drop(target) != pickup or (pickup and dropped_item_name(target) != item)):
                 raise MinecraftError("no_such_entity", "刷新后实体与原移动目标不一致")
             if pickup:
                 target["pickup_item"] = item
@@ -526,8 +509,7 @@ class Executor:
         check_survival(name, world["status"], inventory, target)
         if name == "craft":
             spec = prepare_craft(args, inventory)
-            if spec["needs_table"] and not any(target["distance"] <= 4.5
-                                               for target in rank_targets(world, ["crafting_table"])):
+            if spec["needs_table"] and not rank_targets(world, ["crafting_table"], radius=CRAFTING_TABLE_REACH):
                 raise MinecraftError("need_crafting_table", "需要已观察到且在附近的工作台，背包中的工作台尚未放置")
         elif name == "dig":
             expected_item = args.pop("expected_item", None)
@@ -606,6 +588,25 @@ class Executor:
         return all((after.get(item, 0) - before.get(item, 0)) * (1 if amount > 0 else -1) >= abs(amount)
                    for item, amount in changes.items() if amount)
 
+    def _window_failure(self, context, verification):
+        """服务端报告失败位置和窗口时，核对已完成的那部分操作。"""
+        if context["spec"]["kind"] != "window_ops":
+            return None
+        uncertainty = context.get("uncertainty") or {}
+        details = uncertainty.get("details") or {}
+        index, done, window = details.get("failed_op"), details.get("done"), details.get("window")
+        ops = context["spec"]["ops"]
+        if (type(index) is not int or not 0 <= index < len(ops)
+                or not isinstance(window, dict) or not isinstance(window.get("sections"), dict)
+                or not self._window_effects_match(ops[:index], done, context["before"], verification["after"])):
+            return None
+        verification.update(resolved_after_uncertainty=True, verified_ops=index)
+        error = {"code": "window_partial" if index else "window_rejected",
+                 "message": "窗口操作已停止，请按当前窗口状态重新规划",
+                 "details": {"failed_op": index, "cause": uncertainty["code"]}}
+        return self._outcome("partial" if index else "failed", result={"done": done, "window": window},
+                             error=error, verification=verification)
+
     def _matches(self, world, context, verification=None):
         spec, result = context["spec"], context["result"] or {}
         before, after = context["before"], world["inventory"]["counts"]
@@ -659,7 +660,10 @@ class Executor:
             if not valid_position(pos, block=True):
                 return False
             block = self._observe(world, "get_block", {"pos": list(pos)})
-            return block.get("name") == spec["item"] and after.get(spec["item"], 0) < before.get(spec["item"], 0)
+            item = spec["item"]
+            placed = block.get("name")
+            matches = placed == item or (item == "torch" and placed == "wall_torch")
+            return matches and after.get(item, 0) < before.get(item, 0)
         if spec["kind"] == "food_consumed":
             return after.get(spec["item"], 0) < before.get(spec["item"], 0)
         if spec["kind"] == "equipped":
@@ -677,6 +681,8 @@ class Executor:
                         "attempts": 0, "verified": False}
         if context.get("uncertainty"):
             verification["uncertainty"] = deepcopy(context["uncertainty"])
+        interruption = context.get("uncertainty") or {}
+        interrupted_move = context["spec"]["kind"] == "position" and interruption.get("code") == "interrupted"
         for attempt in range(self.attempts):
             if self.clock() >= until:
                 break
@@ -690,6 +696,18 @@ class Executor:
                 emergency = self.inspect_safety(world, interruption=hint)
                 if not (emergency or {}).get("life_changed"):
                     emergency = self._refresh_safety(world)
+                if (interrupted_move and (not emergency or emergency["code"] == "hurt_emergency")
+                        and status.get("ready") is True and status.get("alive") is True and not status.get("busy")
+                        and status.get("dimension") == context["dimension"] and valid_position(status.get("pos"))
+                        and not world["events"].get("has_more")):
+                    # 服务端明确终止了移动，角色已空闲，可按实际落点结束核验。
+                    verified = self._matches(world, context, verification)
+                    verification.update(verified=verified, resolved_after_uncertainty=True)
+                    if emergency:
+                        verification["emergency_code"] = emergency["code"]
+                    return self._outcome("success" if verified else "failed", result=context["result"],
+                                         error=None if verified else emergency or interruption,
+                                         verification=verification, emergency=emergency)
                 if emergency:
                     # 获得物品与受伤可以同时发生；保留效果证据，但立即暂停普通动作。
                     verified = (not emergency["life_changed"] and status.get("ready") is True
@@ -712,6 +730,8 @@ class Executor:
                     verification.update(verified=True, resolved_after_uncertainty=context["uncertain"])
                     return self._outcome("success", result=context["result"], verification=verification)
                 else:
+                    if window_failure := self._window_failure(context, verification):
+                        return window_failure
                     verification["error"] = {"code": "postcondition_failed"}
             except (MinecraftError, TransportError, ValueError) as exc:
                 verification["error"] = self._error(exc)
@@ -764,9 +784,8 @@ class Executor:
                 return self._outcome("success", result={"waited": delay}, started=started)
             if name in (OBSERVE | QUERY_POST) - {"window/view"}:
                 validate_observation(name, args)
-                if name == "get_block":
-                    self._target(world, name, args)
-                result = self._observe(world, name, args or None)
+                result = (self._probe_block(world, args) if name == "get_block"
+                          else self._observe(world, name, args or None))
                 return self._outcome("success", result=result, verification={"kind": "observation", "verified": True}, started=started)
             emergency = self.inspect_safety(world)
             if emergency:
@@ -807,7 +826,7 @@ class Executor:
             except MinecraftError as exc:
                 http_status = exc.details.get("http_status", 0)
                 if (exc.code in {"timeout", "interrupted", "dead"}
-                        or (name == "window/act" and exc.details.get("done"))
+                        or (name == "window/act" and ("failed_op" in exc.details or exc.details.get("done")))
                         or (isinstance(http_status, int) and http_status >= 500)):
                     context["uncertain"] = True
                     context["uncertainty"] = self._error(exc)
@@ -855,6 +874,8 @@ class Executor:
                 self.context.pending = None
                 if context["target"] and context["decision"]["action"] == "dig":
                     invalidate_target(world, context["target"], "consumed")
+            elif outcome["status"] == "failed" and outcome["verification"].get("resolved_after_uncertainty"):
+                self.context.pending = None
             return outcome
         finally:
             self.context.lock.release()
