@@ -2053,6 +2053,11 @@ def _wood_search_exhausted(world):
     return False
 
 
+def _reachable_wood(world):
+    """A tree the bot could actually walk to and chop right now."""
+    return pick_candidate(world, tuple(GATHER_BLOCKS["log"])) is not None
+
+
 def current_stage(world, goal_item=None):
     """Which rung of the ladder the bot is on."""
     counts = _counts(world)
@@ -2064,7 +2069,8 @@ def current_stage(world, goal_item=None):
         # descending first is how the bot ends up back at the surface for
         # sticks.  Stock the full target before touching stone.
         if (tg.count_of(counts, "log") < SURPLUS_TARGETS.get("log", 8)
-                and not _wood_search_exhausted(world)):
+                and not _wood_search_exhausted(world)
+                and _reachable_wood(world)):
             return "wood"
         # Tools first: nothing else can be mined bare-handed.
         if not any(counts.get(tool) for tool in
@@ -2102,6 +2108,29 @@ def stage_decision(world, stage, goal_item=None):
             decision = gather_decision(world, tree)
             if decision:
                 return decision
+        # Trees exist but all sit above reach height: the bot is underground.
+        # Climb instead of searching again -- find_blocks cannot conjure a tree
+        # at the current depth.
+        home = _pos(world)
+        above_tree = None
+        for candidate in _candidates(world):
+            if candidate.get("kind") != "block" or candidate.get("name") not in names:
+                continue
+            pos = candidate.get("pos")
+            if not isinstance(pos, list):
+                continue
+            if home is not None and pos[1] > home[1] + 1:
+                above_tree = candidate
+                break
+        if above_tree is not None:
+            stair = stair_up_decision(world, above_tree["pos"])
+            if stair is not None:
+                stair["reason"] = f"{prefix}climb toward wood: " + stair["reason"]
+                return stair
+            ceiling = ceiling_dig_decision(world)
+            if ceiling is not None:
+                ceiling["reason"] = f"{prefix}climb toward wood: " + ceiling["reason"]
+                return ceiling
         radius, limit = search_radius(world, names)
         if radius is not None:
             return {"reason": f"{prefix}need wood; search nearby",
