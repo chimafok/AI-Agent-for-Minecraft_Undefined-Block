@@ -155,10 +155,19 @@ def quick_action(world, goal_item=None):
                 "action": "craft", "args": {"item": "stick", "count": 4}}
 
     # --- wooden pickaxe -------------------------------------------------
-    if (_allows(allowed, "wooden_pickaxe") and not has_any_pick and table_placed
+    if (_allows(allowed, "wooden_pickaxe") and not has_any_pick
+            and _table_in_reach(world)
             and total_planks >= 3 and counts.get("stick", 0) >= 2):
         return {"reason": "quick: craft the wooden pickaxe",
                 "action": "craft", "args": {"item": "wooden_pickaxe", "count": 1}}
+
+    # --- iron pickaxe ---------------------------------------------------
+    # Upgrade as soon as iron is affordable: wooden sets waste logs, and a
+    # stone pickaxe cannot mine the ores the later goals need.
+    if (_allows(allowed, "iron_pickaxe") and counts.get("iron_ingot", 0) >= 3
+            and not counts.get("iron_pickaxe") and _table_in_reach(world)):
+        return {"reason": "quick: upgrade to an iron pickaxe",
+                "action": "craft", "args": {"item": "iron_pickaxe", "count": 1}}
 
     # --- stone pickaxe --------------------------------------------------
     has_stone_or_better = any(counts.get(tool) for tool in

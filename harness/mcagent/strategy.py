@@ -1156,6 +1156,74 @@ def stair_up_decision(world, goal_pos):
                      "range": 1}}
 
 
+# ---------------------------------------------------------------------------
+# Three resource rules from the live sessions
+# ---------------------------------------------------------------------------
+
+# A station left far behind is dead weight: retrieve it before leaving.
+STATION_REACH = 8          # how close a station must be to reclaim it
+STATION_ABANDON = 18       # the goal is this far away -> the station is stranded
+
+# Materials that are cheap to gather now and painful to fetch mid-mission.
+SURPLUS_TARGETS = {
+    "log": 8,              # handles, sticks, benches, torches, chests
+    "cobblestone": 24,     # furnaces, tools, spares
+    "coal": 8,             # smelting fuel and torches
+}
+
+
+def tool_material(counts):
+    """The material tier the bot should be making tools from.
+
+    Wooden only ever for the first pickaxe (everything else wooden is a waste
+    of the scarce early logs); stone once cobble is in the bag; iron once there
+    is enough to spare.
+    """
+    if counts.get("iron_ingot", 0) >= 4:
+        return "iron"
+    if counts.get("cobblestone", 0) >= 6:
+        return "stone"
+    return "wooden"
+
+
+def reclaim_station_decision(world, goal_pos):
+    """Dig up a carried station we have walked away from.
+
+    Workbenches and furnaces are cheap to rebuild but expensive to walk back
+    for; if the next objective is far and one is sitting behind us, take it.
+    """
+    home = _pos(world)
+    if home is None or not (isinstance(goal_pos, list) and len(goal_pos) == 3):
+        return None
+    goal_gap = _distance(home, goal_pos)
+    if not isinstance(goal_gap, (int, float)) or goal_gap < STATION_ABANDON:
+        return None
+    for name in ("crafting_table", "furnace"):
+        block = pick_candidate(world, (name,), max_risk=3, avoid_mobs=False)
+        if block is None:
+            continue
+        gap = block.get("distance")
+        if isinstance(gap, (int, float)) and gap <= STATION_REACH:
+            return {"reason": f"reclaim the {name} before leaving",
+                    "action": "dig",
+                    "args": {"pos": [int(v) for v in block["pos"]], "collect": True}}
+    return None
+
+
+def surplus_gather(counts):
+    """Extra materials worth stockpiling while they are easy to get.
+
+    Walking out of a forest with one log, or off a stone layer with eight
+    cobble, is how a later step ends up backtracking for supplies.
+    """
+    extra = []
+    for name, target in SURPLUS_TARGETS.items():
+        have = tg.count_of(counts, name)
+        if have < target:
+            extra.append((name, target - have))
+    return extra
+
+
 def gather_decision(world, target):
     """Turn an A candidate into a dig or move_to decision."""
     if not target:
@@ -1796,6 +1864,31 @@ def decide(world, *, goal=None, goal_item=None):
         return {"reason": "trapped but nothing safe to break; re-observe",
                 "action": "wait", "args": {"seconds": 1}}
 
+    # A station behind us is worth more in the bag than in the ground: rebuild
+    # cost is small, but walking back from a new mine is not.  Trigger when the
+    # current objective's target sits well past a nearby station.
+    objective = choose_objective(world)
+    if objective is not None:
+        plan = objective.get("plan") or {}
+        far_target = None
+        home = _pos(world)
+        if home is not None:
+            for candidate in _candidates(world):
+                name = candidate.get("name")
+                pos = candidate.get("pos")
+                if not isinstance(pos, list) or name is None:
+                    continue
+                if name in ("crafting_table", "furnace"):
+                    continue
+                gap = _distance(home, pos)
+                if isinstance(gap, (int, float)) and gap > STATION_ABANDON:
+                    far_target = pos
+                    break
+        if far_target is not None:
+            reclaim = reclaim_station_decision(world, far_target)
+            if reclaim is not None:
+                return reclaim
+
     # Keep the mine lit: a torch in reach is worth more than three more metres
     # of tunnel, because unlit corridors spawn mobs behind us.
     torch = torch_decision(world)
@@ -2041,6 +2134,12 @@ def _decide_for(world, objective):
             return {"reason": f"{prefix}need {concrete}; no {mob} in sight yet",
                     "action": "wait", "args": {"seconds": 2}}
         names = GATHER_BLOCKS.get(abstract, (concrete,))
+        # Stockpile cheap materials past the plan's need: one log in the bag
+        # becomes a second trip out of the mine later.
+        if abstract in ("log", "cobblestone", "coal", "stone"):
+            wanted_total = SURPLUS_TARGETS.get(abstract, 0)
+            if tg.count_of(counts, abstract) >= wanted_total:
+                continue
         target = pick_candidate(world, names)
         if target:
             decision = gather_decision(world, target)
