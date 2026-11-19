@@ -889,6 +889,16 @@ def survival_decision(world, allow_fight=False):
     if closest["class"] == "ranged":
         return bunker_step(world)
 
+    # Explosives are the opposite: a bunker is a coffin.  Get out of the blast
+    # radius -- digging three blocks takes longer than the fuse.
+    if closest["class"] == "explosive":
+        flee = flee_decision(world, closest, FLEE_MAX_RADIUS)
+        if flee is not None:
+            flee["reason"] = f"run from the {closest['name']}: " + flee["reason"]
+            return flee
+        return {"reason": f"creeper in reach; back away",
+                "action": "wait", "args": {"seconds": 1}}
+
     # Melee: get to 16 blocks; if it is still coming, keep going to 32 and hide.
     if distance < FLEE_SAFE_RADIUS:
         return flee_decision(world, closest, FLEE_SAFE_RADIUS)
