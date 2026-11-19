@@ -166,6 +166,9 @@ class Runner:
         # re-issued until the world has been observed again.
         self._dropped_actions = {}  # signature -> step
         self._last_decision = None
+        # Recent decision signatures, for loop detection.
+        self._recent_signatures = []
+        self._loop_pending = False
         # Set when an unconfirmed action is abandoned: the next loop iteration
         # observes first instead of immediately re-deciding the same call.
         self._skip_after_drop = False
@@ -667,6 +670,15 @@ class Runner:
         return (decision.get("action"),
                 _json.dumps(decision.get("args") or {}, sort_keys=True, default=str))
 
+    def _detect_loop(self, decision):
+        """True when the same call keeps repeating with no progress."""
+        sig = self._decision_signature(decision)
+        self._recent_signatures.append(sig)
+        if len(self._recent_signatures) > 8:
+            self._recent_signatures.pop(0)
+        window = self._recent_signatures[-4:]
+        return len(window) == 4 and len(set(window)) == 1
+
     def _drop_action(self, decision, step):
         self._dropped_actions[self._decision_signature(decision)] = step
 
@@ -824,9 +836,28 @@ class Runner:
                     show_progress("planning", step=step)
                 if hasattr(self.planner, "set_deadline"):
                     self.planner.set_deadline(deadline)
-                decision = decide_with_safety(self.planner, snapshot, deadline=deadline,
-                                              clock=self.clock, check_safety=self._poll_planning_safety)
+                if self._loop_pending and hasattr(self.planner, "force_model"):
+                    # The deterministic policy is repeating itself: hand this
+                    # one decision to the model instead of waiting for the
+                    # failure guard to end the run.
+                    self._loop_pending = False
+                    self.record({"type": "forced_model", "step": step})
+                    try:
+                        decision = self.planner.force_model(snapshot)
+                    except (RuntimeError, ValueError, KeyError, TimeoutError) as exc:
+                        self.record({"type": "forced_model_failed", "step": step,
+                                     "error": {"code": type(exc).__name__,
+                                               "message": str(exc)[:300]}})
+                        decision = decide_with_safety(self.planner, snapshot, deadline=deadline,
+                                                      clock=self.clock, check_safety=self._poll_planning_safety)
+                else:
+                    decision = decide_with_safety(self.planner, snapshot, deadline=deadline,
+                                                  clock=self.clock, check_safety=self._poll_planning_safety)
                 decision = decode_decision(json.dumps(decision, ensure_ascii=False))
+                if self._detect_loop(decision):
+                    self._loop_pending = True
+                    self.record({"type": "loop_detected", "step": step,
+                                 "action": decision.get("action")})
                 # The planner may have asked A for one extra look at a computed
                 # cell.  Record it like any other observation, so that cell is
                 # grounded data rather than a private proof format.

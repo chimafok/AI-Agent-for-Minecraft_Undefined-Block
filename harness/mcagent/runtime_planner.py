@@ -73,6 +73,32 @@ class RuntimePlanner:
     def set_deadline(self, deadline):
         self.deadline = deadline
 
+    def force_model(self, observation):
+        """Skip the skill and ask the model directly.
+
+        Used when the deterministic policy is looping: it means the skill's
+        answer is wrong for this situation, so the model gets a turn even
+        though it would normally only run as a fallback.
+        """
+        self.last_info = {"source": "forced_model", "elapsed_ms": 0,
+                          "model_calls": self.model_calls}
+        started = self.clock()
+        try:
+            remaining = self.deadline - self.clock() if self.deadline is not None else float("inf")
+            if remaining <= 0:
+                raise RuntimeError("模型调用前任务时间预算已耗尽")
+            previous_timeout = self.planner.timeout
+            self.planner.timeout = min(previous_timeout, self.model_timeout or float("inf"), remaining)
+            self.last_info.update(source="forced_model", model_timeout_seconds=self.planner.timeout)
+            self.model_calls += 1
+            try:
+                return self.planner.decide(observation)
+            finally:
+                self.planner.timeout = previous_timeout
+        finally:
+            self.last_info.update(elapsed_ms=round((self.clock() - started) * 1000, 3),
+                                  model_calls=self.model_calls)
+
     def decide(self, observation):
         started = self.clock()
         self.last_info = {"source": "skill", "elapsed_ms": 0, "model_calls": self.model_calls}
