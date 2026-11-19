@@ -1269,6 +1269,9 @@ def gather_decision(world, target):
     move = target.get("move_to")
     name = target.get("name")
     if isinstance(distance, (int, float)) and distance <= DIG_REACH and dig:
+        needed = tg.TOOL_FOR_BLOCK.get(name)
+        if needed and not tg.has_tool(_counts(world), needed):
+            return None
         return {"reason": f"dig nearby {name} at {target.get('pos')}",
                 "action": "dig", "args": dict(dig)}
     # The way there is blocked: break the block in the direction of the target
@@ -2192,6 +2195,12 @@ def stage_decision(world, stage, goal_item=None):
             if name == "log" and not _reachable_wood(world):
                 continue
             names = GATHER_BLOCKS.get(name, (name,))
+            # No pickaxe means no mining: gathering stone bare-handed is
+            # refused downstream and would loop here.
+            needed = next((tg.TOOL_FOR_BLOCK[b] for b in names
+                           if b in tg.TOOL_FOR_BLOCK), None)
+            if needed and not tg.has_tool(counts, needed):
+                continue
             target_block = pick_candidate(world, names)
             if target_block:
                 decision = gather_decision(world, target_block)
