@@ -171,7 +171,8 @@ class CurriculumTest(TestCase):
                             sleep=lambda _: None, log_file=path).run()
             rows = [json.loads(line) for line in path.read_text("utf-8").splitlines()]
         self.assertEqual(outcome, "complete")
-        self.assertEqual(api.moves, [{"x": 24, "z": 8, "range": 2}, {"x": 8, "z": 24, "range": 2}])
+        self.assertEqual(api.moves, [{"x": 24, "z": 8, "range": 2, "stop_on": ["hurt", "death"]},
+                                     {"x": 8, "z": 24, "range": 2, "stop_on": ["hurt", "death"]}])
         scout = [row for row in rows if (row.get("planning") or {}).get("skill") == "scout"]
         self.assertEqual(scout[0]["error"]["code"], "postcondition_failed")
         self.assertTrue(scout[1]["execution"]["verification"]["verified"])

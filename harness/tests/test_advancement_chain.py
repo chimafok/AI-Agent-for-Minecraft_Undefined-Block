@@ -119,7 +119,7 @@ class AdvancementChainTest(TestCase):
                     self.pos = [-3, 64, 1]
                     return {"pos": self.pos}
                 if name == "craft":
-                    if args != {"item": "stone_pickaxe", "count": 1}:
+                    if args != {"item": "stone_pickaxe", "count": 1, "stop_on": ["hurt", "death"]}:
                         raise AssertionError(f"Unexpected API craft arguments: {args}")
                     if self.pos == [0, 64, 0]:
                         raise MinecraftError("stalled", "pathfinder made no progress")

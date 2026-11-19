@@ -70,14 +70,14 @@ class MiningAccessTest(TestCase):
             outcome = runner.run()
             rows = [json.loads(line) for line in log.read_text("utf-8").splitlines()]
         self.assertEqual(outcome, "complete", [(row.get("decision"), row.get("error")) for row in rows])
-        self.assertEqual(api.writes, [
+        self.assertEqual(api.writes, [(name, {**args, "stop_on": ["hurt", "death"]}) for name, args in [
             ("move_to", {"pos": list(api.ore), "range": 1, "timeout": 15000}),
             ("dig", {"pos": [1, 69, 0], "collect": False}),
             ("dig", {"pos": [1, 68, 0], "collect": False}),
             ("move_to", {"pos": [1, 68, 0], "range": 0.5}),
             ("move_to", {"pos": [2, 67, 0], "range": 0.5}),
             ("dig", {"pos": list(api.ore), "collect": True}),
-        ])
+        ]])
         verified = [row["execution"]["verification"] for row in rows if row["type"] == "trace"]
         self.assertEqual(sum(v.get("kind") == "block_cleared" and v["verified"] for v in verified), 2)
         self.assertEqual(api.items["raw_iron"], 1)

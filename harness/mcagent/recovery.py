@@ -6,6 +6,21 @@ import re
 from collections import Counter
 
 
+GATHER_FAILURE_LIMIT = 2
+
+
+def gathering_target(decision):
+    if not decision:
+        return None
+    skill = decision.get("reason", "").partition(" ")[0]
+    args = decision.get("args", {})
+    if skill == "pick_up" and "entity_id" in args:
+        return "entity", (args["entity_id"],)
+    if skill in {"approach_resource", "collect"} and "pos" in args:
+        return "block", tuple(args["pos"])
+    return None
+
+
 def local_route(decision):
     if not decision:
         return False

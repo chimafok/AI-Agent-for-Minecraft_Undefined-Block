@@ -18,6 +18,9 @@ class Game(FakeAPI):
         self.interruption = interruption
         self.trees = [self.first[:], self.second[:]]
         self.digs = []
+        self.hostile = False
+        self.attacks = []
+        self.dig_stops = []
 
     def observe(self, name, args=None):
         if name == "find_blocks":
@@ -25,16 +28,23 @@ class Game(FakeAPI):
         if name == "status":
             return {**super().observe(name, args), "health": 5, "food": 3}
         if name == "get_entities":
-            return {"entities": [{"id": 42, "name": "zombie", "type": "hostile", "pos": [0, 64, 2.5]}]}
+            return {"entities": [{"id": 42, "name": "zombie", "type": "hostile", "pos": [0, 64, 2.5]}]
+                    if self.hostile else []}
         return super().observe(name, args)
 
     def act(self, name, args):
+        if name == "attack":
+            self.attacks.append(args)
+            self.hostile = False
+            return {"hits": 2, "killed": True}
         if name != "dig":
             return super().act(name, args)
+        self.dig_stops.append(args.get("stop_on"))
         pos = args["pos"]
         self.digs.append(pos)
         self.trees.remove(pos)
         if len(self.digs) == 1 and self.interruption:
+            self.hostile = True
             if self.interruption == "error":
                 raise MinecraftError("interrupted", "Stopped by server", {"cause": "hurt"})
             gained = {}
@@ -55,14 +65,27 @@ class ActionFeedbackTest(TestCase):
             rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
         return result, rows
 
-    def test_nearby_hostile_low_health_and_successful_partial_reply_do_not_stop(self):
+    def test_hurt_during_work_verifies_material_and_defends_before_resuming(self):
         api = Game("with_drop")
         result, rows = self.run_game(api)
         self.assertEqual(result, "complete")
-        trace = next(row for row in rows if row["type"] == "trace")
+        trace, defense, *_ = [row for row in rows if row["type"] == "trace"]
         self.assertEqual(trace["result"]["interrupted_by"], "hurt")
         self.assertTrue(trace["execution"]["verification"]["verified"])
+        self.assertEqual(defense["decision"]["reason"], "defend zombie")
+        self.assertEqual(api.dig_stops, [["hurt", "death"]])
         self.assertEqual(api.digs, [api.first])
+
+    def test_observed_hostile_is_attacked_before_any_work(self):
+        api = Game(None)
+        api.hostile = True
+        result, rows = self.run_game(api)
+        self.assertEqual(result, "complete")
+        first = next(row for row in rows if row["type"] == "trace")
+        self.assertEqual(first["decision"]["reason"], "defend zombie")
+        self.assertEqual(first["execution"]["verification"]["kind"], "melee")
+        self.assertTrue(first["execution"]["verification"]["verified"])
+        self.assertEqual(api.attacks, [{"entity_id": 42, "max_hits": 2, "timeout": 2000}])
 
     def test_interruption_without_material_replans_without_pending_write(self):
         for interruption in ("no_drop", "error"):

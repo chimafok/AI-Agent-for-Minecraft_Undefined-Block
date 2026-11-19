@@ -24,7 +24,7 @@ from .config import DEFAULT_ENV_FILE, load_env_file
 from .perception import normalize_inventory, observe_world, parse_time, record_observation
 from .exploration import rank_targets
 from .executor import ActionManager
-from .recovery import RecoveryPolicy, local_route, sanitize, spatial_attempt
+from .recovery import GATHER_FAILURE_LIMIT, RecoveryPolicy, gathering_target, local_route, sanitize, spatial_attempt
 from .state import RunnerLease
 from .runtime_planner import PlanningDeadline, decide_before_deadline
 from .skills.crafting import LOGS
@@ -66,7 +66,7 @@ REPLANNABLE_ACTION_ERRORS = TARGET_FAILURES | {
     "need_crafting_table", "station_changed", "need_furnace", "inventory_full", "unsupported_skill", "unsupported_recipe",
     "no_recipe", "no_window", "no_support", "occupied", "place_failed", "blocked_by_self",
     "not_loaded", "not_hungry", "cannot_use", "need_block_target", "bad_args", "invalid_decision",
-    "exploration_origin_changed", "local_step_changed", "water_state_changed", "target_attempt_exhausted",
+    "exploration_origin_changed", "local_step_changed", "water_state_changed", "threat_changed", "target_attempt_exhausted",
 }
 BLOCK_SEARCH_MAX_AGE_SECONDS = 30
 AUTH_ERRORS = {"invalid_token", "unauthorized", "http_401"}
@@ -249,7 +249,8 @@ class Runner:
             self.watch = WatchPrinter()
         self.world = None
         self.clock, self.max_failures = clock, max_failures
-        self.executor = executor or ActionManager(api, sleep=sleep, clock=clock)
+        self.executor = executor or ActionManager(api, sleep=sleep, clock=clock,
+                                                  defend_while_working=isinstance(planner, CurriculumPlanner))
         self.recovery = RecoveryPolicy(max_attempts=recovery_max_attempts,
                                        max_seconds=recovery_max_seconds)
         self.goal_count, self.block_types = goal_count, block_types
@@ -268,6 +269,10 @@ class Runner:
         self._failed_skill_routes = {}
         self._failed_crafting_tables = {}
         self._failed_ore_routes = {}
+        self._gather_failures = Counter()
+        self._route_visits = Counter()
+        self._route_cell = None
+        self._cycle_cell = None
         self._surveyed_chunks = {}
         self._last_dry_pos = {}
         self._leaving_water = set()
@@ -386,6 +391,13 @@ class Runner:
         if pending:
             snapshot["goal_advancement"] = pending
         dimension = status.get("dimension")
+        self._observe_navigation(status, step)
+        if self._cycle_cell is not None and self._cycle_cell == self._route_cell:
+            snapshot["navigation_cycle"] = True
+        targets = [target for (dim, target), count in self._gather_failures.items()
+                   if dim == dimension and count >= GATHER_FAILURE_LIMIT]
+        if targets:
+            snapshot["deferred_targets"] = sorted(targets)
         if in_water(status):
             self._leaving_water.add(dimension)
             if self.recent and (wet_ore := ore_route(self.recent[-1])):
@@ -516,7 +528,11 @@ class Runner:
         return (status.get("dimension"), tuple(map(floor, pos))) if valid_position(pos) else None
 
     def _remember_action_failure(self, decision, error, status):
+        if error.get("details", {}).get("cause") == "hurt":
+            return
         dimension = status.get("dimension")
+        if error["code"] in TARGET_FAILURES and (target := gathering_target(decision)):
+            self._gather_failures[(dimension, target)] += 1
         if (local_route(decision)
                 and error["code"] in TARGET_FAILURES and (origin := self._route_origin(status))):
             self._failed_skill_routes.setdefault(origin, set()).add(spatial_attempt(decision))
@@ -526,6 +542,28 @@ class Runner:
             item, pos = failed
             veins = self._failed_ore_routes.setdefault(dimension, {})
             veins.setdefault(item, set()).add(pos)
+
+    def _observe_navigation(self, status, step):
+        cell = self._route_origin(status)
+        if cell is None or cell == self._route_cell:
+            return
+        previous = self._route_cell
+        self._route_cell = cell
+        self._route_visits[cell] += 1
+        self._cycle_cell = None
+        if previous is None or previous[0] != cell[0] or self._route_visits[cell] < 3 or not self.recent:
+            return
+        decision = self.recent[-1]
+        skill = decision.get("reason", "").partition(" ")[0]
+        if decision.get("action") not in {"move_to", "control"} or skill in {"backtrack", "evade", "leave_water"}:
+            return
+        self._cycle_cell = cell
+        if target := gathering_target(decision):
+            self._gather_failures[(cell[0], target)] = GATHER_FAILURE_LIMIT
+        if local_route(decision):
+            self._failed_skill_routes.setdefault(previous, set()).add(spatial_attempt(decision))
+        self.record({"type": "navigation_cycle", "step": step, "position": cell[1], "skill": skill,
+                     "target": gathering_target(decision)})
 
     def _recover(self, error, decision, step, deadline, *, known_failure=False, retry_until_deadline=False):
         now = self.clock()
@@ -598,6 +636,9 @@ class Runner:
         self._failed_skill_routes.clear()
         self._failed_crafting_tables.clear()
         self._failed_ore_routes.clear()
+        self._gather_failures.clear()
+        self._route_visits.clear()
+        self._route_cell = self._cycle_cell = None
         self._surveyed_chunks.clear()
         self._last_dry_pos.clear()
         self._leaving_water.clear()
@@ -690,6 +731,11 @@ class Runner:
 
     def _record_effect(self, decision, execution, step):
         skill = decision["reason"].partition(" ")[0]
+        if skill in {"collect", "pick_up", "craft", "smelt"} and execution.get("verification", {}).get("verified"):
+            if target := gathering_target(decision):
+                self._gather_failures.pop((self.world["status"].get("dimension"), target), None)
+            self._route_visits.clear()
+            self._route_cell = self._cycle_cell = None
         if skill in ACCESS_SKILLS or skill == "backtrack":
             edge = walk_edge(decision, execution, self.world["status"])
             if edge:

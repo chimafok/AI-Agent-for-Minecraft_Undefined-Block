@@ -73,6 +73,71 @@ class TerrainRouteTest(TestCase):
         self.assertEqual(result["action"], "dig")
         self.assertEqual(result["args"]["pos"], [2, 64, -1])
 
+    def test_creeper_prefers_confirmed_escape_over_probing(self):
+        obs = snapshot([0.5, 64, 0.5], blocks=[("stone", [-1, 63, 0]),
+                                               ("air", [-1, 64, 0]), ("air", [-1, 65, 0])],
+                       entities=[{"id": 42, "name": "creeper", "type": "hostile", "pos": [2, 64, 0.5]}])
+        result = CurriculumPlanner(goal_item="raw_iron").decide(obs)
+        self.assertEqual(result["reason"], "evade creeper")
+        self.assertEqual(result["action"], "move_to")
+        self.assertEqual(result["args"]["pos"], [-1, 64, 0])
+
+    def test_retries_same_drop_from_two_positions_then_mines_another_source(self):
+        class UnreachableDrop(TerrainGame):
+            def __init__(self):
+                super().__init__()
+                self.pos = [0.5, 64, 0.5]
+                self.items["stone_pickaxe"] = 1
+                self.terrain = {(1, 64, 2): "iron_ore"}
+                self.pickups = []
+
+            def observe(self, name, args=None):
+                if name == "get_entities":
+                    return {"entities": [{"id": 7, "name": "item", "type": "other",
+                                          "item": "raw_ironx1", "pos": [3.5, 64, 0.5]}]}
+                return super().observe(name, args)
+
+            def act(self, name, args):
+                if name == "move_to":
+                    self.pickups.append(self.pos)
+                    self.pos = [0.5, 64, self.pos[2] + 1]
+                    return {"pos": self.pos}
+                if name == "dig" and self.terrain.pop(tuple(args["pos"])) == "iron_ore":
+                    self.items["raw_iron"] += 1
+                    return {"dug": "iron_ore", "gained": {"raw_iron": 1}}
+                raise AssertionError((name, args))
+
+        api = UnreachableDrop()
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "deferred.jsonl"
+            runner = Runner(api, CurriculumPlanner(goal_item="raw_iron"), goal_item="raw_iron",
+                            max_steps=6, sleep=lambda _: None, log_file=log)
+            self.assertEqual(runner.run(), "complete")
+            traces = [row for line in log.read_text("utf-8").splitlines()
+                      if (row := json.loads(line))["type"] == "trace"]
+        self.assertEqual(api.pickups, [[0.5, 64, 0.5], [0.5, 64, 1.5]])
+        self.assertEqual([row["decision"]["action"] for row in traces], ["move_to", "move_to", "dig"])
+        self.assertEqual(traces[-1]["observation"]["deferred_targets"], [["entity", [7]]])
+
+    def test_repeated_physical_cell_recovers_even_when_move_targets_differ(self):
+        api = TerrainGame()
+        api.terrain = {(0, 63, 0): "stone"}
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "cycle.jsonl"
+            planner = CurriculumPlanner(goal_item="raw_iron")
+            runner = Runner(api, planner, log_file=log)
+            for step, x in enumerate((0.5, 1.5, 0.5, 1.5, 0.5), start=1):
+                api.pos = [x, 64, 0.5]
+                if step > 1:
+                    runner.recent.append({"action": "move_to", "reason": "approach_resource raw_iron",
+                                          "args": {"pos": [step, 64, 0], "arrive_within": 3}})
+                observation = runner.observe(step)
+                self.assertEqual(observation.get("navigation_cycle", False), step == 5)
+            report = json.loads(log.read_text("utf-8"))
+        self.assertEqual(report["position"], [0, 64, 0])
+        self.assertEqual(observation["deferred_targets"], [("block", (5, 64, 0))])
+        self.assertEqual(planner.decide(observation)["reason"], "escape_terrain raw_iron")
+
     def test_turns_to_stair_access_and_picks_up_a_non_ore_drop(self):
         class FallenLog(TerrainGame):
             drop = [2.5, 67, 0.5]

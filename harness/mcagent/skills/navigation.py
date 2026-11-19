@@ -37,7 +37,7 @@ def can_descend(feet, goal):
 
 
 def local_walk(landing):
-    return {"pos": list(landing), "range": 0.5, "arrive_within": 0.9}
+    return {"pos": list(landing), "range": 0.5, "arrive_within": 0.9, "land_on_block": True}
 
 
 def _terrain_step(landing, clearance, blocks, counts, allowed, *, clear, reserved=(), repair=False, jump_from=None):
@@ -55,7 +55,8 @@ def _terrain_step(landing, clearance, blocks, counts, allowed, *, clear, reserve
         if jump_from is None:
             return None
         yaw = atan2(jump_from[0] - x, jump_from[2] - z)
-        move = ("control", {"forward": True, "jump": True, "yaw": yaw, "ms": 400, "land_at": list(landing)})
+        move = ("control", {"forward": True, "jump": y >= jump_from[1], "yaw": yaw, "ms": 400,
+                            "land_at": list(landing)})
         if not allowed(*move):
             return None
     if floor_block is not None and floor_block["name"] not in WALK_SUPPORT:
@@ -98,7 +99,8 @@ def descent_step(feet, goal, blocks, counts, allowed, *, reserved=()):
     for dx, dz in sides:
         sx, sz = x + dx, z + dz
         clearance = [(sx, height, sz) for height in (y + 1, y, y - 1)]
-        action = _terrain_step((sx, y - 1, sz), clearance, blocks, counts, allowed, clear=True, reserved=reserved)
+        action = _terrain_step((sx, y - 1, sz), clearance, blocks, counts, allowed, clear=True, reserved=reserved,
+                               jump_from=feet)
         if action:
             return action
     return None
@@ -111,17 +113,21 @@ def return_step(feet, landing, blocks, counts, allowed):
     return _terrain_step(landing, clearance, blocks, counts, allowed, clear=False, repair=True, jump_from=feet)
 
 
-def local_exits(feet, blocks, counts, allowed, reserved):
+def local_exits(feet, blocks, counts, allowed, reserved, *, away=None):
     """Find neighboring level or uphill steps when long-distance navigation fails."""
     x, y, z = feet
+    sides = SIDES if away is None else sorted(SIDES, key=lambda side: dist((x + side[0], z + side[1]),
+                                                                          (away[0], away[2])), reverse=True)
     for height in (y + 1, y):
-        for dx, dz in SIDES:
+        for dx, dz in sides:
             sx, sz = x + dx, z + dz
+            if away is not None and dist((sx, sz), (away[0], away[2])) <= dist((x, z), (away[0], away[2])):
+                continue
             clearance = [(sx, height + 1, sz), (sx, height, sz)]
             if height > y:
                 clearance.insert(0, (x, y + 2, z))
             action = _terrain_step((sx, height, sz), clearance, blocks, counts, allowed,
-                                   clear=True, reserved=reserved, jump_from=feet)
+                                   clear=away is None, reserved=reserved, jump_from=feet)
             if action:
                 yield action
 

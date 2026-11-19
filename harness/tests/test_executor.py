@@ -317,6 +317,27 @@ class ExecutorTest(TestCase):
                 result = executor.execute(decision("move_to", **args), world)
                 self.assertEqual(result["status"], expected)
 
+    def test_local_walk_requires_standing_on_target_cell(self):
+        class AdjacentAPI(FakeAPI):
+            def observe(self, name, args=None):
+                if name == "find_blocks":
+                    return {"blocks": [{"name": "air", "pos": [0, 64, 0]}]}
+                response = super().observe(name, args)
+                if name == "status":
+                    response.update(pos=[-0.1, 64, 0], on_ground=True)
+                return response
+
+            def act(self, name, args):
+                self.sent = args
+                return {"pos": [0, 64, 0]}
+
+        api, world, executor = self.make_executor(AdjacentAPI())
+        result = executor.execute(decision("move_to", pos=[0, 64, 0], range=0.5,
+                                           arrive_within=0.9, land_on_block=True), world)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["verification"]["actual_block"], [-1, 64, 0])
+        self.assertEqual(api.sent, {"pos": [0, 64, 0], "range": 0.5})
+
     def test_entity_pickup_target_is_refreshed_by_id(self):
         class DropAPI(FakeAPI):
             entity_pos = [2, 64, 0]

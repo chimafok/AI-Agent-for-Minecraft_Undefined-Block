@@ -113,6 +113,26 @@ class SwimmingTest(TestCase):
         self.assertEqual(second["reason"], "leave_water shore")
         self.assertTrue(second["args"]["forward"])
 
+    def test_blocked_swimming_checks_and_clears_a_ceiling_then_retries(self):
+        cell = [0, 63, 0]
+        obs = snapshot([0.5, 61, 0.5], blocks=[], counts={"stone_pickaxe": 1})
+        obs["world"]["status"].update(in_water=True, submerged=True)
+        failures = [{"reason": "leave_water shore", "action": "control", "args": {"yaw": yaw},
+                     "water_cell": [0, 0], "error": {"code": "postcondition_failed"}}
+                    for yaw in (None, 0, -pi / 2, pi, pi / 2)]
+        obs["recent"] = failures
+        planner = CurriculumPlanner(goal_item="raw_iron")
+        probe = planner.decide(obs)
+        self.assertEqual((probe["action"], probe["args"]["pos"]), ("get_block", cell))
+
+        obs["world"] = snapshot([0.5, 61, 0.5], blocks=[("stone", cell)],
+                                counts={"stone_pickaxe": 1})["world"]
+        obs["world"]["status"].update(in_water=True, submerged=True)
+        clearing = planner.decide(obs)
+        self.assertEqual((clearing["action"], clearing["args"]), ("dig", {"pos": cell, "collect": False}))
+        obs["recent"] = [*failures, clearing]
+        self.assertEqual(planner.decide(obs)["reason"], "leave_water surface")
+
     def test_bob_over_water_keeps_swimming_and_ignores_the_route_that_entered_water(self):
         class Shore(FakeAPI):
             def __init__(self):

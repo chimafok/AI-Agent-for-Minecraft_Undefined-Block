@@ -12,6 +12,7 @@ from .api import (ACTIONS, OBSERVE, QUERY_POST, MinecraftError, TransportError,
 from .exploration import invalidate_target, rank_targets
 from .perception import normalize_inventory, parse_time, record_observation, utc_now
 from .recovery import sanitize
+from .skills.combat import attacker_ids, within_defense_reach
 from .skills.crafting import prepare_craft
 from .skills.navigation import OPEN, scout_destinations
 from .skills.swimming import in_water, swim_progress
@@ -27,10 +28,11 @@ _ACK_ACTIONS = {"attack", "shoot", "interact", "posture", "drop", "dismount"}
 _SUPPORTED = {"dig", "craft", "move_to", "place", "equip", "use_item",
               "window/view", "window/act", "pillar", "control"} | _ACK_ACTIONS
 _ADMIN = {"chat", "connect", "disconnect", "stop"}
+_INTERRUPTIBLE_WORK = {"move_to", "dig", "place", "craft", "window/view", "window/act"}
 _ARGUMENTS = {
     "craft": {"item", "count", "station_pos"},
     "dig": {"pos", "x", "y", "z", "collect", "timeout", "expected_item"},
-    "move_to": {"pos", "x", "y", "z", "range", "timeout", "entity_id", "arrive_within", "scout"},
+    "move_to": {"pos", "x", "y", "z", "range", "timeout", "entity_id", "arrive_within", "scout", "land_on_block"},
     "control": {"forward", "jump", "yaw", "ms", "land_at"},
     "place": {"item", "pos", "x", "y", "z", "timeout"},
     "equip": {"item", "slot"},
@@ -51,7 +53,7 @@ class _ClientExecution:
 class ActionManager:
     def __init__(self, api, *, sleep=time.sleep, clock=time.monotonic,
                  verification_attempts=3, verification_interval=0.25,
-                 verification_seconds=5):
+                 verification_seconds=5, defend_while_working=False):
         if (not isinstance(verification_attempts, int) or isinstance(verification_attempts, bool)
                 or verification_attempts < 1):
             raise ValueError("verification_attempts 必须是正整数")
@@ -60,6 +62,7 @@ class ActionManager:
             raise ValueError("验证间隔和时间上限必须是有限有效数值")
         self.api, self.sleep, self.clock = api, sleep, clock
         self.attempts, self.interval, self.seconds = verification_attempts, verification_interval, verification_seconds
+        self.defend_while_working = defend_while_working
         # 同一 Client 的多个 Executor 共享锁和未知动作，避免绕过恢复状态。
         with _CONTEXT_LOCK:
             if not hasattr(api, "_mcagent_execution"):
@@ -256,7 +259,7 @@ class ActionManager:
                 landing = list(landing)
                 x, y, z = map(math.floor, status["pos"])
                 if (in_water(status) or status.get("on_ground") is False or abs(x - landing[0]) + abs(z - landing[2]) != 1
-                        or landing[1] not in (y, y + 1)):
+                        or landing[1] not in (y - 1, y, y + 1)):
                     raise MinecraftError("local_step_changed", "局部跳跃的起点已改变，请重新规划")
                 target = self._target(world, "move_to", {"pos": landing})
                 return {"kind": "position", "pos": landing, "horizontal": False,
@@ -269,6 +272,7 @@ class ActionManager:
             return {"kind": "swim", "status": before, "yaw": args.get("yaw")}, None
         scout = args.pop("scout", False) if name == "move_to" else False
         arrive_within = args.pop("arrive_within", None) if name == "move_to" else None
+        land_on_block = args.pop("land_on_block", False) if name == "move_to" else False
         if arrive_within is not None and (
                 type(arrive_within) not in (int, float) or not math.isfinite(arrive_within)
                 or arrive_within <= 0 or ("pos" not in args and not scout)):
@@ -285,7 +289,11 @@ class ActionManager:
             key in args for key in ("pos", "x", "y", "z", "entity_id"))
         target = (self._target(world, name, args) if positioned_action or
                   name in {"dig", "move_to", "window/view", "window/act"} else None)
-        if name == "craft":
+        if name == "attack" and args.pop("self_defense", False):
+            if not target or not within_defense_reach(target, attacker_ids(world)):
+                raise MinecraftError("threat_changed", "敌对生物已离开防御距离")
+            spec = {"kind": "melee"}
+        elif name == "craft":
             station_pos = args.pop("station_pos", None)
             spec = prepare_craft(args, inventory)
             if station_pos is not None and (not spec["needs_table"] or not valid_position(station_pos, block=True)):
@@ -318,6 +326,7 @@ class ActionManager:
             spec = {"kind": "position", "pos": deepcopy(target["pos"]),
                     "range": args.get("range", 1 if walk else 2),
                     "arrive_within": arrive_within,
+                    "land_on_block": land_on_block,
                     "horizontal": "entity_id" not in args and "pos" not in args and "y" not in args,
                     "walk": walk}
             if "entity_id" in args:
@@ -435,7 +444,11 @@ class ActionManager:
                     verification.update(distance=distance, required_distance=reach, actual_pos=pos, target_pos=target,
                                         start_pos=spec["start_pos"], dimension=context["dimension"])
                 if spec.get("land_on_block"):
-                    return world["status"].get("on_ground") is True and list(map(math.floor, pos)) == target
+                    on_ground = world["status"].get("on_ground")
+                    actual_block = list(map(math.floor, pos))
+                    if verification is not None:
+                        verification.update(actual_block=actual_block, on_ground=on_ground)
+                    return on_ground is True and actual_block == target
                 return distance <= reach
             if not spec.get("walk"):
                 return distance <= spec["range"] + 0.1
@@ -464,6 +477,9 @@ class ActionManager:
             return self._window_effects_match(spec["ops"], result.get("done"), before, after)
         if spec["kind"] == "server_ack":
             return context["result"] is not None
+        if spec["kind"] == "melee":
+            hits = result.get("hits")
+            return result.get("killed") is True or (type(hits) is int and hits > 0)
         if spec["kind"] == "food_consumed":
             return after.get(spec["item"], 0) < before.get(spec["item"], 0)
         if spec["kind"] == "equipped":
@@ -530,7 +546,10 @@ class ActionManager:
         error = {"code": "uncertain_action" if unknown else "postcondition_failed",
                  "message": "动作结果尚未确认" if unknown else "重新观察未满足动作后置条件",
                  "details": verification.get("error", {})}
-        if not unknown and "required_distance" in verification:
+        if not unknown and "actual_block" in verification:
+            error["message"] = "重新观察后未站稳在目标方块"
+            error["details"] = {key: verification[key] for key in ("actual_block", "target_pos", "on_ground")}
+        elif not unknown and "required_distance" in verification:
             distance, required = verification["distance"], verification["required_distance"]
             error["message"] = f"重新观察后移动未到位：距目标 {distance:.2f} 格，要求最多 {required:g} 格"
             error["details"] = {key: verification[key]
@@ -584,6 +603,9 @@ class ActionManager:
             check_status(world["status"])
             self._observe(world, "inventory")
             spec, target = self._prepare(world, name, args)
+            if (self.defend_while_working and name in _INTERRUPTIBLE_WORK and not in_water(world["status"])
+                    and not decision.get("reason", "").startswith("evade ")):
+                args["stop_on"] = ["hurt", "death"]
             if spec["kind"] == "position":
                 spec["start_pos"] = deepcopy(world["status"].get("pos"))
             context = {"decision": deepcopy(decision), "spec": spec,
@@ -609,6 +631,8 @@ class ActionManager:
             except MinecraftError as exc:
                 http_status = exc.details.get("http_status", 0)
                 if exc.code == "interrupted" and exc.details.get("cause"):
+                    context["interruption"] = self._error(exc)
+                elif exc.code == "timeout" and spec["kind"] == "melee" and http_status == 200:
                     context["interruption"] = self._error(exc)
                 elif exc.code == "timeout" and name == "move_to" and http_status == 200:
                     # The server returned a pathfinder result. Check that the action slot is idle

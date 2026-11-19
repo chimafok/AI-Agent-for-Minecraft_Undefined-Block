@@ -9,12 +9,13 @@ from . import advancements, task_graph
 from .api import valid_position
 from .exploration import rank_targets
 from .recovery import local_route, spatial_attempt
+from .skills.combat import defense_attack, nearby_threat
 from .skills.memory import SkillMemory
 from .skills.mining import ORE_APPROACH_TIMEOUT_MS, ORE_MATERIALS, failed_ore_route, in_blocked_vein
 from .skills.navigation import (MAX_DESCENT, WALK_SUPPORT, can_descend, chunk_at, descent_step,
                                 local_exits, return_step, scout_destinations)
 from .skills.smelting import smelt
-from .skills.swimming import in_water, swim_control
+from .skills.swimming import in_water, swim_control, swim_obstruction
 from .skills.workstations import WORKSTATION_REACH, failed_crafting_table, placement, stations, within_reach
 
 
@@ -69,6 +70,8 @@ class SkillLibrary:
         self.reserved_supports = {tuple(cell) for cell in observation.get("reserved_supports", [])}
         self.wet_ores = observation.get("wet_ores", {})
         self.navigation_failures = observation.get("navigation_failures", 0)
+        self.navigation_cycle = observation.get("navigation_cycle", False)
+        self.deferred_targets = {(kind, tuple(location)) for kind, location in observation.get("deferred_targets", [])}
         self.surveyed_chunks = {tuple(cell) for cell in observation.get("surveyed_chunks", [])}
         self.survey_chunk = chunk_at(pos) if self.feet else None
         self.blocked = {(action, tuple(pos), reach)
@@ -77,7 +80,8 @@ class SkillLibrary:
                             if row.get("action") in {"dig", "move_to", "control"}
                             and (not local_route(row)
                                  or tuple(row.get("route_origin") or self.feet or ()) == self.feet)
-                            and (row.get("error") or {}).get("code") in ROUTE_FAILURES
+                            and (error := row.get("error")) and error.get("code") in ROUTE_FAILURES
+                            and error.get("details", {}).get("cause") != "hurt"
                             and (attempt := spatial_attempt(row)) is not None)
         self.workstations = {name: stations(self.world, name) for name in (TABLE, FURNACE)}
         self.failed_tables = {tuple(pos) for pos in observation.get("failed_workstations", [])}
@@ -203,6 +207,8 @@ class SkillLibrary:
                          and t["pos"][2] == z and t["pos"][1] < y)
         for target in targets:
             if target["kind"] == "entity":
+                if ("entity", (target["id"],)) in self.deferred_targets:
+                    continue
                 label = target.get("item") or ""
                 product, separator, number = label.rpartition("x")
                 if separator and number.isdecimal():
@@ -217,6 +223,8 @@ class SkillLibrary:
                 else:
                     choices = pickup if target["distance"] <= 6 else approaches
             elif "dig" not in target:
+                continue
+            elif ("block", tuple(target["pos"])) in self.deferred_targets:
                 continue
             elif tuple(target["pos"]) in self.reserved_supports:
                 continue
@@ -280,15 +288,16 @@ class SkillLibrary:
                 return False
             return self.allowed(SkillStep(skill, item, action, args))
 
-        if skill == "escape_terrain":
+        if skill in {"escape_terrain", "evade"}:
             if not any(block["distance"] <= 2 and block["name"] in WALK_SUPPORT for block in blocks.values()):
                 return []
             choices = []
-            for action in local_exits(self.feet, blocks, self.counts, allowed, self.reserved_supports):
+            away = destinations[0] if skill == "evade" else None
+            for action in local_exits(self.feet, blocks, self.counts, allowed, self.reserved_supports, away=away):
                 step = SkillStep(skill, item, *action)
                 if step not in choices:
                     choices.append(step)
-            return choices
+            return sorted(choices, key=lambda step: step.action == "get_block") if away is not None else choices
         for destination in destinations:
             if skill == "backtrack":
                 action = return_step(self.feet, destination, blocks, self.counts, allowed)
@@ -305,10 +314,24 @@ class SkillLibrary:
 
     def navigation_recovery(self, goal):
         continuing = bool(self.recent) and self.recent[-1].get("reason", "").startswith("backtrack ")
-        if self.navigation_failures < NAVIGATION_FAILURE_LIMIT and not continuing:
+        if self.navigation_failures < NAVIGATION_FAILURE_LIMIT and not continuing and not self.navigation_cycle:
             return []
         returning = self.terrain_options("backtrack", goal, [self.access_parent]) if self.access_parent else []
         return returning or self.terrain_options("escape_terrain", goal)
+
+    def defend(self):
+        target = nearby_threat(self.world)
+        if not target:
+            return []
+        missed = any(row.get("action") == "attack" and row.get("error")
+                     and row["args"].get("entity_id") == target["id"] for row in self.recent[-3:])
+        if missed or target["name"] == "creeper":
+            evasion = self.terrain_options("evade", target["name"], [target["pos"]])
+            if evasion:
+                return evasion
+            if missed:
+                return []
+        return [SkillStep("defend", target["name"], "attack", defense_attack(target))]
 
     def scout(self, item):
         pos = self.world["status"].get("pos")
@@ -358,10 +381,16 @@ class CurriculumPlanner:
                 target, args = swim
                 step = SkillStep("leave_water", target, "control", args)
                 return self._choose(goal, [(Task(objective, "leave_water", [step]), step)], False, skills.recent)
+            if obstruction := swim_obstruction(skills.world, skills.recent):
+                step = SkillStep("leave_water_clear", "obstruction", *obstruction)
+                return self._choose(goal, [(Task(objective, "leave_water", [step]), step)], False, skills.recent)
             self.last_info = {"source": "skill", "objective": objective, "subtask": "leave_water",
                               "model_calls": self.model_calls}
             raise PlanBlocked("No direction made progress out of the water")
         objective = goal or self.active_objective or "exploration"
+        if defense := skills.defend():
+            task = Task(objective, "defend", defense)
+            return self._choose(goal, [(task, step) for step in defense], False, skills.recent)
         if recovery := skills.navigation_recovery(objective):
             task = Task(objective, "recover_navigation", recovery)
             origin = (skills.world["status"].get("dimension"), skills.feet)
@@ -369,7 +398,7 @@ class CurriculumPlanner:
             if consult and len(recovery) > 1 and self.model_client is not None:
                 self.last_recovery_origin = origin
             context = {"position": skills.world["status"].get("pos"), "failed_routes": skills.navigation_failures,
-                       "recovering": True}
+                       "recovering": True, "revisited_location": skills.navigation_cycle}
             return self._choose(goal, [(task, step) for step in recovery], consult, skills.recent, context=context)
         if goal:
             plan = skills.plan(goal, advancement=bool(observation.get("goal_advancement")), count=self.goal_count)

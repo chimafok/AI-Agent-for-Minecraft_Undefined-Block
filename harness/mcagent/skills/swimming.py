@@ -3,6 +3,8 @@ from math import atan2, cos, dist, floor, pi, sin
 
 from ..api import valid_position
 from ..exploration import rank_targets
+from ..task_graph import TOOL_FOR_BLOCK, has_tool
+from .navigation import TERRAIN
 from .survival import SOLID_FLOORS
 
 
@@ -31,12 +33,18 @@ def swim_control(world, recent, last_dry):
     pos = status.get("pos")
     if not valid_position(pos):
         return None
+    cleared = max((index for index, row in enumerate(recent)
+                   if row.get("action") == "dig" and not row.get("error")
+                   and row.get("reason") == "leave_water_clear obstruction"), default=-1)
+    recent = recent[cleared + 1:]
     cell = water_cell(pos)
     failed = {heading(row["args"].get("yaw")) for row in recent
               if row.get("action") == "control" and row.get("error")
+              and row.get("reason", "").startswith("leave_water ")
               and tuple(row.get("water_cell", cell)) == cell}
     if status.get("submerged") is True and None not in failed:
         vertical_starts = [row["swim_start"] for row in recent[-3:] if row.get("action") == "control"
+                           and row.get("reason", "").startswith("leave_water ")
                            and "yaw" not in row["args"] and row.get("water_cell") == cell
                            and valid_position(row.get("swim_start"))]
         if len(vertical_starts) < 2 or pos[1] - vertical_starts[0][1] >= 0.35:
@@ -61,6 +69,28 @@ def swim_control(world, recent, last_dry):
     for yaw in angles:
         if heading(yaw) not in failed:
             return "shore", {"forward": True, "jump": True, "yaw": yaw, "ms": SWIM_MS}
+    return None
+
+
+def swim_obstruction(world, recent):
+    """Check the overhead cells after swim inputs fail to move the character."""
+    status = world["status"]
+    pos = status.get("pos")
+    if not in_water(status) or not valid_position(pos):
+        return None
+    x, y, z = map(floor, pos)
+    blocks = {tuple(b["pos"]): b for b in rank_targets(world, radius=4, limit=128, include_open_cells=True)
+              if b["kind"] == "block"}
+    attempted = {(row.get("action"), tuple((row.get("args") or {}).get("pos") or ()))
+                 for row in recent if row.get("error")}
+    for height in (y + 2, y + 3):
+        cell = (x, height, z)
+        block = blocks.get(cell)
+        if block is None and ("get_block", cell) not in attempted:
+            return "get_block", {"pos": list(cell)}
+        if (block and block["name"] in TERRAIN and "dig" in block and ("dig", cell) not in attempted
+                and has_tool(world["inventory"]["counts"], TOOL_FOR_BLOCK.get(block["name"]))):
+            return "dig", {"pos": list(cell), "collect": False}
     return None
 
 
