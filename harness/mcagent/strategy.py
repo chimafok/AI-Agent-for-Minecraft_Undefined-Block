@@ -561,6 +561,39 @@ def bunker_step(world):
             "action": "dig", "args": {"pos": below, "collect": True}}
 
 
+def patrol_decision(world):
+    """A short walk to a nearby observed cell.
+
+    Standing still is never useful: it wastes time and lets mobs close in.  When
+    no task is active, move a few blocks so the bot keeps observing the area.
+    """
+    home = _pos(world)
+    if home is None:
+        return None
+    best = None
+    best_gap = None
+    for candidate in _candidates(world):
+        if candidate.get("kind") != "block":
+            continue
+        pos = candidate.get("pos")
+        if not isinstance(pos, list) or len(pos) != 3:
+            continue
+        gap = _distance(home, pos)
+        if not isinstance(gap, (int, float)):
+            continue
+        if gap < 3 or gap > 10:
+            continue
+        if not in_zone([float(v) for v in pos]):
+            continue
+        if best_gap is None or gap < best_gap:
+            best, best_gap = candidate, gap
+    if best is None:
+        return None
+    return {"reason": f"patrol toward {best['name']} at {best['pos']}",
+            "action": "move_to",
+            "args": {"pos": [int(v) for v in best["pos"]], "range": 1}}
+
+
 def flee_decision(world, threat, distance):
     """Move away from the threat using a target the executor will accept.
 
@@ -866,8 +899,17 @@ def survival_decision(world, allow_fight=False):
             flee = flee_decision(world, closest, FLEE_MAX_RADIUS)
             if flee is not None:
                 return flee
-            return {"reason": "critical health, cornered and unarmed: hold out",
-                    "action": "wait", "args": {"seconds": 1}}
+            patrol = patrol_decision(world)
+            if patrol is not None:
+                patrol["reason"] = "critical health, cornered: break away"
+                return patrol
+            flees = flee_decision(world, closest, FLEE_MAX_RADIUS)
+            if flees is not None:
+                return flees
+            return {"reason": "critical health, cornered: keep moving",
+                    "action": "move_to",
+                    "args": {"pos": [int(home[0]) + 3, int(home[1]), int(home[2])],
+                             "range": 1}}
         return food_decision(world)
 
     if not found:
@@ -896,8 +938,14 @@ def survival_decision(world, allow_fight=False):
         if flee is not None:
             flee["reason"] = f"run from the {closest['name']}: " + flee["reason"]
             return flee
-        return {"reason": f"creeper in reach; back away",
-                "action": "wait", "args": {"seconds": 1}}
+        patrol = patrol_decision(world)
+        if patrol is not None:
+            patrol["reason"] = "creeper in reach: keep moving"
+            return patrol
+        return {"reason": "creeper in reach: back away",
+                "action": "move_to",
+                "args": {"pos": [int(home[0]) + 4, int(home[1]), int(home[2])],
+                         "range": 1}}
 
     # Melee: get to 16 blocks; if it is still coming, keep going to 32 and hide.
     if distance < FLEE_SAFE_RADIUS:
@@ -1127,8 +1175,14 @@ def wander_decision(world):
         # Every heading is blocked.  Stop throwing moves at a world that is not
         # changing and let the runtime re-observe (the environment may be
         # loading, or the bot is physically wedged).
-        return {"reason": "wander blocked in every direction; rest and re-observe",
-                "action": "wait", "args": {"seconds": 2}}
+        ceiling = ceiling_dig_decision(world)
+        if ceiling is not None:
+            ceiling["reason"] = "wander blocked everywhere; break out upward"
+            return ceiling
+        return {"reason": "wander blocked everywhere; dig forward",
+                "action": "dig",
+                "args": {"pos": [int(home[0]) + 1, int(home[1]), int(home[2])],
+                         "collect": True}}
     # Keep heading away from where we started: the sign of the current cell
     # decides, so the trip grows instead of doubling back.  A blocked heading
     # swaps the axis or mirrors once, and only as a last resort before resting.
@@ -2399,10 +2453,17 @@ def decide(world, *, goal=None, goal_item=None):
             ranges = threat_range(world)
             trigger = ranges.get(closest.get("class"), FLEE_TRIGGER_RADIUS)
             if isinstance(distance, (int, float)) and distance <= trigger:
-                return {"reason": f"watch the {closest['name']} at {distance:.0f}m",
-                        "action": "wait", "args": {"seconds": 1}}
-        return {"reason": "area clear; hold position",
-                "action": "wait", "args": {"seconds": 2}}
+                patrol = patrol_decision(world)
+                if patrol is not None:
+                    patrol["reason"] = f"keep the {closest['name']} at range"
+                    return patrol
+        patrol = patrol_decision(world)
+        if patrol is not None:
+            patrol["reason"] = "area clear; patrol"
+            return patrol
+        return {"reason": "area clear; look around",
+                "action": "find_blocks",
+                "args": {"types": ["stone", "dirt"], "radius": 16, "limit": 8}}
     if status.get("ready") is False:
         return {"reason": "bot is not ready; wait locally", "action": "wait",
                 "args": {"seconds": 2}}
@@ -2582,8 +2643,16 @@ def decide(world, *, goal=None, goal_item=None):
             return escape
         # Same call rejected three times: this objective is not working out.
         skip.add(objective["id"])
-    return {"reason": "every candidate objective is stuck; pause and re-observe",
-            "action": "wait", "args": {"seconds": 2}}
+    patrol = patrol_decision(world)
+    if patrol is not None:
+        patrol["reason"] = "every objective is stuck; move and re-observe"
+        return patrol
+    return {"reason": "every objective is stuck; dig out and re-observe",
+            "action": "dig",
+            "args": {"pos": [int((_pos(world) or [0, 64, 0])[0]) + 1,
+                             int((_pos(world) or [0, 64, 0])[1]),
+                             int((_pos(world) or [0, 64, 0])[2])],
+                     "collect": True}}
 
 
 def _decide_for(world, objective):
@@ -2635,8 +2704,14 @@ def _decide_for(world, objective):
             if kill_judgement_needed(world):
                 # The hard rule abstains; the model costs nothing to ask.
                 return None
+            patrol = patrol_decision(world)
+            if patrol is not None:
+                patrol["reason"] = f"{prefix}no lone mob yet; scout around"
+                return patrol
             return {"reason": f"{prefix}no lone mob yet; keep clear of the pack",
-                    "action": "wait", "args": {"seconds": 2}}
+                    "action": "move_to",
+                    "args": {"pos": [int(home[0]) + 5, int(home[1]), int(home[2])],
+                             "range": 1}}
         if wanted_action in ("use_item", "interact", "equip"):
             # The requirement is in the bag; the trigger is an item use (sleep
             # in the bed, breed with wheat, fill the bucket at lava).  The item
@@ -2646,8 +2721,13 @@ def _decide_for(world, objective):
                 if tg.count_of(counts, name) > 0:
                     return {"reason": f"{prefix}trigger {wanted_action}: {name}",
                             "action": wanted_action, "args": {"item": name}}
-        return {"reason": f"{prefix}requirement met, waiting for the server to award it",
-                "action": "wait", "args": {"seconds": 1}}
+        patrol = patrol_decision(world)
+        if patrol is not None:
+            patrol["reason"] = f"{prefix}requirement met; round while it awards"
+            return patrol
+        return {"reason": f"{prefix}requirement met, re-observe",
+                "action": "find_blocks",
+                "args": {"types": ["stone"], "radius": 16, "limit": 8}}
 
     station = first_station(plan)
     if station and counts.get(station) and not station_available(world, station):
@@ -2749,8 +2829,13 @@ def _decide_for(world, objective):
                 return {"reason": f"{prefix}hunt {mob} for {concrete}",
                         "action": "attack",
                         "args": {"entity_id": prey["id"]}}
+            patrol = patrol_decision(world)
+            if patrol is not None:
+                patrol["reason"] = f"{prefix}need {concrete}; scout for a {mob}"
+                return patrol
             return {"reason": f"{prefix}need {concrete}; no {mob} in sight yet",
-                    "action": "wait", "args": {"seconds": 2}}
+                    "action": "find_blocks",
+                    "args": {"types": list(names), "radius": 32, "limit": 8}}
         names = GATHER_BLOCKS.get(abstract, (concrete,))
         # Stockpile cheap materials past the plan's need: one log in the bag
         # becomes a second trip out of the mine later.
