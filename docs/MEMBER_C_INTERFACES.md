@@ -43,6 +43,8 @@ outcome = runner.run()
   `world` 省略原始 `observations`，执行器使用 `runner.world` 内的完整账本。
 - 方块证据跨轮沿用原 ID、维度和时间戳。`find_blocks` 证据限同一维度、最多 30 秒。同一格的
   新观察优先，已失效的记录不继承。候选和 `known_positions` 仅供规划，执行时再次验证来源。
+- `dig` 在执行时遇到已过期的方块证据，会用 `get_block` 重查原坐标。确认仍在同一维度且方块类型相同后，
+  才使用新证据挖掘。方块变更返回 `invalid_target`，无法查询时保留 API 错误供重新规划。
 - 正式运行每轮读取事件。物品任务每 5 轮读取进度，指定进度时每轮读取，并在动作取得已核验结果后复查。
   进度模式的 Observation 增加 `goal_advancement`，`recent` 记录动作、参数、脱敏结果和错误。
   重新规划时可能附 `recovery`。`recent.result` 可能是截断的 JSON 字符串。

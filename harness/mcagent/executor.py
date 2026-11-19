@@ -9,7 +9,7 @@ from threading import Lock
 from .api import (ACTIONS, OBSERVE, QUERY_POST, MinecraftError, TransportError,
                   valid_position, validate_action, validate_observation)
 from .exploration import invalidate_target, rank_targets
-from .perception import normalize_inventory, record_observation
+from .perception import normalize_inventory, parse_time, record_observation, utc_now
 from .recovery import sanitize
 from .skills.crafting import prepare_craft
 from .skills.survival import (PASSABLE, SOLID_FLOORS, SurvivalMonitor, check_status,
@@ -418,8 +418,45 @@ class Executor:
             references.extend(rank_targets(evidence, ["item"], now=stamp, limit=1))
         return references[0] if len(references) == 1 else None
 
+    def _refresh_dig_target(self, world, pos):
+        """过期证据只用于定位一次只读重查，不能直接用于挖掘。"""
+        if not valid_position(pos, block=True):
+            return None
+        block = next((entry for entry in world.get("blocks", [])
+                      if isinstance(entry, dict) and entry.get("pos") == pos), None)
+        if block is None or not isinstance(block.get("source"), dict):
+            return None
+        now = parse_time(utc_now())
+        try:
+            age = (now - parse_time(block["source"].get("observed_at"))).total_seconds()
+        except (ValueError, TypeError):
+            return None
+        if age < 0:
+            return None
+        # 只对该方块放宽证据时效，仍检查原始响应、维度和失效标记。
+        evidence = {**world, "blocks": [block], "entities": []}
+        previous = rank_targets(evidence, now=now, max_age_seconds=age, limit=1)
+        if not previous or "dig" not in previous[0]:
+            return None
+        dimension = previous[0]["source"]["dimension"]
+        expected = previous[0]["name"]
+        current = self._observe(world, "get_block", {"pos": pos})
+        # get_block 不附维度，重新查状态确认查询期间没有切换世界。
+        status = self._observe(world, "status")
+        if status.get("dimension") != dimension:
+            raise MinecraftError("ungrounded_target", "重查目标方块时维度已改变")
+        check_status(status)
+        if not valid_position(current.get("pos"), block=True) or current["pos"] != pos:
+            raise TransportError("get_block: 返回位置与重查目标不符")
+        if current.get("name") != expected:
+            raise MinecraftError("invalid_target", "重查发现目标方块已改变，请重新规划",
+                                 {"pos": pos, "expected": expected, "actual": current.get("name")})
+        return next((target for target in self._targets(world)
+                     if target["kind"] == "block" and target["pos"] == pos), None)
+
     def _target(self, world, name, args):
         target_args = args.get("target", args)
+        block_pos = target_args.get("pos", [target_args.get(k) for k in ("x", "y", "z")])
         candidates = self._targets(world)
         if "entity_id" in target_args:
             matches = [target for target in candidates if target["kind"] == "entity"
@@ -431,11 +468,12 @@ class Executor:
                        and (pos is None or target["pos"][1] == pos[1])
                        and ("y" not in target_args or target["pos"][1] == target_args["y"])]
         else:
-            pos = target_args.get("pos", [target_args.get(k) for k in ("x", "y", "z")])
-            matches = [target for target in candidates if target["kind"] == "block" and target["pos"] == pos]
+            matches = [target for target in candidates if target["kind"] == "block" and target["pos"] == block_pos]
         target = matches[0] if matches else None
         if target is None and name == "move_to":
             target = self._pickup_reference(world, target_args)
+        if target is None and name == "dig":
+            target = self._refresh_dig_target(world, block_pos)
         if target is None:
             raise MinecraftError("ungrounded_target", "目标没有当前维度中未过期的 API 观察证据")
         if name == "dig" and "dig" not in target:

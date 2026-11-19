@@ -2,6 +2,7 @@
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from unittest import TestCase
+from unittest.mock import patch
 
 from mcagent.api import MinecraftError, TransportError
 from mcagent.executor import Executor
@@ -49,6 +50,14 @@ class ExecutorTest(TestCase):
         api, world, executor = self.make_executor(DropAPI())
         source = world["entities"][0]["source"]
         stamp = (datetime.now(timezone.utc) - timedelta(seconds=8)).isoformat()
+        source["observed_at"] = stamp
+        world["observations"][source["observation_id"]]["observed_at"] = stamp
+        return api, world, executor
+
+    def make_stale_block(self):
+        api, world, executor = self.make_executor()
+        source = world["blocks"][0]["source"]
+        stamp = (datetime.now(timezone.utc) - timedelta(seconds=31)).isoformat()
         source["observed_at"] = stamp
         world["observations"][source["observation_id"]]["observed_at"] = stamp
         return api, world, executor
@@ -176,25 +185,82 @@ class ExecutorTest(TestCase):
                 self.assertEqual(result["error"]["code"], code)
                 self.assertEqual(api.actions, [])
 
-    def test_expired_cross_dimension_and_forged_targets_are_refused(self):
-        for case in ("expired", "cross_dimension", "forged", "summary_only"):
+    def test_dig_rechecks_stale_block_and_records_fresh_evidence(self):
+        api, world, executor = self.make_stale_block()
+        original = deepcopy(world["blocks"][0]["source"])
+        observe = api.observe
+
+        def read_block(name, args=None):
+            if name == "get_block":
+                self.assertEqual(api.actions, [])
+                return {"pos": api.wood_pos, "name": "oak_log", "diggable": True}
+            return observe(name, args)
+
+        with patch.object(api, "observe", side_effect=read_block) as observed:
+            result = executor.execute(decision("dig", pos=api.wood_pos, collect=True), world)
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(api.actions, ["dig"])
+        self.assertEqual([call.args[1] for call in observed.call_args_list if call.args[0] == "get_block"],
+                         [{"pos": api.wood_pos}])
+        source = world["blocks"][0]["source"]
+        self.assertEqual(source["endpoint"], "get_block")
+        self.assertGreater(source["observed_at"], original["observed_at"])
+        self.assertEqual(world["observations"][original["observation_id"]]["observed_at"], original["observed_at"])
+
+    def test_dig_stops_when_stale_block_cannot_be_confirmed(self):
+        for case, code in (("changed", "invalid_target"), ("wrong_pos", "transport_error"),
+                           ("not_loaded", "not_loaded"), ("dimension_changed", "ungrounded_target")):
             with self.subTest(case=case):
-                api, world, executor = self.make_executor()
-                if case == "expired":
-                    for entry in world["blocks"]:
-                        entry["source"]["observed_at"] = "2000-01-01T00:00:00+00:00"
-                    for proof in world["observations"].values():
-                        proof["observed_at"] = "2000-01-01T00:00:00+00:00"
+                api, world, executor = self.make_stale_block()
+                observe = api.observe
+                checked = False
+
+                def read_block(name, args=None):
+                    nonlocal checked
+                    if name == "get_block":
+                        checked = True
+                        if case == "not_loaded":
+                            raise MinecraftError("not_loaded")
+                        return {"pos": [3, 64, 0] if case == "wrong_pos" else api.wood_pos,
+                                "name": "air" if case == "changed" else "oak_log"}
+                    result = observe(name, args)
+                    if name == "status" and checked and case == "dimension_changed":
+                        result["dimension"] = "the_nether"
+                    return result
+
+                with patch.object(api, "observe", side_effect=read_block):
+                    result = executor.execute(decision("dig", pos=api.wood_pos), world)
+                self.assertTrue(checked)
+                self.assertEqual(result["status"], "failed")
+                self.assertEqual(result["error"]["code"], code)
+                self.assertEqual(api.actions, [])
+                self.assertFalse(executor.has_pending)
+
+    def test_dig_rejects_invalid_evidence_without_rechecking(self):
+        for case in ("future", "cross_dimension", "forged", "summary_only", "invalidated"):
+            with self.subTest(case=case):
+                api, world, executor = self.make_stale_block()
+                block = world["blocks"][0]
+                if case == "future":
+                    source = block["source"]
+                    stamp = (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat()
+                    source["observed_at"] = stamp
+                    world["observations"][source["observation_id"]]["observed_at"] = stamp
                 elif case == "cross_dimension":
-                    for entry in world["blocks"]:
-                        entry["source"]["dimension"] = "nether"
+                    source = block["source"]
+                    source["dimension"] = "nether"
+                    world["observations"][source["observation_id"]]["dimension"] = "nether"
                 elif case == "forged":
-                    world["blocks"][0]["pos"] = [999, 64, 0]
-                    api.wood_pos = [999, 64, 0]
-                else:
+                    block["pos"] = [3, 64, 0]
+                    api.wood_pos = [3, 64, 0]
+                elif case == "summary_only":
                     world.pop("observations")
-                result = executor.execute(decision("dig", pos=api.wood_pos, collect=True), world)
+                else:
+                    block["invalidated"] = "consumed"
+                with patch.object(api, "observe", wraps=api.observe) as observed:
+                    result = executor.execute(decision("dig", pos=api.wood_pos, collect=True), world)
                 self.assertEqual(result["error"]["code"], "ungrounded_target")
+                self.assertNotIn("get_block", [call.args[0] for call in observed.call_args_list])
                 self.assertEqual(api.actions, [])
 
     def test_successful_dig_checks_inventory_and_invalidates_consumed_target(self):
