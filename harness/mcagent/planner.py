@@ -380,7 +380,10 @@ class OpenAIPlanner:
     def _decide_once(self, observation):
         # Thinking models spend most of the budget inside reasoning_content, so
         # the token ceiling has to be generous or `content` comes back empty.
-        max_tokens = 16384 if self.enable_thinking else 800
+        # Reasoning models spend most of a small budget on hidden thinking and
+        # return an empty content, which reads as an invalid response.  Keep a
+        # generous ceiling for both modes.
+        max_tokens = 16384 if self.enable_thinking else 4096
         payload = {
             "model": self.model, "temperature": 0.1, "max_tokens": max_tokens,
             "messages": self.build_messages(observation),
