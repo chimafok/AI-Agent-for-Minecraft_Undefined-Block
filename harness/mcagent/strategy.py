@@ -808,7 +808,7 @@ def _neighbor_block(world, offset):
     return _block_at(world, [float(v) for v in target])
 
 
-def engagement_target(world, max_distance=24, min_health=16):
+def engagement_target(world, max_distance=24, min_health=10):
     """The mob worth starting a fight with, given gear and numbers.
 
     Without an iron kit the answer is always None: running is cheaper than any
@@ -2380,11 +2380,17 @@ def decide(world, *, goal=None, goal_item=None):
         urgent = survival_decision(world)
         if urgent is not None:
             return urgent
+        # Distant mobs are not a reason to stand still: only something inside
+        # its own threat range changes the plan.
         threat = threats(world)
         if threat:
             closest = threat[0]
-            return {"reason": f"keep distance from the {closest['name']}",
-                    "action": "wait", "args": {"seconds": 1}}
+            distance = closest.get("dist")
+            ranges = threat_range(world)
+            trigger = ranges.get(closest.get("class"), FLEE_TRIGGER_RADIUS)
+            if isinstance(distance, (int, float)) and distance <= trigger:
+                return {"reason": f"watch the {closest['name']} at {distance:.0f}m",
+                        "action": "wait", "args": {"seconds": 1}}
         return {"reason": "area clear; hold position",
                 "action": "wait", "args": {"seconds": 2}}
     if status.get("ready") is False:
