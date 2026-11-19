@@ -450,6 +450,9 @@ class ActionManager:
                         "attempts": 0, "verified": False}
         if context.get("uncertainty"):
             verification["uncertainty"] = deepcopy(context["uncertainty"])
+        server_move_timeout = context.get("server_move_timeout")
+        if server_move_timeout:
+            verification["server_move_timeout"] = deepcopy(server_move_timeout)
         interruption = context.get("interruption")
         if interruption and interruption["code"] == "dead":
             return self._outcome("failed", result=context["result"], error=interruption, verification=verification)
@@ -471,6 +474,8 @@ class ActionManager:
                     verification["error"] = {"code": "dimension_changed"}
                 elif status.get("busy"):
                     verification["error"] = {"code": "busy"}
+                elif server_move_timeout and ("busy" not in status or not valid_position(status.get("pos"))):
+                    verification["error"] = {"code": "missing_movement_status"}
                 elif self._matches(world, context, verification):
                     verification.update(verified=True, resolved_after_uncertainty=context["uncertain"])
                     return self._outcome("success", result=context["result"], verification=verification)
@@ -481,6 +486,12 @@ class ActionManager:
             if attempt + 1 < self.attempts and self.clock() + self.interval < until:
                 self.sleep(self.interval)
         code = verification.get("error", {}).get("code", "verification_timeout")
+        if server_move_timeout and code == "postcondition_failed":
+            error = deepcopy(server_move_timeout)
+            error["details"].update({key: verification[key] for key in
+                                     ("distance", "required_distance", "actual_pos", "target_pos")
+                                     if key in verification})
+            return self._outcome("failed", error=error, verification=verification)
         if interruption and code == "postcondition_failed":
             return self._outcome("failed", result=context["result"], error=interruption, verification=verification)
         # 响应丢失、验证请求失败或角色未恢复时，仍不能断言动作没有发生。
@@ -538,7 +549,7 @@ class ActionManager:
             check_status(world["status"])
             self._observe(world, "inventory")
             spec, target = self._prepare(world, name, args)
-            context = {"decision": {**deepcopy(decision), "args": args}, "spec": spec,
+            context = {"decision": deepcopy(decision), "spec": spec,
                        "before": deepcopy(world["inventory"]["counts"]), "target": target,
                        "dimension": world["status"].get("dimension"), "result": None, "uncertain": False}
             if deadline is not None and self.clock() >= deadline:
@@ -562,6 +573,10 @@ class ActionManager:
                 http_status = exc.details.get("http_status", 0)
                 if exc.code == "interrupted" and exc.details.get("cause"):
                     context["interruption"] = self._error(exc)
+                elif exc.code == "timeout" and name == "move_to" and spec["kind"] == "position" and http_status == 200:
+                    # The server returned a pathfinder result. Check that the action slot is idle
+                    # and compare the actual position before accepting the route as finished.
+                    context["server_move_timeout"] = self._error(exc)
                 elif (exc.code in {"timeout", "interrupted"}
                         or (name == "window/act" and exc.details.get("done"))
                         or (isinstance(http_status, int) and http_status >= 500)):

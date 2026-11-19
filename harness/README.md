@@ -21,7 +21,7 @@ python -B -m mcagent.runner --offline-demo --goal-advancement minecraft:story/mi
 
 当前区块找不到所需材料时，先做逐级扩大的方块查询，再用官方 `move_to` 向尚未到访的相邻区块探索。角色到达后重新查询方块和实体。所有候选方向都走不通时，轨迹记录 `plan_blocked`。
 
-直达矿点的移动失败后，附近同一矿脉共用失败记录。矿脉在较近的下一层时，`open_ore_access` 会查询侧下方的支撑和头顶空间，用 `dig` 清出阶梯，再用 `move_to` 下一级。找不到可用落脚点时换矿脉或探索相邻区块。采集时优先拾取实际观察到的目标掉落物。
+直达矿点的移动请求上限为 15 秒。服务端回报寻路超时后，待角色空闲且位置达到验证条件时完成动作，仍未到达则记录路线失败并继续规划。附近同一矿脉共用失败记录。矿脉在近处且高度差不超过 16 格时，`open_ore_access` 会查询侧下方的支撑和头顶空间，用 `dig` 清出阶梯，再用 `move_to` 下一级。各区块独立执行矿石专项搜索，找不到可用落脚点时换矿脉或探索相邻区块。采集时优先拾取实际观察到的目标掉落物。
 
 `--max-seconds` 覆盖进服、动作和恢复。日志默认写到 `test/trajectory.jsonl`。每步的 `planning.skill`、`decision`、`execution` 与 `error` 用于定位问题。`play-bot.ps1`、`run_llm.py`、`prep_stone.py` 和 `iron_agent.py` 都调用同一个 Runner。
 

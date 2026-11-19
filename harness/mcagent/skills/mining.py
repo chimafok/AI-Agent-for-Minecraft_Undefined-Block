@@ -7,7 +7,9 @@ from ..task_graph import TOOL_FOR_BLOCK, has_tool
 
 ORE_MATERIALS = {"raw_iron", "raw_gold", "coal", "diamond", "redstone", "lapis", "emerald"}
 VEIN_RADIUS = 3
-ROUTE_ERRORS = {"stalled", "path_not_found", "postcondition_failed", "out_of_reach", "out_of_range"}
+ORE_APPROACH_TIMEOUT_MS = 15000
+MAX_DESCENT = 16
+ROUTE_ERRORS = {"stalled", "timeout", "path_not_found", "postcondition_failed", "out_of_reach", "out_of_range"}
 OPEN = {"air", "cave_air"}
 TERRAIN = {"stone", "deepslate", "andesite", "granite", "diorite", "tuff",
            "dirt", "grass_block", "cobblestone", "cobbled_deepslate"}
@@ -32,7 +34,7 @@ def descent_step(feet, ore, blocks, counts, allowed):
     """Inspect support and clearance, then clear one block or move down one level."""
     x, y, z = feet
     ox, oy, oz = ore
-    if not 2 <= y - oy <= 12 or dist((x, z), (ox, oz)) > 8:
+    if not 2 <= y - oy <= MAX_DESCENT or dist((x, z), (ox, oz)) > 8:
         return None
     sides = sorted(SIDES, key=lambda side: dist((x + side[0], z + side[1]), (ox, oz)))
     for dx, dz in sides:

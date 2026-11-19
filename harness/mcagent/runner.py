@@ -56,7 +56,7 @@ OBSERVE_BLOCK_LIMIT = 80
 # server had already applied the craft, so the run retried finished work.
 API_TIMEOUT_SECONDS = 150
 LOG_TYPES = {"trace": 1}
-TARGET_FAILURES = {"postcondition_failed", "path_not_found", "stalled", "out_of_reach",
+TARGET_FAILURES = {"postcondition_failed", "path_not_found", "stalled", "timeout", "out_of_reach",
                    "out_of_range", "no_such_entity", "nothing_to_dig", "undiggable", "dig_unconfirmed",
                    "interrupted",
                    "protected_region"}
@@ -477,6 +477,18 @@ class Runner:
         pos = status.get("pos")
         return (status.get("dimension"), tuple(map(floor, pos))) if valid_position(pos) else None
 
+    def _remember_action_failure(self, decision, error, status):
+        dimension = status.get("dimension")
+        if (decision["action"] == "move_to" and "arrive_within" in decision["args"]
+                and error["code"] in TARGET_FAILURES and (origin := self._route_origin(status))):
+            self._failed_skill_routes.setdefault(origin, set()).add(spatial_attempt(decision))
+        if table := failed_crafting_table(decision, error):
+            self._failed_crafting_tables.setdefault(dimension, set()).add(table)
+        if failed := failed_ore_route(decision, error):
+            item, pos = failed
+            veins = self._failed_ore_routes.setdefault(dimension, {})
+            veins.setdefault(item, set()).add(pos)
+
     def _recover(self, error, decision, step, deadline, *, known_failure=False, retry_until_deadline=False):
         now = self.clock()
         plan = self.recovery.handle(error, decision=decision, now=now, remaining_seconds=deadline - now,
@@ -596,6 +608,8 @@ class Runner:
                     if execution["status"] == "success":
                         self.recovery.resolved(decision)
                         self._record_effect(decision, execution, self._next_step - 1)
+                    elif execution["status"] == "failed":
+                        self._remember_action_failure(decision, execution["error"], world["status"])
                     status = world["status"]
                 self.record({"type": "session_wait", "why": reason, "attempt": attempt,
                              "remaining_seconds": max(0, until - self.clock()), "result": {
@@ -738,8 +752,13 @@ class Runner:
                     if self._goal_complete(step, deadline, refresh=True):
                         return "complete"
                 else:
-                    self.consecutive_failures += 1
-                    stop = self._recover(execution["error"], decision, step, deadline)
+                    error = execution["error"]
+                    known_failure = execution["status"] == "failed"
+                    if known_failure:
+                        self._remember_action_failure(decision, error, self.world["status"])
+                    if not (self.keep_connected and known_failure and error["code"] in REPLANNABLE_ACTION_ERRORS):
+                        self.consecutive_failures += 1
+                    stop = self._recover(error, decision, step, deadline, known_failure=known_failure)
                     if stop:
                         return stop
                 continue
@@ -812,15 +831,7 @@ class Runner:
             if name == "move_to" and "arrive_within" in args:
                 route_origin = self._route_origin(snapshot["world"]["status"])
             if error and execution["status"] == "failed":
-                dimension = snapshot["world"]["status"].get("dimension")
-                if route_origin and error["code"] in TARGET_FAILURES:
-                    self._failed_skill_routes.setdefault(route_origin, set()).add(spatial_attempt(decision))
-                if table := failed_crafting_table(decision, error):
-                    self._failed_crafting_tables.setdefault(dimension, set()).add(table)
-                if failed := failed_ore_route(decision, error):
-                    item, pos = failed
-                    veins = self._failed_ore_routes.setdefault(dimension, {})
-                    veins.setdefault(item, set()).add(pos)
+                self._remember_action_failure(decision, error, snapshot["world"]["status"])
             if execution["status"] == "success":
                 self.consecutive_failures = 0
                 self.recovery.resolved(decision)

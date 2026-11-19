@@ -13,17 +13,24 @@ from test_curriculum import snapshot
 class BuriedOre(FakeAPI):
     ore = (2, 65, 0)
 
-    def __init__(self):
+    def __init__(self, route_error="stalled", busy_reads=0):
         super().__init__()
         self.items["stone_pickaxe"] = 1
         self.pos = [0.5, 70, 0.5]
         self.terrain = {self.ore: "iron_ore", (1, 67, 0): "stone",
                         (1, 68, 0): "stone", (1, 69, 0): "stone", (2, 66, 0): "stone"}
         self.writes = []
+        self.route_error = route_error
+        self.busy_after_error = busy_reads
+        self.busy_reads = 0
 
     def observe(self, name, args=None):
         if name == "status":
-            return {**super().observe(name, args), "pos": self.pos, "on_ground": True}
+            status = {**super().observe(name, args), "pos": self.pos, "on_ground": True}
+            if self.busy_reads:
+                status["busy"] = "move_to"
+                self.busy_reads -= 1
+            return status
         if name == "find_blocks":
             types = (args or {}).get("types", self.terrain.values())
             return {"blocks": [{"name": block, "pos": list(pos)} for pos, block in self.terrain.items()
@@ -38,7 +45,9 @@ class BuriedOre(FakeAPI):
         if name == "move_to":
             if pos == self.ore:
                 self.pos = [0.5, 69, 0.5]
-                raise MinecraftError("stalled", "The direct ore route stopped above the vein", {"pos": self.pos})
+                self.busy_reads = self.busy_after_error
+                raise MinecraftError(self.route_error, "The direct ore route stopped above the vein",
+                                     {"pos": self.pos, "http_status": 200})
             if (pos[0], pos[1] - 1, pos[2]) not in self.terrain or pos in self.terrain:
                 raise AssertionError(f"Unusable landing {pos}")
             self.pos = [pos[0] + 0.5, pos[1], pos[2] + 0.5]
@@ -53,8 +62,7 @@ class BuriedOre(FakeAPI):
 
 
 class MiningAccessTest(TestCase):
-    def test_stalled_ore_route_clears_a_supported_step_then_mines(self):
-        api = BuriedOre()
+    def run_mine(self, api):
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory) / "mine.jsonl"
             runner = Runner(api, CurriculumPlanner(goal_item="raw_iron"), goal_item="raw_iron",
@@ -63,7 +71,7 @@ class MiningAccessTest(TestCase):
             rows = [json.loads(line) for line in log.read_text("utf-8").splitlines()]
         self.assertEqual(outcome, "complete", [(row.get("decision"), row.get("error")) for row in rows])
         self.assertEqual(api.writes, [
-            ("move_to", {"pos": list(api.ore), "range": 1}),
+            ("move_to", {"pos": list(api.ore), "range": 1, "timeout": 15000}),
             ("dig", {"pos": [1, 69, 0], "collect": False}),
             ("dig", {"pos": [1, 68, 0], "collect": False}),
             ("move_to", {"pos": [1, 68, 0], "range": 0.5}),
@@ -73,14 +81,56 @@ class MiningAccessTest(TestCase):
         verified = [row["execution"]["verification"] for row in rows if row["type"] == "trace"]
         self.assertEqual(sum(v.get("kind") == "block_cleared" and v["verified"] for v in verified), 2)
         self.assertEqual(api.items["raw_iron"], 1)
+        self.assertFalse(runner.executor.has_pending)
+        return rows
+
+    def test_stalled_ore_route_clears_a_supported_step_then_mines(self):
+        self.run_mine(BuriedOre())
+
+    def test_server_timeout_with_idle_actor_replans_immediately(self):
+        rows = self.run_mine(BuriedOre(route_error="timeout"))
+        first = rows[0]["execution"]
+        self.assertEqual(first["status"], "failed")
+        self.assertEqual(first["error"]["code"], "timeout")
+        self.assertGreater(first["error"]["details"]["distance"], 3)
+        self.assertFalse(any(row["type"] == "reconciliation" for row in rows))
+
+    def test_timeout_stays_pending_while_busy_then_replans_when_idle(self):
+        rows = self.run_mine(BuriedOre(route_error="timeout", busy_reads=4))
+        self.assertEqual(rows[0]["execution"]["status"], "unknown")
+        result = next(row for row in rows if row["type"] == "reconciliation")
+        self.assertEqual(result["execution"]["status"], "failed")
+        self.assertEqual(result["error"]["code"], "timeout")
+        self.assertEqual(result["decision"]["args"]["arrive_within"], 3)
 
     def test_adjacent_ores_share_a_failed_route_and_trigger_exploration(self):
         obs = snapshot([0.5, 70, 0.5], counts={"stone_pickaxe": 1},
                        blocks=[("iron_ore", [0, 47, 0]), ("iron_ore", [1, 47, 1])])
         obs["failed_ore_routes"] = {"raw_iron": [[0, 47, 0]]}
+        ore_types = ["iron_ore", "deepslate_iron_ore"]
+        obs["recent"] = [{"action": "find_blocks", "args": {"types": ore_types, "radius": radius},
+                          "survey_chunk": [0, 0]} for radius in (24, 48, 64)]
         action = CurriculumPlanner(goal_item="raw_iron").decide(obs)
         self.assertEqual(action["reason"], "scout raw_iron")
         self.assertTrue(action["args"]["scout"])
+
+    def test_failed_route_does_not_skip_the_search_in_the_next_chunk(self):
+        obs = snapshot([16.5, 70, 0.5], counts={"stone_pickaxe": 1}, blocks=[])
+        obs["failed_ore_routes"] = {"raw_iron": [[0, 47, 0]]}
+        ore_types = ["iron_ore", "deepslate_iron_ore"]
+        obs["recent"] = [{"action": "find_blocks", "args": {"types": ore_types, "radius": radius},
+                          "survey_chunk": [0, 0]} for radius in (24, 48, 64)]
+        action = CurriculumPlanner(goal_item="raw_iron").decide(obs)
+        self.assertEqual(action["action"], "find_blocks")
+        self.assertEqual(action["args"]["radius"], 24)
+
+    def test_fourteen_block_descent_starts_by_inspecting_the_first_landing(self):
+        obs = snapshot([0.5, 72, 0.5], counts={"stone_pickaxe": 1},
+                       blocks=[("iron_ore", [0, 58, 0])])
+        obs["failed_ore_routes"] = {"raw_iron": [[0, 58, 0]]}
+        action = CurriculumPlanner(goal_item="raw_iron").decide(obs)
+        self.assertEqual(action, {"reason": "open_ore_access raw_iron", "action": "get_block",
+                                  "args": {"pos": [1, 70, 0]}})
 
     def test_pickup_has_priority_after_a_dig_without_inventory_gain(self):
         obs = snapshot([0.5, 64, 0.5], counts={"stone_pickaxe": 1},

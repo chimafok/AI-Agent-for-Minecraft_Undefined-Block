@@ -10,7 +10,7 @@ from .api import valid_position
 from .exploration import rank_targets
 from .recovery import spatial_attempt
 from .skills.memory import SkillMemory
-from .skills.mining import ORE_MATERIALS, descent_step, failed_ore_route, in_blocked_vein
+from .skills.mining import ORE_APPROACH_TIMEOUT_MS, ORE_MATERIALS, descent_step, failed_ore_route, in_blocked_vein
 from .skills.navigation import chunk_at, scout_destinations
 from .skills.smelting import smelt
 from .skills.workstations import WORKSTATION_REACH, failed_crafting_table, placement, stations, within_reach
@@ -44,7 +44,7 @@ FURNACE = "furnace"
 RESOURCES = {**task_graph.GATHER_BLOCKS, "cobblestone": ("stone", "cobblestone")}
 SEARCH_RADII = (24, 48, 64)
 RESOURCE_REACH = 3
-ROUTE_FAILURES = {"path_not_found", "stalled", "postcondition_failed", "out_of_reach",
+ROUTE_FAILURES = {"path_not_found", "stalled", "timeout", "postcondition_failed", "out_of_reach",
                   "out_of_range", "no_such_entity", "nothing_to_dig", "dig_unconfirmed",
                   "undiggable", "protected_region", "invalid_target", "interrupted", "target_attempt_exhausted"}
 PLACEMENT_FAILURES = {"no_support", "occupied", "blocked_by_self", "place_failed", "ungrounded_target"}
@@ -209,8 +209,10 @@ class SkillLibrary:
                 blocked_ores.append(target["pos"])
                 continue
             else:
-                step = SkillStep("approach_resource", item, "move_to",
-                                 {"pos": target["pos"], "range": 1, "arrive_within": RESOURCE_REACH})
+                args = {"pos": target["pos"], "range": 1, "arrive_within": RESOURCE_REACH}
+                if item in ORE_MATERIALS:
+                    args["timeout"] = ORE_APPROACH_TIMEOUT_MS
+                step = SkillStep("approach_resource", item, "move_to", args)
                 choices = approaches
             if self.allowed(step):
                 choices.append(step)
@@ -220,8 +222,6 @@ class SkillLibrary:
             return [step]
         if approaches:
             return approaches[:6]
-        if failed and (scouting := self.scout(item)):
-            return scouting
         attempted = {row["args"].get("radius") for row in self.recent if row.get("action") == "find_blocks"
                      and row["args"].get("types") == list(types)
                      and tuple(row.get("survey_chunk") or self.survey_chunk or ()) == (self.survey_chunk or ())}
