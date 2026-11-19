@@ -1186,7 +1186,8 @@ STATION_ABANDON = 18       # the goal is this far away -> the station is strande
 
 # Materials that are cheap to gather now and painful to fetch mid-mission.
 SURPLUS_TARGETS = {
-    "log": 8,              # handles, sticks, benches, torches, chests
+    "log": 6,              # a table, a pickaxe and sticks; 8 made the bot
+                           # chop trees while standing in a mine
     "cobblestone": 24,     # furnaces, tools, spares
     "coal": 8,             # smelting fuel and torches
 }
@@ -1377,6 +1378,14 @@ _STACK_PRIORITY = ("dirt", "gravel", "sand", "cobblestone", "cobbled_deepslate",
                    "andesite", "diorite", "granite", "netherrack")
 _STACK_NEVER = {"oak_sapling", "birch_sapling", "spruce_sapling", "wheat_seeds"}
 
+# Diggable ground blocks in order of acquisition cost (soft first, stone next);
+# none of them compete with the mainline crafting chain.
+_STACK_DIG_PREFERENCE = (
+    "dirt", "grass_block", "coarse_dirt", "podzol", "sand", "red_sand",
+    "gravel", "clay", "cobblestone", "stone", "cobbled_deepslate",
+    "deepslate", "andesite", "diorite", "granite", "netherrack",
+)
+
 
 def _placeable_blocks(counts):
     """Count blocks that can be placed, excluding tools, food and seeds."""
@@ -1398,23 +1407,15 @@ def _placeable_blocks(counts):
 
 
 def _stack_material(counts):
-    # Spare blocks first: dirt, stone and cobble are worthless compared with
-    # logs, which the crafting chain still needs.
+    # Only known ground blocks are steps: an egg cannot be stood on.  Spare
+    # dirt and stone come first; logs are mainline material and never used.
     for name in _STACK_PRIORITY:
         if counts.get(name, 0) > 0:
             return name
-    for name, amount in counts.items():
-        if amount <= 0 or name in _STACK_NEVER:
-            continue
-        if name.endswith(("_planks", "_log", "_wood")):
-            continue
-        if name in {"stick", "coal", "charcoal", "raw_iron", "raw_gold"}:
-            continue
-        return name
-    for name, amount in counts.items():
-        if amount > 0 and name.endswith(("_planks", "_log", "_wood")):
+    for name in _STACK_DIG_PREFERENCE:
+        if counts.get(name, 0) > 0:
             return name
-    return "dirt"
+    return "dirt"   # nothing usable in hand: dig ground
 
 
 AIR_BLOCKS = {"air", "cave_air", "void_air"}
