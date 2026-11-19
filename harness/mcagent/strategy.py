@@ -83,7 +83,7 @@ for _part in (_os.environ.get("MC_AGENT_ZONE") or "").split(","):
 
 # MC_AGENT_MODEL_JUDGE=1 hands every routine judgement to the model planner;
 # the deterministic rules stay as the fast path when it is off (tests, offline).
-_MODEL_JUDGE = _os.environ.get("MC_AGENT_MODEL_JUDGE", "0").strip() in {"1", "true", "yes"}
+_MODEL_JUDGE = _os.environ.get("MC_AGENT_MODEL_JUDGE", "1").strip() in {"1", "true", "yes"}
 
 
 def in_zone(pos):
