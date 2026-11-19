@@ -426,7 +426,13 @@ class Runner:
             "busy", "not_ready", "not_connected", "not_loaded", "safety_unavailable", "transport_error"}
         if not resumable:
             cause = (self._last_stop_error or reason) if reason == "recovery_exhausted" else reason
-            return self._end_session("pending_action_unresolved" if self.executor.has_pending else reason, cause)
+            if self.executor.has_pending:
+                # An unconfirmed action is dropped and the run continues: a
+                # single ambiguous placement must not end the session.
+                self.executor.drop_pending()
+                self.record({"type": "pending_dropped", "cause": cause})
+                return None
+            return self._end_session(reason, cause)
         until = min(deadline, quiet_since + self.session_wait_seconds)
         self.record({"type": "session_paused", "why": reason, "connected_policy": "bounded_recovery",
                      "pending_action": self.executor.has_pending,

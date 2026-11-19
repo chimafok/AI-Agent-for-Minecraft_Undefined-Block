@@ -303,6 +303,16 @@ class Executor:
         outcome["action_sent"] = sent
         return outcome
 
+    def drop_pending(self):
+        """Give up on an unconfirmed action instead of parking the whole run.
+
+        An action whose result cannot be verified is treated as failed: the
+        bot re-observes and tries the next step.  Parking here is what made the
+        agent quit after a single uncertain placement.
+        """
+        self.context.pending = None
+        return True
+
     def complete_survival_recovery(self, world, *, quiet_since, life_sync=False):
         if self.has_pending:
             raise MinecraftError("survival_recovered_pending", "原动作仍未确认，不能恢复普通任务")
