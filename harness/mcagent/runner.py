@@ -211,6 +211,10 @@ class Runner:
         # model for the next decision.  The next step consumes it instead of
         # paying the model round-trip again.
         self._prefetch = None
+        # Parallel resource probe: while the action/model runs, look up where the
+        # goal's missing materials actually are.
+        self._resource_probe = None
+        self._resource_hint = None
         # Steps queued by a multi-step plan, executed without another model call.
         self._step_queue = []
         self.keep_connected, self.session_poll_seconds = keep_connected, session_poll_seconds
@@ -292,6 +296,7 @@ class Runner:
                               block_types=self.block_types,
                               include_events=self._running or step % 3 == 1,
                               include_advancements=step % 5 == 1)
+        self._collect_resource_probe()
         if self.live:
             show_progress("observe_done", step=step,
                           seconds=round(self.clock() - _t_obs, 1))
@@ -324,6 +329,7 @@ class Runner:
             # but member A's contract says the planner snapshot has no
             # "observations" key -- so carry it under another name inside world.
             "world": _planner_world(world, self.goal_item),
+            "resource_hint": self._resource_hint,
             "recent": self.recent[-20:], "known_positions": [list(p) for p in sorted(self.known_positions)[-30:]],
         }
 
@@ -790,6 +796,64 @@ class Runner:
         except Exception:
             self._prefetch = None
 
+    RESOURCE_LOOKUP = {
+        "iron_ingot": (("iron_ore", "deepslate_iron_ore"),),
+        "iron_pickaxe": (("iron_ore", "deepslate_iron_ore"),),
+        "diamond": (("diamond_ore", "deepslate_diamond_ore"),
+                    ("iron_ore", "deepslate_iron_ore")),
+        "diamond_pickaxe": (("diamond_ore", "deepslate_diamond_ore"),
+                            ("iron_ore", "deepslate_iron_ore")),
+        "stone_pickaxe": (("stone", "cobblestone"),),
+        "wooden_pickaxe": (("oak_log", "birch_log", "spruce_log"),),
+    }
+
+    def _start_resource_probe(self):
+        """Find where the goal's missing materials are, in parallel."""
+        if not _PREFETCH_ENABLED or self._resource_probe is not None:
+            return
+        families = self.RESOURCE_LOOKUP.get(self.goal_item or "")
+        if not families:
+            return
+        try:
+            import threading as _threading
+            done = _threading.Event()
+            box = {"done": done, "hits": [], "error": None}
+
+            def probe():
+                try:
+                    for types in families:
+                        try:
+                            found = self.api.observe("find_blocks",
+                                                     {"types": list(types),
+                                                      "radius": 48, "limit": 6})
+                        except (MinecraftError, TransportError, ValueError):
+                            continue
+                        for block in (found or {}).get("blocks") or []:
+                            box["hits"].append({"name": block.get("name"),
+                                                "pos": block.get("pos"),
+                                                "distance": block.get("dist")})
+                except BaseException as exc:  # noqa: BLE001
+                    box["error"] = exc
+                finally:
+                    done.set()
+
+            _threading.Thread(target=probe, name="mcagent-resource",
+                              daemon=True).start()
+            self._resource_probe = box
+        except Exception:
+            self._resource_probe = None
+
+    def _collect_resource_probe(self):
+        box = self._resource_probe
+        if not isinstance(box, dict) or not box["done"].is_set():
+            return
+        self._resource_probe = None
+        hits = box.get("hits") or []
+        if hits:
+            hits.sort(key=lambda h: h.get("distance") or 1e9)
+            self._resource_hint = [{k: h[k] for k in ("name", "pos", "distance")}
+                                   for h in hits[:5]]
+
     def _take_prefetch(self):
         """The prefetched decision if it finished, else None."""
         box = self._prefetch
@@ -1077,6 +1141,7 @@ class Runner:
                     execution = self.executor.execute(decision, self.world, deadline=deadline)
             # Start the next decision now, while the result is being handled.
             self._start_prefetch()
+            self._start_resource_probe()
             if execution["status"] != "success" and self._step_queue:
                 # A queued plan is built on the observation before the failed
                 # step; after a failure the world no longer matches it.
