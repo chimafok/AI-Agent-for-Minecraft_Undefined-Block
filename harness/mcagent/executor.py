@@ -27,11 +27,14 @@ def _free_targets():
 
 _SUPPORTED = {"dig", "craft", "move_to", "place", "equip", "use_item", "window/view"}
 _ADMIN = {"chat", "connect", "disconnect", "stop"}
+# `evidence` is a local grounding proof (a get_block result the planner
+# attached).  It never goes over the wire -- it is stripped just before the
+# action is issued -- but it must be accepted as an argument here.
 _ARGUMENTS = {
     "craft": {"item", "count"},
-    "dig": {"pos", "x", "y", "z", "collect", "timeout"},
-    "move_to": {"pos", "x", "y", "z", "range", "timeout", "entity_id"},
-    "place": {"item", "pos", "x", "y", "z", "timeout"},
+    "dig": {"pos", "x", "y", "z", "collect", "timeout", "evidence"},
+    "move_to": {"pos", "x", "y", "z", "range", "timeout", "entity_id", "evidence"},
+    "place": {"item", "pos", "x", "y", "z", "timeout", "evidence"},
     "equip": {"item", "slot"},
     "use_item": {"item"},
     "window/view": {"target"},
@@ -463,7 +466,10 @@ class Executor:
             return math.dist([math.floor(pos[i]) for i in axes],
                              [math.floor(target[i]) for i in axes]) <= spec["range"]
         if spec["kind"] == "block_placed":
-            pos = spec["pos"] or result.get("pos")
+            # The planner may omit the cell and let the game pick one; the
+            # response then carries where it actually landed.  Prefer that over
+            # a placeholder spec position.
+            pos = result.get("pos") or spec["pos"]
             if not valid_position(pos, block=True):
                 return False
             block = self._observe(world, "get_block", {"pos": list(pos)})
@@ -594,8 +600,11 @@ class Executor:
             if deadline is not None and self.clock() >= deadline:
                 raise MinecraftError("time_budget", "前置检查后时间预算已耗尽")
             try:
-                context["result"] = (self.api.observe(name, args) if name == "window/view"
-                                     else self.api.act(name, args))
+                # Strip the local proof before it reaches the game API.
+                wire_args = {key: value for key, value in args.items()
+                             if key != "evidence"}
+                context["result"] = (self.api.observe(name, wire_args) if name == "window/view"
+                                     else self.api.act(name, wire_args))
                 if not isinstance(context["result"], dict):
                     raise TransportError("动作响应缺少结果对象")
                 if name == "place":

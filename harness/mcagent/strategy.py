@@ -936,28 +936,38 @@ def _candidates(world):
     ``world["blocks"]`` is full.  Falling back to a plain distance ranking keeps
     the strategy working; execution still validates the coordinates.
     """
-    given = (world or {}).get("candidates") or []
-    if given:
-        return given
+    given = list((world or {}).get("candidates") or [])
     origin = _pos(world)
-    if origin is None:
-        return []
     out = []
-    for block in (world or {}).get("blocks") or []:
-        if not isinstance(block, dict):
-            continue
-        pos = block.get("pos")
-        name = block.get("name")
-        if not (isinstance(pos, list) and len(pos) == 3 and isinstance(name, str)):
-            continue
-        # True 3D distance, matching member A's ranking: a Chebyshev metric
-        # understates a target one floor up and lets the bot dig out of reach.
-        distance = _distance([pos[0], pos[1], pos[2]], origin)
-        out.append({"kind": "block", "name": name, "pos": list(pos),
-                    "distance": distance, "score": distance, "risk": 0,
-                    "dig": {"pos": list(pos), "collect": True},
-                    "move_to": {"x": pos[0], "z": pos[2], "range": 2}})
-    out.sort(key=lambda c: c["score"])
+    seen = set()
+    for candidate in given:
+        if isinstance(candidate, dict):
+            if candidate.get("kind") == "block":
+                seen.add((candidate.get("name"), tuple(candidate.get("pos") or [])))
+            out.append(candidate)
+    # Member A's ranking is capped at twenty targets, so a rare block (a lone
+    # tree, an ore vein) can simply be absent from it.  Merge the observed
+    # blocks in rather than letting a truncated view hide them.
+    if origin is not None:
+        for block in (world or {}).get("blocks") or []:
+            if not isinstance(block, dict):
+                continue
+            pos = block.get("pos")
+            name = block.get("name")
+            if not (isinstance(pos, list) and len(pos) == 3 and isinstance(name, str)):
+                continue
+            key = (name, tuple(pos))
+            if key in seen:
+                continue
+            seen.add(key)
+            # True 3D distance, matching member A's ranking: a Chebyshev metric
+            # understates a target one floor up and lets the bot dig out of reach.
+            distance = _distance([pos[0], pos[1], pos[2]], origin)
+            out.append({"kind": "block", "name": name, "pos": list(pos),
+                        "distance": distance, "score": distance, "risk": 0,
+                        "dig": {"pos": list(pos), "collect": True},
+                        "move_to": {"x": pos[0], "z": pos[2], "range": 2}})
+    out.sort(key=lambda c: c.get("score", c.get("distance", 1e9)))
     return out
 
 

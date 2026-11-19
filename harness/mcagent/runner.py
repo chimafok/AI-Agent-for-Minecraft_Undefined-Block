@@ -139,7 +139,7 @@ def wait_for_session_ready(api, *, timeout_seconds, keep_connected=False, on_sta
                          {"attempts": attempts, "cause": last_error})
 
 class Runner:
-    def __init__(self, api, planner, *, goal=DEFAULT_GOAL,
+    def __init__(self, api, planner, *, pretty=False, goal=DEFAULT_GOAL,
                  goal_item="crafting_table", max_steps=60, max_seconds=900,
                  log_file=DEFAULT_LOG_FILE, sleep=time.sleep, live=False,
                  clock=time.monotonic, executor=None, max_failures=8,
@@ -164,6 +164,10 @@ class Runner:
         self.errors, self.advancements = Counter(), []
         self.consecutive_failures = 0
         self.live = live
+        self.watch = None
+        if pretty:
+            from .watch import WatchPrinter
+            self.watch = WatchPrinter()
         self.world = None
         self.clock, self.max_failures = clock, max_failures
         self.executor = executor or Executor(api, sleep=sleep, clock=clock)
@@ -272,6 +276,11 @@ class Runner:
             self.advancements = world["advancements"]
         world["advancements"] = self.advancements[-60:]
         self._carry_block_searches(previous, world)
+        # A single find_blocks query shares one limit across every type, so
+        # common stone crowds rare wood out of the window entirely -- the
+        # strategy then never sees the trees standing 30 blocks away.  Ask for
+        # the sparse families separately.
+        self._top_up_sparse_blocks(world)
         world["candidates"] = rank_targets(world)
         # 原始观察账本留给执行器验证，模型继续接收约定的精简结构。
         self.world = world
@@ -286,6 +295,35 @@ class Runner:
             "world": _planner_world(world),
             "recent": self.recent[-20:], "known_positions": [list(p) for p in sorted(self.known_positions)[-30:]],
         }
+
+    # Blocks that are common enough to fill a shared result limit must not be
+    # allowed to hide the ones the plan actually needs.
+    SPARSE_FAMILIES = {
+        "log": tuple(LOGS),
+        "ore": ("coal_ore", "deepslate_coal_ore", "iron_ore",
+                "deepslate_iron_ore", "copper_ore", "deepslate_copper_ore",
+                "gold_ore", "deepslate_gold_ore", "redstone_ore",
+                "deepslate_redstone_ore", "diamond_ore",
+                "deepslate_diamond_ore", "lapis_ore", "deepslate_lapis_ore"),
+    }
+
+    def _top_up_sparse_blocks(self, world):
+        if not self.block_types:
+            return
+        missing = {block.get("name") for block in world.get("blocks") or []}
+        for family, types in self.SPARSE_FAMILIES.items():
+            if any(name in missing for name in types):
+                continue
+            try:
+                found = self._call("find_blocks", {"types": list(types),
+                                                   "radius": OBSERVE_RADIUS,
+                                                   "limit": 8})
+            except (MinecraftError, TransportError, ValueError):
+                continue
+            for block in (found or {}).get("blocks") or []:
+                # Keep the world snapshot a plain list of observed blocks, as
+                # the A contract requires -- no extra bookkeeping keys.
+                world.setdefault("blocks", []).append(block)
 
     def _call(self, name, args):
         if name == "wait":
@@ -758,6 +796,11 @@ class Runner:
                 if stop:
                     return stop
                 continue
+            if self.watch is not None:
+                self.watch.planning(step)
+                self.watch.decision(
+                    step, decision,
+                    source=(getattr(self.planner, "last_info", {}) or {}).get("source"))
             if self.live:
                 # Enrich the decision line so an idle-looking step can be told
                 # apart from a missing-information step at a glance.
@@ -801,6 +844,8 @@ class Runner:
             elif not (self.keep_connected and execution["status"] == "failed" and error
                       and error["code"] in REPLANNABLE_ACTION_ERRORS):
                 self.consecutive_failures += 1
+            if self.watch is not None:
+                self.watch.action(step, execution, result=result, error=error)
             row = {"type": "trace", "step": step, "goal": self.goal,
                    "observation": snapshot, "decision": decision,
                    "result": result, "error": error, "execution": execution}
@@ -907,6 +952,8 @@ def main(argv=None):
     parser.add_argument("--max-seconds", type=int, default=900)
     parser.add_argument("--ready-timeout", type=int, default=45,
                         help="Seconds to wait for the bot to join the survival server")
+    parser.add_argument("--pretty", action="store_true",
+                        help="人类可读实时显示：只打印 B 的策略与 C 的行动")
     parser.add_argument("--live", action="store_true",
                         help="Print join status, decisions before actions, and action results")
     parser.add_argument("--stop-on-incomplete", action="store_true",
@@ -997,7 +1044,7 @@ def main(argv=None):
         except (MinecraftError, TransportError):
             initial_seq = 0
     try:
-        runner = Runner(api, planner, goal=opts.goal, goal_item=opts.goal_item,
+        runner = Runner(api, planner, pretty=opts.pretty, goal=opts.goal, goal_item=opts.goal_item,
                         initial_events_seq=initial_seq,
                         max_steps=opts.max_steps, max_seconds=opts.max_seconds,
                         log_file=opts.log, live=opts.live, goal_count=opts.goal_count,

@@ -204,9 +204,15 @@ class StrategyPlanner:
         except (RuntimeError, OSError, ValueError):
             return decision
         name = result.get("name") if isinstance(result, dict) else None
-        if isinstance(name, str) and name and name not in {"air", "cave_air", "void_air"}:
-            args["evidence"] = {"endpoint": "get_block", "name": name,
-                                "pos": cell}
+        if not isinstance(name, str) or not name:
+            return decision
+        is_air = name in {"air", "cave_air", "void_air"}
+        # Walking to a cell is legal even when it is empty -- that is how the
+        # bot picks up a drop sitting where the block used to be.  Digging air
+        # is not, so only move_to gets the air proof.
+        if is_air and decision.get("action") != "move_to":
+            return decision
+        args["evidence"] = {"endpoint": "get_block", "name": name, "pos": cell}
         return decision
 
 
