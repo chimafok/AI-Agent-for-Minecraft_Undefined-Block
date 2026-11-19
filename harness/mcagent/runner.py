@@ -160,6 +160,13 @@ class Runner:
         self.max_steps, self.max_seconds = max_steps, max_seconds
         self.sleep, self.log_file = sleep, Path(log_file)
         self.recent, self.known_positions = [], set()
+        # Signatures of actions abandoned while unconfirmed.  They must not be
+        # re-issued until the world has been observed again.
+        self._dropped_actions = {}  # signature -> step
+        self._last_decision = None
+        # Set when an unconfirmed action is abandoned: the next loop iteration
+        # observes first instead of immediately re-deciding the same call.
+        self._skip_after_drop = False
         self.events_seq = 0
         self.errors, self.advancements = Counter(), []
         self.consecutive_failures = 0
@@ -431,7 +438,10 @@ class Runner:
                 # single ambiguous placement must not end the session.  The
                 # caller treats anything other than "resume" as a stop, so this
                 # has to be the resume sentinel -- returning None ended runs.
+                dropped = self.executor.pending_decision or self._last_decision or {}
                 self.executor.drop_pending()
+                self._drop_action(dropped, self._next_step)
+                self._skip_after_drop = True
                 self.record({"type": "pending_dropped", "cause": cause})
                 return "resume"
             return self._end_session(reason, cause)
@@ -517,7 +527,10 @@ class Runner:
             # Recovery ran out while an action was still unconfirmed.  Drop the
             # action and keep the session alive: quitting on the first ambiguous
             # result is what kept ending runs after two or three steps.
+            dropped = self.executor.pending_decision or self._last_decision or {}
             self.executor.drop_pending()
+            self._drop_action(dropped, self._next_step)
+            self._skip_after_drop = True
             self.record({"type": "pending_dropped", "cause": reason})
             return "resume"
         return self._end_session("session_recovery_exhausted", reason)
@@ -646,6 +659,29 @@ class Runner:
                      "survival_reason": survival_reason})
         return emergency["code"]
 
+    @staticmethod
+    def _decision_signature(decision):
+        import json as _json
+        return (decision.get("action"),
+                _json.dumps(decision.get("args") or {}, sort_keys=True, default=str))
+
+    def _drop_action(self, decision, step):
+        self._dropped_actions[self._decision_signature(decision)] = step
+
+    def _is_dropped_replay(self, decision, step):
+        key = self._decision_signature(decision)
+        dropped_at = self._dropped_actions.get(key)
+        if dropped_at is None:
+            # Fall back to matching the action name alone: the planner may
+            # rebuild the args slightly differently between rounds, and a
+            # replayed craft/place is what we must not do.
+            action = decision.get("action")
+            for dropped_key, when in self._dropped_actions.items():
+                if dropped_key[0] == action and step - when <= 10:
+                    return True
+            return False
+        return step - dropped_at <= 10
+
     def _model_executor(self):
         """Pass-through executor used for model (side-quest) decisions."""
         if getattr(self, "_direct_executor", None) is None:
@@ -702,6 +738,11 @@ class Runner:
                 self._report_emergency_stop(signal, step)
                 return "emergency_stop"
             try:
+                if self._skip_after_drop:
+                    self._skip_after_drop = False
+                    self.observe(step)
+                    self.record({"type": "reobserve_after_drop", "step": step})
+                    continue
                 emergency = None
                 if self._planning_inflight is not None:
                     emergency = self._wait_for_prior_planning(step, deadline)
@@ -854,6 +895,11 @@ class Runner:
                               see_entities=len(_world.get("entities") or []),
                               **decision)
             exhausted = self._exhausted_targets.get(self._target_attempt(decision))
+            if decision and self._is_dropped_replay(decision, step):
+                self.record({"type": "replay_blocked", "step": step,
+                             "action": decision.get("action")})
+                continue
+            self._last_decision = decision
             if exhausted:
                 execution = {"status": "failed", "result": None, "skipped": True, "elapsed_ms": 0,
                              "verification": {"verified": False}, "error": {

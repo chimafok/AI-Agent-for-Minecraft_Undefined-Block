@@ -1147,6 +1147,15 @@ def stair_up_decision(world, goal_pos):
     dx = (goal_pos[0] > home[0]) - (goal_pos[0] < home[0])
     dz = (goal_pos[2] > home[2]) - (goal_pos[2] < home[2])
     if not dx and not dz:
+        # Target directly overhead (a canopy): break the ceiling instead of
+        # walking to the spot we are already standing on.
+        for offset in ((0, 2, 0), (0, 1, 0)):
+            block = _neighbor_block(world, offset)
+            if block is not None and block.get("name") not in DANGER_BLOCKS:
+                return {"reason": f"climb straight up toward {goal_pos}",
+                        "action": "dig",
+                        "args": {"pos": [int(v) for v in block["pos"]],
+                                 "collect": True}}
         return None
     # Break observed blocks one step toward the goal at head height, then the
     # one above, so the bot can step up with its head clear.  Neighbours are
