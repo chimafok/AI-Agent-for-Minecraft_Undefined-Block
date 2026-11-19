@@ -8,6 +8,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from uuid import uuid4
 
+from .advancements import COMPLETED_QUERY, completed_from_result
 from .api import MinecraftError, TransportError, valid_position, validate_observation
 
 SCHEMA_VERSION = 'member-a.world.v1'
@@ -189,7 +190,7 @@ def normalize_world(responses, *, since=0, observed_at=None, observation_id=None
     world = {'schema_version': SCHEMA_VERSION, 'status': status,
              'inventory': normalize_inventory(responses.get('inventory', {}), issues),
              'blocks': [], 'entities': [], 'events': events,
-             'advancements': [a['id'] for a in entries if isinstance(a, dict) and isinstance(a.get('id'), str)],
+             'advancements': completed_from_result(advancement_result) or [],
              'observed_at': stamp, 'observations': {}, 'issues': issues, 'errors': {}}
     prefix = observation_id or uuid4().hex
     for endpoint, result in responses.items():
@@ -218,7 +219,7 @@ def observe_world(client, *, since=0, block_types=None, radius=24, limit=20,
     if include_entities: queries.append(('get_entities', entity_args))
     if include_events: queries.append(('events', {'since': since, 'limit': 50}))
     if include_advancements:
-        queries.append(('advancements', {'status': 'completed', 'include_recipes': False}))
+        queries.append(('advancements', COMPLETED_QUERY))
     validate_observation('events', {'since': since})
     for endpoint, args in queries:
         validate_observation(endpoint, args)

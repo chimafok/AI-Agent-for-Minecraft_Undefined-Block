@@ -1,16 +1,4 @@
-"""Member B: pass-through executor.
-
-The default executor (member C) validates every decision twice -- the target
-must come from a fresh observation, and the post-condition is checked against
-the inventory.  That is the right default for an unattended bot, but while the
-strategy layer is being brought up those checks reject most of what the planner
-produces (free-form escape bearings, pickups from a ledge, first moves after a
-respawn), so the run dies before it can do anything.
-
-This executor keeps the Runner loop, the budgets and the JSONL trace, and only
-swaps the validation for a direct API call.  It is opt-in through
-``MC_AGENT_DIRECT_EXEC=1``; the strict executor stays the default.
-"""
+"""Pass-through adapter for direct API diagnostics with explicit construction."""
 from __future__ import annotations
 
 from .api import OBSERVE, QUERY_POST, MinecraftError, TransportError

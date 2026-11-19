@@ -5,18 +5,15 @@ from math import ceil
 import time
 
 from ..api import MinecraftError
+from ..task_graph import RECIPES as TASK_RECIPES
 
 WOOD_TYPES = ("oak", "spruce", "birch", "jungle", "acacia", "dark_oak",
               "mangrove", "cherry", "pale_oak")
 PLANKS = tuple(f"{wood}_planks" for wood in (*WOOD_TYPES, "crimson", "warped", "bamboo"))
 LOGS = [f"{wood}_{suffix}" for wood in WOOD_TYPES for suffix in ("log", "wood")]
-RECIPES = {
-    "crafting_table": (1, {"planks": 4}, False),
-    "stick": (4, {"planks": 2}, False),
-    "wooden_pickaxe": (1, {"planks": 3, "stick": 2}, True),
-    "stone_pickaxe": (1, {"cobblestone": 3, "stick": 2}, True),
-    "furnace": (1, {"cobblestone": 8}, True),
-}
+RECIPES = {item: (recipe["output"], recipe["inputs"], recipe["station"] == "crafting_table")
+           for item, recipe in TASK_RECIPES.items()
+           if item != "planks" and recipe["station"] in (None, "crafting_table")}
 for _wood in WOOD_TYPES:
     RECIPES[f"{_wood}_planks"] = (4, {f"{_wood}_logs": 1}, False)
 for _wood in ("crimson", "warped"):

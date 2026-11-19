@@ -7,9 +7,8 @@ import time
 
 from ..api import MinecraftError, TransportError, _number
 from ..exploration import rank_targets
+from ..task_graph import TOOL_FOR_BLOCK, has_tool
 
-PICKAXE_BLOCKS = {"stone", "cobblestone", "deepslate", "cobbled_deepslate", "coal_ore"}
-PICKAXES = {f"{material}_pickaxe" for material in ("wooden", "stone", "iron", "golden", "diamond", "netherite")}
 FOODS = {"bread", "apple", "baked_potato", "carrot", "cooked_beef", "cooked_porkchop",
          "cooked_chicken", "cooked_mutton", "cooked_rabbit", "cooked_cod", "cooked_salmon",
          "golden_carrot", "melon_slice", "sweet_berries", "dried_kelp"}
@@ -252,9 +251,10 @@ def check_survival(action, status, inventory, target=None):
                                  {"health": health, "food": food})
         if target and target.get("risk", 0) >= 0.75:
             raise MinecraftError("survival_risk", "目标附近存在已观察到的高风险，需重新规划")
-    if action == "dig" and target and target.get("name") in PICKAXE_BLOCKS:
-        if not any(inventory["counts"].get(item, 0) for item in PICKAXES):
-            raise MinecraftError("missing_tool", "采集该方块前需要镐，不能把破坏方块当成获得资源")
+    if action == "dig" and target:
+        tool = TOOL_FOR_BLOCK.get(target.get("name"))
+        if not has_tool(inventory["counts"], tool):
+            raise MinecraftError("missing_tool", "采集该方块需要符合等级的镐", {"required": tool})
 
 
 def prepare_item_action(action, args, inventory):

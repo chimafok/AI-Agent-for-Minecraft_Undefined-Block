@@ -185,6 +185,21 @@ def get(advancement_id):
     return ADVANCEMENTS.get(advancement_id)
 
 
+COMPLETED_QUERY = {"status": "completed", "include_recipes": False}
+
+
+def completed_from_result(result):
+    """Return None when the server has not supplied a usable progress snapshot."""
+    if not isinstance(result, dict) or result.get("ready") is False:
+        return None
+    entries = result.get("advancements")
+    if not isinstance(entries, list):
+        return None
+    return [entry["id"] for entry in entries
+            if isinstance(entry, dict) and isinstance(entry.get("id"), str)
+            and entry.get("status", "completed") == "completed"]
+
+
 def completed_from_world(world):
     """Advancement ids the server reported as completed, as a set."""
     raw = (world or {}).get("advancements") or []

@@ -21,6 +21,7 @@ import random
 from . import advancements as adv
 from . import quick_actions
 from . import task_graph as tg
+from .skills.smelting import smelt
 
 # Intent labels, ordered by urgency.
 SURVIVE = "survive"
@@ -2093,32 +2094,12 @@ def stage_decision(world, stage, goal_item=None):
                 "args": {"types": list(names), "radius": SEARCH_RADIUS, "limit": 8}}
 
     if stage == "smelt":
-        furnace = pick_candidate(world, ("furnace",), max_risk=3, avoid_mobs=False)
-        if furnace:
-            home = _pos(world)
-            pos = furnace.get("pos")
-            gap = _distance(home, pos) if home is not None else None
-            if isinstance(gap, (int, float)) and gap > REACH:
-                return {"reason": f"{prefix}walk to the furnace",
-                        "action": "move_to",
-                        "args": {"pos": [int(v) for v in pos], "range": 2}}
-            recipe = tg.RECIPES.get("iron_ingot") or {}
-            ingredients = [{"op": "put", "from": "inventory", "item": name,
-                            "count": amount}
-                           for name, amount in (recipe.get("inputs") or {}).items()]
-            return {"reason": f"{prefix}smelt the iron",
-                    "action": "window/act",
-                    "args": {"target": {"pos": [int(v) for v in pos]},
-                             "ops": ingredients + [{"op": "take", "from": "output",
-                                                    "item": "iron_ingot", "count": 1}]}}
-        return {"reason": f"{prefix}need a furnace to smelt",
-                "action": "find_blocks",
-                "args": {"types": ["furnace"], "radius": SEARCH_RADIUS, "limit": 4}}
+        return _furnace_decision(world, "iron_ingot")
 
     return None
 
 
-def decide(world, *, goal=None, goal_item=None):
+def decide(world, *, goal=None, goal_item=None, goal_count=1, goal_advancement=None):
     """Deterministic decision for a routine step, or None to defer to the LLM.
 
     Order: non-negotiable survival, then the best-value advancement, then the
@@ -2237,11 +2218,19 @@ def decide(world, *, goal=None, goal_item=None):
     if greeting is not None:
         return greeting
 
+    if goal_advancement:
+        spec = adv.get(goal_advancement) or {}
+        plan = tg.plan_for_advancement(goal_advancement, _counts(world),
+                                       stations_placed=completed_stations(world))
+        if plan is None:
+            return None
+        return _decide_for(world, {"id": goal_advancement, "points": spec.get("points", 0), "plan": plan})
+
     # The stage ladder decides what this session is working on.  It answers
     # first so the agent stops re-deriving the whole plan every step; only when
     # the stage has nothing concrete to say does the older plan machinery run.
     stage = current_stage(world, goal_item)
-    if stage != "done":
+    if stage != "done" and goal_item != "iron_ingot":
         staged = stage_decision(world, stage, goal_item)
         if staged is not None:
             return staged
@@ -2256,9 +2245,9 @@ def decide(world, *, goal=None, goal_item=None):
     # and ignore tempting achievements off to the side.
     if goal_item is not None:
         counts = _counts(world)
-        if counts.get(goal_item):
+        if counts.get(goal_item, 0) >= goal_count:
             return None  # already crafted; nothing left to drive
-        plan = tg.plan_materials(goal_item, 1, counts,
+        plan = tg.plan_materials(goal_item, goal_count, counts,
                                  wood=tg.wood_prefix(counts),
                                  stations_placed=completed_stations(world))
         if plan is not None:
@@ -2296,11 +2285,32 @@ def decide(world, *, goal=None, goal_item=None):
             "action": "wait", "args": {"seconds": 2}}
 
 
+def _furnace_decision(world, product):
+    furnace = pick_candidate(world, ("furnace",), max_risk=3, avoid_mobs=False)
+    counts = _counts(world)
+    if furnace is None:
+        recipe = tg.RECIPES[product]["inputs"]
+        if counts.get("furnace") and all(counts.get(item, 0) >= needed for item, needed in recipe.items()):
+            return {"reason": f"place a furnace for {product}", "action": "place",
+                    "args": {"item": "furnace"}}
+        return None
+    pos = furnace["pos"]
+    if _distance(_pos(world), pos) > REACH:
+        if counts.get("raw_iron") or counts.get("raw_gold") or any(
+                ((row.get("args") or {}).get("target") or {}).get("pos") == pos
+                for row in world.get("recent", [])):
+            return {"reason": f"return to the furnace for {product}", "action": "move_to",
+                    "args": {"pos": pos, "range": 2}}
+        return None
+    return smelt(product, pos, counts, world.get("recent", []))
+
+
 def _decide_for(world, objective):
     """Turn one chosen objective into a concrete action."""
     counts = _counts(world)
-    wood = tg.wood_prefix(counts)
-    plan = objective["plan"]
+    plan = tg.next_prerequisite_plan(objective["plan"], counts, completed_stations(world))
+    if plan is None:
+        return None
     # The first rule of vertical movement: if the target is far above us and we
     # carry blocks, stack up.  Checked before any plan branch so a craft plan
     # that is merely missing wood cannot send the bot tunnelling downward.
@@ -2323,11 +2333,6 @@ def _decide_for(world, objective):
                         "action": "pillar",
                         "args": {"item": _stack_material(_counts(world))}}
 
-    if plan is None or plan.get("blocked"):
-        plan = tg.plan_next(counts, completed=completed_stations(world), wood=wood,
-                                 stations_placed=completed_stations(world))
-        if plan is None:
-            return None
     prefix = f"[{objective['id'].split('/')[-1]} {objective['points']}分] "
 
     if plan.get("ready"):
@@ -2379,65 +2384,25 @@ def _decide_for(world, objective):
         return {"reason": f"{prefix}place {station} before crafting",
                 "action": "place", "args": {"item": station}}
 
-    # A station the current craft needs may have been left behind (or never
-    # placed).  Without this the plan looks complete while ready_craft answers
-    # "no", and _decide_for falls through to None: the agent stops dead.
-    required = tg.RECIPES.get((plan.get("craft") or [{}])[0].get("abstract", ""), {}).get("station")
-    if required and not station_available(world, required):
-        if counts.get(required):
-            return {"reason": f"{prefix}place {required} before crafting",
-                    "action": "place", "args": {"item": required}}
-        if tg.count_of(counts, "plank") >= 4 or tg.count_of(counts, "planks") >= 4:
-            return {"reason": f"{prefix}craft a {required} to work at",
-                    "action": "craft", "args": {"item": required, "count": 1}}
-        # Chop whatever wood is already in sight instead of re-querying for it
-        # forever: a search that keeps succeeding but never digs is a loop.
-        wood_names = tuple(GATHER_BLOCKS["log"])
-        tree = pick_candidate(world, wood_names)
-        if tree:
-            decision = gather_decision(world, tree)
-            if decision:
+    for entry in plan.get("craft", []):
+        if entry["kind"] == "smelt":
+            decision = _furnace_decision(world, entry["abstract"])
+            if decision is not None:
                 decision["reason"] = prefix + decision["reason"]
                 return decision
-        return {"reason": f"{prefix}need wood for a {required}",
-                "action": "find_blocks",
-                "args": {"types": list(wood_names),
-                         "radius": SEARCH_RADIUS, "limit": 8}}
-
-    craft = ready_craft(plan, counts, world)
-    if craft:
-        if craft.get("kind") == "smelt":
-            # Smelting runs through the furnace window, not a craft call.
-            furnace = pick_candidate(world, ("furnace",), max_risk=3, avoid_mobs=False)
-            if furnace is None:
-                return {"reason": f"{prefix}need a furnace in reach to smelt {craft['item']}",
-                        "action": "find_blocks",
-                        "args": {"types": ["furnace"], "radius": SEARCH_RADIUS, "limit": 4}}
-            # Use true 3D distance: the candidate list ranks by a cheap
-            # Chebyshev metric, which understates gaps across floors.
-            home = _pos(world)
-            furnace_pos = furnace.get("pos")
-            if home is not None and isinstance(furnace_pos, list):
-                gap = _distance(home, furnace_pos)
-            else:
-                gap = furnace.get("distance")
-            if isinstance(gap, (int, float)) and gap > REACH:
-                # The furnace was left behind while we mined; walk back to it,
-                # the window can only be opened from arm's length.
-                return {"reason": f"{prefix}walk back to the furnace to smelt {craft['item']}",
-                        "action": "move_to",
-                        "args": {"pos": [round(v) for v in furnace["pos"]], "range": 2}}
-            recipe = tg.RECIPES.get(craft["abstract"]) or {}
-            ingredients = [{"op": "put", "from": "inventory", "item": name, "count": amount}
-                           for name, amount in (recipe.get("inputs") or {}).items()]
-            return {"reason": f"{prefix}smelt {craft['item']} in the furnace",
-                    "action": "window/act",
-                    "args": {"target": {"pos": [round(v) for v in furnace["pos"]]},
-                             "ops": ingredients + [{"op": "take", "from": "output",
-                                                    "item": craft["item"], "count": 1}]}}
-        return {"reason": f"{prefix}craft {craft['item']} for {plan['goal']}",
-                "action": "craft",
-                "args": {"item": craft["item"], "count": craft.get("count", 1)}}
+            continue
+        recipe = tg.RECIPES[entry["abstract"]]
+        if not all(tg.count_of(counts, item) >= needed for item, needed in recipe["inputs"].items()):
+            continue
+        station = recipe["station"]
+        if station and not station_available(world, station):
+            nearby = pick_candidate(world, (station,), avoid_mobs=False)
+            if nearby:
+                return {"reason": f"{prefix}return to the {station}", "action": "move_to",
+                        "args": {"pos": nearby["pos"], "range": 2}}
+            continue
+        return {"reason": f"{prefix}craft {entry['item']} for {plan['goal']}",
+                "action": "craft", "args": {"item": entry["item"], "count": recipe["output"]}}
 
     for abstract, concrete in needed_gather(plan, counts):
         if abstract == "kill":
@@ -2458,12 +2423,6 @@ def _decide_for(world, objective):
             return {"reason": f"{prefix}need {concrete}; no {mob} in sight yet",
                     "action": "wait", "args": {"seconds": 2}}
         names = GATHER_BLOCKS.get(abstract, (concrete,))
-        # Stockpile cheap materials past the plan's need: one log in the bag
-        # becomes a second trip out of the mine later.
-        if abstract in ("log", "cobblestone", "coal", "stone"):
-            wanted_total = SURPLUS_TARGETS.get(abstract, 0)
-            if tg.count_of(counts, abstract) >= wanted_total:
-                continue
         target = pick_candidate(world, names)
         if target:
             decision = gather_decision(world, target)

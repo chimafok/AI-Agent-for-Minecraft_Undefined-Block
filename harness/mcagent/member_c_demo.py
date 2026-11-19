@@ -12,7 +12,7 @@ from .api import MinecraftClient
 from .config import load_env_file
 from .perception import normalize_inventory
 from .recovery import sanitize
-from .runner import (DEFAULT_LOG_FILE, SESSION_END_OUTCOMES, FakeAPI, Runner, SessionAccess,
+from .runner import (DEFAULT_LOG_FILE, FakeAPI, Runner, SessionAccess,
                      SessionTimeBudget, configure_output, show_progress, wait_for_session_ready)
 from .runtime_planner import RuntimePlanner
 from .skills.crafting import LOGS, WOOD_TYPES, WorkbenchSkill
@@ -89,7 +89,7 @@ def main(argv=None):
     configure_output()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true")
-    parser.add_argument("--stop-on-incomplete", action="store_true", help="兼容旧命令，线上忽略")
+    parser.add_argument("--stop-on-incomplete", action="store_true", help="短测模式，未完成时结束")
     parser.add_argument("--session-wait-seconds", type=float, default=30,
                         help="单轮生存恢复时间上限，默认 30 秒")
     parser.add_argument("--llm", action="store_true", help="在线验收时使用既有 B Planner")
@@ -108,7 +108,6 @@ def main(argv=None):
         parser.error("--llm 需要显式启用 --live")
     api, lease = FakeAPI(), None
     access = deadline = None
-    should_close = False
     planner = WorkbenchPlanner()
     try:
         if opts.live:
@@ -125,18 +124,19 @@ def main(argv=None):
             lease = RunnerLease(os.environ["MC_AGENT_USERNAME"])
             lease.acquire()
             deadline = time.monotonic() + opts.max_seconds
+            api.deadline = deadline
             access = SessionAccess(api, login=lambda: api.login(os.environ["MC_AGENT_USERNAME"], os.environ["MC_AGENT_PASSWORD"]))
             starting_inventory = wait_for_session_ready(access, deadline=deadline, timeout_seconds=30,
-                                                        read_inventory=True)
+                                                        read_inventory=True, keep_connected=not opts.stop_on_incomplete)
         else:
             starting_inventory = normalize_inventory(api.observe("inventory"))
         initial = starting_inventory["counts"].get("crafting_table", 0)
         runner = Runner(api, planner, goal=f"本次制作一个新工作台，使背包数量达到 {initial + 1}",
                         goal_count=initial + 1, max_steps=opts.max_steps, max_seconds=opts.max_seconds,
-                        log_file=opts.log, block_types=LOGS, live=opts.live, keep_connected=opts.live, session_access=access,
+                        log_file=opts.log, block_types=LOGS, live=opts.live,
+                        keep_connected=opts.live and not opts.stop_on_incomplete, session_access=access,
                         session_wait_seconds=opts.session_wait_seconds)
         result = runner.run(deadline=deadline)
-        should_close = result in SESSION_END_OUTCOMES
         final = (runner.world or {}).get("inventory", {}).get("counts", {}).get("crafting_table", initial)
         if "inventory" in (runner.world or {}).get("errors", {}):
             final = None
@@ -147,12 +147,8 @@ def main(argv=None):
                           "goal_count": initial + 1, "trace": str(opts.log)}, ensure_ascii=False))
         return 0 if result == "complete" else 2
     except SessionTimeBudget as exc:
-        should_close = True
         show_progress("stop", scope="session", why="time_budget", cause=str(exc))
         return 2
-    except KeyboardInterrupt:
-        should_close = True
-        raise
     except Exception as exc:
         secrets = (getattr(api, "token", None), getattr(planner, "api_key", None),
                    os.environ.get("MC_AGENT_PASSWORD"), os.environ.get("LLM_API_KEY"))
@@ -161,7 +157,7 @@ def main(argv=None):
         return 2
     finally:
         try:
-            if should_close and access is not None:
+            if access is not None:
                 access.close()
         finally:
             if lease is not None:

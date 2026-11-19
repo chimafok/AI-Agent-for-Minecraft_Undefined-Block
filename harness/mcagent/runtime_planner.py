@@ -16,14 +16,14 @@ class PlanningInterrupted(Exception):
         self.inflight = inflight
 
 
-def decide_with_safety(planner, observation, *, deadline, clock, check_safety, poll_interval=0.5):
+def decide_with_safety(planner, observation, *, deadline, clock, check_safety, poll_interval=0.5, decide=None):
     """模型线程只产生决策；主线程等待期间检查安全，紧急时丢弃迟到结果。"""
     responses = Queue(maxsize=1)
     finished = Event()
 
     def infer():
         try:
-            responses.put((True, planner.decide(observation)))
+            responses.put((True, (decide or planner.decide)(observation)))
         except BaseException as exc:
             responses.put((False, exc))
         finally:

@@ -1,17 +1,16 @@
 ﻿"""成员 C 执行器：前置检查、单动作互斥、后置验证及未知结果核验。"""
 from __future__ import annotations
 
-import os
-
 import math
 import time
+from collections import Counter
 from copy import deepcopy
 from threading import Lock
 
 from .api import (ACTIONS, OBSERVE, QUERY_POST, MinecraftError, TransportError,
                   valid_position, validate_action, validate_observation)
 from .exploration import invalidate_target, rank_targets
-from .perception import normalize_inventory, record_observation
+from .perception import normalize_inventory, parse_time, record_observation, utc_now
 from .recovery import sanitize
 from .skills.crafting import prepare_craft
 from .skills.survival import (PASSABLE, SOLID_FLOORS, SurvivalMonitor, check_status,
@@ -21,21 +20,15 @@ from .state import normalize_event_window
 _CONTEXT_LOCK = Lock()
 
 
-def _free_targets():
-    """Allow targets that were not observed (member B override)."""
-    return os.environ.get("MC_AGENT_FREE_TARGETS", "0") == "1"
-
+_ACK_ACTIONS = {"attack", "shoot", "interact", "posture", "drop", "dismount"}
 _SUPPORTED = {"dig", "craft", "move_to", "place", "equip", "use_item",
-              "window/view", "window/act", "pillar"}
+              "window/view", "window/act", "pillar"} | _ACK_ACTIONS
 _ADMIN = {"chat", "connect", "disconnect", "stop"}
-# `evidence` is a local grounding proof (a get_block result the planner
-# attached).  It never goes over the wire -- it is stripped just before the
-# action is issued -- but it must be accepted as an argument here.
 _ARGUMENTS = {
     "craft": {"item", "count"},
-    "dig": {"pos", "x", "y", "z", "collect", "timeout", "evidence"},
-    "move_to": {"pos", "x", "y", "z", "range", "timeout", "entity_id", "evidence"},
-    "place": {"item", "pos", "x", "y", "z", "timeout", "evidence"},
+    "dig": {"pos", "x", "y", "z", "collect", "timeout", "expected_item"},
+    "move_to": {"pos", "x", "y", "z", "range", "timeout", "entity_id"},
+    "place": {"item", "pos", "x", "y", "z", "timeout"},
     "equip": {"item", "slot"},
     "use_item": {"item"},
     "pillar": {"item"},
@@ -305,87 +298,92 @@ class Executor:
         outcome["action_sent"] = sent
         return outcome
 
-    def drop_pending(self):
-        """Give up on an unconfirmed action instead of parking the whole run.
-
-        An action whose result cannot be verified is treated as failed: the
-        bot re-observes and tries the next step.  Parking here is what made the
-        agent quit after a single uncertain placement.
-        """
-        self.context.pending = None
-        return True
-
     def complete_survival_recovery(self, world, *, quiet_since, life_sync=False):
         if self.has_pending:
             raise MinecraftError("survival_recovered_pending", "原动作仍未确认，不能恢复普通任务")
         self.context.survival.complete_recovery(world, quiet_since=quiet_since, life_sync=life_sync)
 
     @staticmethod
-    def _ledger_evidence(world, target_args):
-        """Find A's get_block record for this cell in the observation ledger."""
-        pos = target_args.get("pos")
-        if pos is None:
-            pos = [target_args.get("x"), target_args.get("y"), target_args.get("z")]
-        if not (isinstance(pos, list) and len(pos) == 3
-                and all(isinstance(v, (int, float)) for v in pos)):
-            return None
-        cell = [int(math.floor(v)) for v in pos]
-        for entry in (world.get("observations") or {}).values():
-            if entry.get("endpoint") != "get_block":
-                continue
-            args = entry.get("args") or {}
-            args_pos = args.get("pos")
-            if not (isinstance(args_pos, list) and len(args_pos) == 3):
-                continue
-            if [int(math.floor(v)) for v in args_pos] != cell:
-                continue
-            result = entry.get("result") or {}
-            return {"endpoint": "get_block", "name": result.get("name"),
-                    "pos": cell}
-        return None
+    def _is_drop(target):
+        return target.get("name") == "item" or target.get("type") == "item"
 
     @staticmethod
-    def _evidence_target(world, name, target_args, evidence):
-        """Build a target from a live get_block proof, or None if invalid."""
-        if not isinstance(evidence, dict):
-            # B asks A for one more look and records the answer as ordinary
-            # observation data; that record grounds the cell just as well.
-            evidence = Executor._ledger_evidence(world, target_args)
-        if not isinstance(evidence, dict):
+    def _drop_item(target):
+        label = target.get("item")
+        if not isinstance(label, str):
             return None
-        if evidence.get("endpoint") != "get_block":
+        item, _, count = label.rpartition("x")
+        item = item.removeprefix("minecraft:")
+        if item and count.isdecimal() and count.lstrip("0"):
+            return item
+        return None
+
+    def _pickup_reference(self, world, args):
+        """按原观测辨识过期掉落物的 ID，由调用方使用新观察核验位置。"""
+        entity_id = args.get("entity_id")
+        pos = args.get("pos", [args.get(key) for key in ("x", "y", "z")])
+        if entity_id is None and not valid_position(pos):
             return None
-        block_name = evidence.get("name")
-        proof_pos = evidence.get("pos")
-        if not (isinstance(block_name, str) and block_name):
+        references = []
+        for record in world.get("entities", []):
+            if not self._is_drop(record):
+                continue
+            if entity_id is not None and record.get("id") != entity_id:
+                continue
+            if entity_id is None and record.get("pos") != pos:
+                continue
+            stamp = (record.get("source") or {}).get("observed_at")
+            if not stamp:
+                continue
+            # 使用记录当时的证据核验来源与维度。实际位置由本次 get_entities 返回。
+            evidence = {**world, "blocks": [], "entities": [record]}
+            references.extend(rank_targets(evidence, ["item"], now=stamp, limit=1))
+        return references[0] if len(references) == 1 else None
+
+    def _refresh_dig_target(self, world, pos):
+        """过期证据只用于定位一次只读重查，不能直接用于挖掘。"""
+        if not valid_position(pos, block=True):
             return None
-        is_air = block_name in {"air", "cave_air", "void_air"}
-        # Walking into open air is legitimate (and is how wandering works);
-        # digging it never is.
-        if is_air and name != "move_to":
+        block = next((entry for entry in world.get("blocks", [])
+                      if isinstance(entry, dict) and entry.get("pos") == pos), None)
+        if block is None or not isinstance(block.get("source"), dict):
             return None
-        if not (isinstance(proof_pos, list) and len(proof_pos) == 3):
+        now = parse_time(utc_now())
+        try:
+            age = (now - parse_time(block["source"].get("observed_at"))).total_seconds()
+        except (ValueError, TypeError):
             return None
-        pos = target_args.get("pos")
-        if pos is None:
-            pos = [target_args.get("x"), target_args.get("y"), target_args.get("z")]
-        if not (isinstance(pos, list) and len(pos) == 3
-                and all(isinstance(v, (int, float)) for v in pos)):
+        if age < 0:
             return None
-        if [math.floor(v) for v in pos] != [math.floor(v) for v in proof_pos]:
+        # 只对该方块放宽证据时效，仍检查原始响应、维度和失效标记。
+        evidence = {**world, "blocks": [block], "entities": []}
+        previous = rank_targets(evidence, now=now, max_age_seconds=age, limit=1)
+        if not previous or "dig" not in previous[0]:
             return None
-        cell = [int(math.floor(v)) for v in pos]
-        return {"kind": "block", "name": block_name, "pos": cell, "distance": 0,
-                "dig": {"pos": cell, "collect": True},
-                "move_to": {"pos": cell, "range": 2}}
+        dimension = previous[0]["source"]["dimension"]
+        expected = previous[0]["name"]
+        current = self._observe(world, "get_block", {"pos": pos})
+        # get_block 不附维度，重新查状态确认查询期间没有切换世界。
+        status = self._observe(world, "status")
+        if status.get("dimension") != dimension:
+            raise MinecraftError("ungrounded_target", "重查目标方块时维度已改变")
+        check_status(status)
+        if not valid_position(current.get("pos"), block=True) or current["pos"] != pos:
+            raise TransportError("get_block: 返回位置与重查目标不符")
+        if current.get("name") != expected:
+            raise MinecraftError("invalid_target", "重查发现目标方块已改变，请重新规划",
+                                 {"pos": pos, "expected": expected, "actual": current.get("name")})
+        return next((target for target in self._targets(world)
+                     if target["kind"] == "block" and target["pos"] == pos), None)
 
     def _targets(self, world):
         return rank_targets(world, limit=max(1, len(world.get("blocks", [])) + len(world.get("entities", []))))
 
-    def _target(self, world, name, args, evidence=None):
+    def _target(self, world, name, args):
         target_args = args.get("target", args)
-        if evidence is None:
-            evidence = target_args.get("evidence")
+        if not isinstance(target_args, dict):
+            raise ValueError("target 必须是对象")
+        block_pos = target_args.get("pos", [target_args.get(k) for k in ("x", "y", "z")])
         candidates = self._targets(world)
         if "entity_id" in target_args:
             matches = [target for target in candidates if target["kind"] == "entity"
@@ -396,51 +394,55 @@ class Executor:
             matches = [target for target in candidates if target["pos"][0] == x and target["pos"][2] == z
                        and (pos is None or target["pos"][1] == pos[1])
                        and ("y" not in target_args or target["pos"][1] == target_args["y"])]
+        elif name in {"window/view", "window/act"} and isinstance(target_args.get("block"), str):
+            matches = [target for target in candidates if target["kind"] == "block"
+                       and target["name"] == target_args["block"]]
         else:
-            pos = target_args.get("pos", [target_args.get(k) for k in ("x", "y", "z")])
-            matches = [target for target in candidates if target["kind"] == "block" and target["pos"] == pos]
-        if not matches:
-            # The strategy may compute a cell itself, but only after verifying
-            # it live with get_block and shipping the proof: that keeps the
-            # grounding guarantee while allowing computed targets.
-            proof = self._evidence_target(world, name, target_args, evidence)
-            if proof is not None:
-                return proof
-            if _free_targets():
-                if "entity_id" in target_args:
-                    return {"kind": "entity", "name": "free",
-                            "id": target_args["entity_id"], "pos": [], "distance": 0,
-                            "move_to": {"entity_id": target_args["entity_id"], "range": 2}}
-                point = None
-                if pos is not None:
-                    point = list(pos)
-                elif "x" in target_args and "z" in target_args:
-                    here = (world.get("status") or {}).get("pos") or [0, 64, 0]
-                    point = [target_args["x"], target_args.get("y", here[1]), target_args["z"]]
-                if point is not None:
-                    return {"kind": "block", "name": "free", "pos": point, "distance": 0,
-                            "dig": {"pos": point, "collect": True},
-                            "move_to": {"pos": point, "range": 2}}
+            matches = [target for target in candidates if target["kind"] == "block" and target["pos"] == block_pos]
+        target = matches[0] if matches else None
+        if target is None and name == "move_to":
+            target = self._pickup_reference(world, target_args)
+            if target is None and valid_position(block_pos, block=True):
+                open_cells = rank_targets(world, ["air", "cave_air"], include_open_cells=True,
+                                          limit=max(1, len(world.get("blocks", []))))
+                target = next((cell for cell in open_cells if cell["pos"] == block_pos), None)
+        if target is None and name == "dig":
+            target = self._refresh_dig_target(world, block_pos)
+        if target is None:
             raise MinecraftError("ungrounded_target", "目标没有当前维度中未过期的 API 观察证据")
-        target = matches[0]
         if name == "dig" and "dig" not in target:
             raise MinecraftError("invalid_target", "该目标不能用于采集")
         if target["kind"] == "entity":
-            # 移动物体在执行前按 ID 刷新；掉落物使用刷新后的坐标走近。
-            self._observe(world, "get_entities", {"radius": 64})
+            entity_id = target["id"]
+            pickup = name == "move_to" and self._is_drop(target)
+            item = self._drop_item(target) if pickup else None
+            entities = self._observe(world, "get_entities", {"radius": 64}).get("entities")
+            if not isinstance(entities, list):
+                raise TransportError("get_entities: 实体列表无效")
+            if not any(isinstance(entry, dict) and entry.get("id") == entity_id for entry in entities):
+                raise MinecraftError("no_such_entity", "本次观察未找到该实体")
             target = next((entry for entry in self._targets(world)
-                           if entry["kind"] == "entity" and entry["id"] == target["id"]), None)
+                           if entry["kind"] == "entity" and entry["id"] == entity_id), None)
             if target is None:
                 raise MinecraftError("no_such_entity", "实体已消失或其位置无法重新验证")
-            if name == "move_to" and target.get("type") == "item":
+            if name == "move_to" and (self._is_drop(target) != pickup or (pickup and self._drop_item(target) != item)):
+                raise MinecraftError("no_such_entity", "刷新后实体与原移动目标不一致")
+            if pickup:
+                if item is not None:
+                    target["pickup_item"] = item
+                timeout = args.get("timeout")
                 args.clear()
                 args.update(target["move_to"])
+                if timeout is not None:
+                    args["timeout"] = timeout
         return target
 
     def _prepare(self, world, name, args):
         inventory = world["inventory"]
-        target = (self._target(world, name, args, evidence=args.get("evidence"))
-                  if name in {"dig", "move_to", "window/view"} else None)
+        positioned_action = name in {"attack", "shoot", "interact"} and any(
+            key in args for key in ("pos", "x", "y", "z", "entity_id"))
+        target = (self._target(world, name, args) if positioned_action or
+                  name in {"dig", "move_to", "window/view", "window/act"} else None)
         check_survival(name, world["status"], inventory, target)
         if name == "craft":
             spec = prepare_craft(args, inventory)
@@ -448,16 +450,16 @@ class Executor:
                                                for target in rank_targets(world, ["crafting_table"])):
                 raise MinecraftError("need_crafting_table", "需要已观察到且在附近的工作台，背包中的工作台尚未放置")
         elif name == "dig":
-            drops = {"stone": "cobblestone", "deepslate": "cobbled_deepslate", "coal_ore": "coal",
-                     "grass_block": "dirt"}
-            if _free_targets() and target.get("name") == "free":
-                spec = {"kind": "free"}
-            else:
-                spec = {"kind": "inventory_gain", "item": drops.get(target["name"], target["name"]), "count": 1}
+            expected_item = args.pop("expected_item", None)
+            if expected_item is not None and (not isinstance(expected_item, str) or not expected_item.strip()):
+                raise ValueError("expected_item 必须为非空物品名称")
+            spec = {"kind": "dig", "block": target["name"], "expected_item": expected_item}
             if args.get("collect", True) is not True:
                 raise MinecraftError("unsupported_skill", "当前采集技能要求 collect=true 并验证背包")
             if inventory.get("empty_slots") == 0:
                 raise MinecraftError("inventory_full", "采集前需要预留背包空间")
+        elif name == "move_to" and target.get("pickup_item"):
+            spec = {"kind": "inventory_gain", "item": target["pickup_item"], "count": 1}
         elif name == "move_to":
             walk = target.get("type") != "item" and not world["status"].get("in_vehicle")
             spec = {"kind": "position", "pos": deepcopy(target["pos"]),
@@ -478,33 +480,82 @@ class Executor:
             pos = args.get("pos")
             if pos is None and any(key in args for key in ("x", "y", "z")):
                 pos = [args.get(key) for key in ("x", "y", "z")]
-            if pos is not None and not _free_targets() and (
+            if pos is not None and (
                     not valid_position(pos, block=True) or not any(
                     sum(abs(a - b) for a, b in zip(entry["pos"], pos)) == 1
                     for entry in self._targets(world) if entry["kind"] == "block")):
                 raise MinecraftError("ungrounded_target", "放置坐标需要相邻的已观察支撑方块")
             spec = {"kind": "block_placed", "item": item, "pos": pos}
-        elif name == "window/act":
-            # Smelting: put input and fuel, take the output.  Verification is
-            # the inventory delta, which is the honest signal here.
-            ops = args.get("ops")
-            if not isinstance(ops, list) or not ops:
-                raise ValueError("window/act 需要有效的窗口操作")
-            if any(not isinstance(op, dict) or op.get("op") not in ("put", "take", "select", "text")
-                   for op in ops):
-                raise ValueError("window/act 操作不合法")
-            spec = {"kind": "window_ops", "ops": ops}
+        elif name in {"window/view", "window/act"}:
+            if target["kind"] == "block":
+                args["target"] = {"pos": target["pos"]}
+            if name == "window/view":
+                spec = {"kind": "window_snapshot"}
+            else:
+                ops = args["ops"]
+                if not ops or any(not isinstance(op, dict) or op.get("op") not in {"put", "take", "select", "text"}
+                                  for op in ops):
+                    raise ValueError("window/act 需要有效的窗口操作")
+                spec = {"kind": "window_ops", "ops": ops}
         elif name in {"use_item", "equip"}:
             spec = prepare_item_action(name, args, inventory)
         else:
-            spec = {"kind": "window_snapshot"}
+            spec = {"kind": "server_ack"}
         return spec, target
 
-    def _matches(self, world, context):
+    @staticmethod
+    def _window_effects_match(ops, done, before, after):
+        if not isinstance(done, list) or len(done) != len(ops):
+            return False
+        changes = Counter()
+        for planned, applied in zip(ops, done):
+            action = planned["op"]
+            if not isinstance(applied, dict) or applied.get("op") != action:
+                return False
+            if action == "put":
+                item, amount = applied.get("put"), applied.get("count")
+                if (not isinstance(item, str) or item != planned.get("item")
+                        or applied.get("to") != planned.get("to")
+                        or type(amount) is not int or amount < 1):
+                    return False
+                changes[item] -= amount
+            if action == "take":
+                taken = applied.get("took")
+                if applied.get("from") != planned.get("from") or not isinstance(taken, dict) or not taken:
+                    return False
+                for item, amount in taken.items():
+                    if (not isinstance(item, str) or planned.get("item", item) != item
+                            or type(amount) is not int or amount < 1):
+                        return False
+                    changes[item] += amount
+        return all((after.get(item, 0) - before.get(item, 0)) * (1 if amount > 0 else -1) >= abs(amount)
+                   for item, amount in changes.items() if amount)
+
+    def _matches(self, world, context, verification=None):
         spec, result = context["spec"], context["result"] or {}
         before, after = context["before"], world["inventory"]["counts"]
-        if spec["kind"] == "free":
-            return True
+        if spec["kind"] == "dig":
+            dug = result.get("dug")
+            block_verified = dug == spec["block"]
+            gained = result.get("gained")
+            expected = spec["expected_item"]
+            # 旧响应或丢失响应时，仍可依据原任务的已知产物核验背包。
+            if "gained" not in result:
+                legacy = {"stone": "cobblestone", "deepslate": "cobbled_deepslate", "coal_ore": "coal",
+                          "grass_block": "dirt", "iron_ore": "raw_iron", "deepslate_iron_ore": "raw_iron"}
+                gained = {expected or legacy.get(spec["block"], spec["block"]): 1}
+            collected = {}
+            if isinstance(gained, dict):
+                for item, reported in gained.items():
+                    if isinstance(item, str) and item and type(reported) is int and reported > 0:
+                        confirmed = min(reported, after.get(item, 0) - before.get(item, 0))
+                        if confirmed > 0:
+                            collected[item] = confirmed
+            if verification is not None:
+                verification.update(dug=dug, block_verified=block_verified, collected=collected,
+                                    expected_item=expected)
+            task_item_collected = expected in collected if expected else bool(collected)
+            return task_item_collected and (block_verified or context["result"] is None)
         if spec["kind"] == "inventory_gain":
             return after.get(spec["item"], 0) - before.get(spec["item"], 0) >= spec["count"]
         if spec["kind"] == "inventory_spend":
@@ -533,19 +584,9 @@ class Executor:
             block = self._observe(world, "get_block", {"pos": list(pos)})
             return block.get("name") == spec["item"] and after.get(spec["item"], 0) < before.get(spec["item"], 0)
         if spec["kind"] == "window_ops":
-            # Smelting takes a while; success is the output appearing in the
-            # bag, not the window call returning.
-            for op in spec.get("ops") or []:
-                if op.get("op") != "take" or not op.get("item"):
-                    continue
-                item = op["item"]
-                if after.get(item, 0) > before.get(item, 0):
-                    return True
-                if item.endswith("_ingot"):
-                    # raw input consumed and output pending still counts as
-                    # progress; the furnace window reports the rest.
-                    pass
-            return False
+            return self._window_effects_match(spec["ops"], result.get("done"), before, after)
+        if spec["kind"] == "server_ack":
+            return context["result"] is not None
         if spec["kind"] == "food_consumed":
             return after.get(spec["item"], 0) < before.get(spec["item"], 0)
         if spec["kind"] == "equipped":
@@ -581,7 +622,7 @@ class Executor:
                     verified = (not emergency["life_changed"] and status.get("ready") is True
                                 and status.get("alive") is True and not status.get("busy")
                                 and status.get("dimension") == context["dimension"]
-                                and self._matches(world, context))
+                                and self._matches(world, context, verification))
                     verification["verified"] = verified
                     verification["emergency_code"] = emergency["code"]
                     return self._outcome("success" if verified else "unknown" if context["uncertain"]
@@ -594,7 +635,7 @@ class Executor:
                     verification["error"] = {"code": "dimension_changed"}
                 elif status.get("busy"):
                     verification["error"] = {"code": "busy"}
-                elif self._matches(world, context):
+                elif self._matches(world, context, verification):
                     verification.update(verified=True, resolved_after_uncertainty=context["uncertain"])
                     return self._outcome("success", result=context["result"], verification=verification)
                 else:
@@ -609,7 +650,7 @@ class Executor:
                 self.sleep(self.interval)
         code = verification.get("error", {}).get("code", "verification_timeout")
         # 响应丢失、验证请求失败或角色未恢复时，仍不能断言动作没有发生。
-        unknown = context["uncertain"] or code != "postcondition_failed"
+        unknown = context["uncertain"] or code != "postcondition_failed" or context["spec"]["kind"] == "window_ops"
         error = {"code": "uncertain_action" if unknown else "postcondition_failed",
                  "message": "动作结果尚未确认" if unknown else "重新观察未满足动作后置条件",
                  "details": verification.get("error", {})}
@@ -644,8 +685,6 @@ class Executor:
                 return self._outcome("success", result={"waited": delay}, started=started)
             if name in (OBSERVE | QUERY_POST) - {"window/view"}:
                 validate_observation(name, args)
-                if name == "get_block":
-                    self._target(world, name, args)
                 result = self._observe(world, name, args or None)
                 return self._outcome("success", result=result, verification={"kind": "observation", "verified": True}, started=started)
             emergency = self.inspect_safety(world)
@@ -672,12 +711,10 @@ class Executor:
             if deadline is not None and self.clock() >= deadline:
                 raise MinecraftError("time_budget", "前置检查后时间预算已耗尽")
             try:
-                # Strip the local proof before it reaches the game API.
-                wire_args = {key: value for key, value in args.items()
-                             if key != "evidence"}
-                context["result"] = (self.api.observe(name, wire_args) if name == "window/view"
-                                     else self.api.act(name, wire_args))
+                context["result"] = (self.api.observe(name, args) if name == "window/view"
+                                     else self.api.act(name, args))
                 if not isinstance(context["result"], dict):
+                    context["result"] = None
                     raise TransportError("动作响应缺少结果对象")
                 if name == "place":
                     record_observation(world, "place", context["result"], args=args)
@@ -686,7 +723,9 @@ class Executor:
                 context["uncertainty"] = self._error(exc)
             except MinecraftError as exc:
                 http_status = exc.details.get("http_status", 0)
-                if exc.code in {"timeout", "interrupted", "dead"} or (isinstance(http_status, int) and http_status >= 500):
+                if (exc.code in {"timeout", "interrupted", "dead"}
+                        or (name == "window/act" and exc.details.get("done"))
+                        or (isinstance(http_status, int) and http_status >= 500)):
                     context["uncertain"] = True
                     context["uncertainty"] = self._error(exc)
                 else:
@@ -709,8 +748,8 @@ class Executor:
         finally:
             self.context.lock.release()
 
-    def reconcile(self, world, *, deadline=None):
-        """只重新观察，不重发未知动作；未确认时保留整个 Client 的动作屏障。"""
+    def reconcile(self, world, *, deadline=None, cancel_busy=False):
+        """核验待确认动作。需要取消时须先确认服务端已释放动作锁。"""
         if not self.context.lock.acquire(blocking=False):
             return self._outcome("unknown", error={"code": "busy", "message": "执行器忙碌"})
         try:
@@ -724,7 +763,18 @@ class Executor:
                 return self._outcome("unknown", result=context["result"], error=emergency,
                                      verification=context.get("last_verification"), emergency=emergency)
             started = self.clock()
+            stopped = None
+            if cancel_busy and world["status"].get("busy") and (deadline is None or started < deadline):
+                try:
+                    stopped = self.api.act("stop", {})
+                    if not isinstance(stopped, dict) or stopped.get("released") is not True:
+                        raise MinecraftError("busy", "取消后动作锁尚未释放")
+                except (MinecraftError, TransportError) as exc:
+                    return self._outcome("unknown", result=context["result"], error=self._error(exc),
+                                         verification=context.get("last_verification"), started=started)
             outcome = self._verify(world, context, deadline)
+            if stopped is not None:
+                outcome["stopped"] = stopped
             outcome["elapsed_ms"] = round((self.clock() - started) * 1000, 3)
             if (outcome.get("emergency") or {}).get("life_changed"):
                 self.context.pending = None

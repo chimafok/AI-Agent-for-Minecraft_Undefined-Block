@@ -446,6 +446,18 @@ def plan_for_advancement(advancement_id, counts=None, plans=None, *, stations_pl
     return plan
 
 
+def next_prerequisite_plan(plan, counts, stations_placed):
+    """Return the lowest missing tool's material plan for the current goal."""
+    visited = set()
+    while plan and plan.get("blocked"):
+        tool = plan["blocked"][0]
+        if tool in visited:
+            return None
+        visited.add(tool)
+        plan = plan_materials(tool, counts=counts, stations_placed=stations_placed)
+    return plan
+
+
 def estimate_cost(plan, counts=None, _depth=0):
     """Total action count a plan needs, prerequisites included.
 

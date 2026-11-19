@@ -74,6 +74,40 @@ class ExecutorTest(TestCase):
         self.assertEqual(api.actions, ["craft"])
         self.assertEqual(api.items["crafting_table"], 1)
 
+    def test_cancellation_checks_server_release_and_never_reissues_the_original_write(self):
+        class BusyCraft(FakeAPI):
+            busy = None
+
+            def observe(self, name, args=None):
+                result = super().observe(name, args)
+                if name == "status":
+                    result["busy"] = self.busy
+                return result
+
+            def act(self, name, args):
+                if name == "stop":
+                    self.actions.append(name)
+                    if self.released:
+                        self.busy = None
+                    return {"started": True, "released": self.released}
+                super().act(name, args)
+                self.busy = name
+                raise TransportError("craft response lost")
+
+        for released in (True, False):
+            with self.subTest(released=released):
+                api, world, executor = self.make_executor(BusyCraft())
+                api.items["oak_planks"] = 4
+                api.released = released
+                request = decision(item="crafting_table")
+                self.assertEqual(executor.execute(request, world)["status"], "unknown")
+                self.assertEqual(executor.execute(request, world)["error"]["code"], "pending_action")
+                outcome = executor.reconcile(world, cancel_busy=True)
+                self.assertEqual(outcome["status"], "success" if released else "unknown")
+                self.assertEqual(executor.has_pending, not released)
+                self.assertEqual(api.actions, ["craft", "stop"])
+                self.assertEqual(api.items["crafting_table"], 1)
+
     def test_interrupted_action_preserves_original_error_during_reconciliation(self):
         class InterruptedAPI(FakeAPI):
             def act(self, name, args):
@@ -141,16 +175,11 @@ class ExecutorTest(TestCase):
                 self.assertEqual(result["error"]["code"], code)
                 self.assertEqual(api.actions, [])
 
-    def test_expired_cross_dimension_and_forged_targets_are_refused(self):
-        for case in ("expired", "cross_dimension", "forged", "summary_only"):
+    def test_cross_dimension_and_forged_targets_are_refused(self):
+        for case in ("cross_dimension", "forged", "summary_only"):
             with self.subTest(case=case):
                 api, world, executor = self.make_executor()
-                if case == "expired":
-                    for entry in world["blocks"]:
-                        entry["source"]["observed_at"] = "2000-01-01T00:00:00+00:00"
-                    for proof in world["observations"].values():
-                        proof["observed_at"] = "2000-01-01T00:00:00+00:00"
-                elif case == "cross_dimension":
+                if case == "cross_dimension":
                     for entry in world["blocks"]:
                         entry["source"]["dimension"] = "nether"
                 elif case == "forged":
@@ -161,6 +190,29 @@ class ExecutorTest(TestCase):
                 result = executor.execute(decision("dig", pos=api.wood_pos, collect=True), world)
                 self.assertEqual(result["error"]["code"], "ungrounded_target")
                 self.assertEqual(api.actions, [])
+
+    def test_expired_dig_target_is_rechecked_before_writing(self):
+        class RecheckAPI(FakeAPI):
+            def observe(self, name, args=None):
+                if name == "get_block":
+                    return {"name": self.block, "pos": args["pos"]}
+                return super().observe(name, args)
+
+        for block in ("oak_log", "air"):
+            with self.subTest(block=block):
+                api, world, executor = self.make_executor(RecheckAPI())
+                api.block = block
+                old_stamp = "2000-01-01T00:00:00+00:00"
+                world["blocks"][0]["source"]["observed_at"] = old_stamp
+                for entry in world["observations"].values():
+                    entry["observed_at"] = old_stamp
+                outcome = executor.execute(decision("dig", pos=api.wood_pos), world)
+                if block == "oak_log":
+                    self.assertEqual(outcome["status"], "success")
+                    self.assertEqual(api.actions, ["dig"])
+                else:
+                    self.assertEqual(outcome["error"]["code"], "invalid_target")
+                    self.assertEqual(api.actions, [])
 
     def test_successful_dig_checks_inventory_and_invalidates_consumed_target(self):
         api, world, executor = self.make_executor()

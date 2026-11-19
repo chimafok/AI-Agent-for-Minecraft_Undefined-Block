@@ -60,7 +60,15 @@ PowerShell 测试脚本、临时日志、缓存和整合备份集中放在根目
 python -B -m mcagent.runner --live --ready-timeout 120
 ```
 
-`--ready-timeout` 设置登录后等待角色就绪的秒数，默认 45 秒，与游戏任务的 `--max-seconds` 分开计算。超时时会显示最后收到的 `ready`、`alive`、生命值或连接错误，便于定位切服等待问题。增加等待时间适用于启动或切服较慢的情况；角色仍需在比赛服内就绪并存活，程序才会开始决策。
+`--ready-timeout` 设置单轮进服就绪等待，默认 45 秒。进服、任务和恢复共用 `--max-seconds`。加上 `--stop-on-incomplete` 可在短测遇到无法继续的情况时直接退出。
+
+## 进度任务
+
+从 `harness` 目录运行。重复指定 `--goal-advancement` 可以按顺序选择多个进度。Runner 按服务器回报判断完成，并在 JSONL 中记录每项确认。
+
+```powershell
+python -B -m mcagent.runner --live --goal-advancement minecraft:story/mine_stone --goal-advancement minecraft:story/upgrade_tools --goal-advancement minecraft:story/smelt_iron --max-steps 200 --max-seconds 1800 --log "..\test\story-$(Get-Date -Format 'yyyyMMdd-HHmmss').jsonl"
+```
 
 ## 离线验证
 

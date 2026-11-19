@@ -126,6 +126,7 @@ class MinecraftClient:
     timeout: float = 40
     token: str | None = field(default=None, repr=False)
     last_request: dict | None = field(default=None, init=False, repr=False)
+    deadline: float | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self):
         self.base_url = self.base_url.rstrip("/")
@@ -156,10 +157,13 @@ class MinecraftClient:
         body = None if method == "GET" else json.dumps(data if data is not None else {}).encode()
         req = Request(url, body, headers, method=method)
         for attempt in range(retries + 1):
+            remaining = self.deadline - time.monotonic() if self.deadline is not None else self.timeout
+            if remaining <= 0:
+                raise MinecraftError("time_budget", "请求前任务时间预算已耗尽")
             self.last_request['attempts'] = attempt + 1
             http_status = 200
             try:
-                with urlopen(req, timeout=self.timeout) as response:
+                with urlopen(req, timeout=min(self.timeout, remaining)) as response:
                     http_status = getattr(response, "status", 200)
                     payload = json.loads(response.read().decode("utf-8"))
                 self.last_request['http_status'] = http_status
@@ -175,12 +179,12 @@ class MinecraftClient:
                     delay = min(2**attempt, 4)
                     try: delay = min(max(float(exc.headers.get('Retry-After', delay)), 0), 4)
                     except (TypeError, ValueError, AttributeError): pass
-                    time.sleep(delay)
+                    self._retry_wait(delay)
                     continue
                 break
             except (URLError, TimeoutError, OSError, ValueError) as exc:
                 if attempt < retries:
-                    time.sleep(min(2**attempt, 4))
+                    self._retry_wait(min(2**attempt, 4))
                     continue
                 self.last_request['error_code'] = 'transport_error'
                 raise TransportError(_redact(f"{method} {path}: {type(exc).__name__}: {exc}", secrets)) from None
@@ -202,6 +206,11 @@ class MinecraftClient:
             raise MinecraftError(_redact(str(code), secrets), _redact(str(message), secrets),
                                  _redact(details, secrets))
         return payload
+
+    def _retry_wait(self, delay):
+        if self.deadline is not None:
+            delay = min(delay, max(0, self.deadline - time.monotonic()))
+        time.sleep(delay)
 
     def login(self, username, password):
         if not isinstance(username, str) or not username.strip() or not isinstance(password, str) or not password:
