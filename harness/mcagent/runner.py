@@ -46,7 +46,7 @@ DEFAULT_GOAL = "从空背包开始，通过采集木头，合成并获得 crafti
 DEFAULT_LOG_FILE = Path(__file__).resolve().parents[2] / "test" / "trajectory.jsonl"
 # Outcomes that mean the session is over rather than paused.
 SESSION_END_OUTCOMES = {"complete", "time_budget", "step_budget", "emergency_stop"}
-OBSERVE_RADIUS = 48
+OBSERVE_RADIUS = 64
 OBSERVE_BLOCK_LIMIT = 80
 # Craft/window requests on the live server routinely take several seconds and
 # occasionally tens of seconds; the old 30s client cut them off even though the
@@ -217,6 +217,10 @@ class Runner:
         self._resource_hint = None
         # Steps queued by a multi-step plan, executed without another model call.
         self._step_queue = []
+        # Three-stage pipeline: predict a batch -> filter it statically -> run it.
+        self._raw_queue = []       # predicted steps, unchecked
+        self._ready_queue = []     # filtered steps, safe to run
+        self._predict_box = None   # in-flight prediction thread
         self.keep_connected, self.session_poll_seconds = keep_connected, session_poll_seconds
         self.session_wait_seconds = session_wait_seconds
         self._next_step = 1
@@ -916,6 +920,75 @@ class Runner:
             self._resource_hint = [{k: h[k] for k in ("name", "pos", "distance")}
                                    for h in hits[:5]]
 
+    # ---- three-stage plan pipeline -------------------------------------
+    PIPELINE_BATCH = 8
+
+    def _start_predict(self):
+        """Stage 1: ask the model for a batch of steps."""
+        if not _PREFETCH_ENABLED or self._predict_box is not None:
+            return
+        if len(self._raw_queue) + len(self._ready_queue) > 3:
+            return                      # plenty buffered
+        try:
+            import threading as _threading
+            snapshot = _planner_world(self.world or {}, self.goal_item)
+            done = _threading.Event()
+            box = {"done": done, "decision": None, "error": None}
+
+            def infer():
+                try:
+                    box["decision"] = self.planner.decide(snapshot)
+                except BaseException as exc:  # noqa: BLE001
+                    box["error"] = exc
+                finally:
+                    done.set()
+
+            _threading.Thread(target=infer, name="mcagent-predict",
+                              daemon=True).start()
+            self._predict_box = box
+        except Exception:
+            self._predict_box = None
+
+    def _collect_predict(self):
+        """Move a finished prediction into the raw queue; split steps."""
+        box = self._predict_box
+        if not isinstance(box, dict) or not box["done"].is_set():
+            return
+        self._predict_box = None
+        decision = box.get("decision")
+        if not isinstance(decision, dict):
+            return
+        if decision.get("action") == "batch":
+            steps = list((decision.get("args") or {}).get("steps") or [])
+        else:
+            steps = [decision]
+        self._raw_queue.extend(steps)
+
+    def _filter_raw(self):
+        """Stage 2: keep only steps the executor can actually run."""
+        ready = []
+        for step in self._raw_queue:
+            if not isinstance(step, dict):
+                continue
+            name = step.get("action")
+            args = step.get("args") or {}
+            if not isinstance(name, str):
+                continue
+            if name == "batch":
+                continue
+            if name not in (ACTIONS if hasattr(self, "ACTIONS") else ()) and name not in {
+                    "wait", "move_to", "dig", "place", "craft", "attack", "equip",
+                    "use_item", "drop", "pillar", "posture", "interact",
+                    "window/act", "find_blocks", "get_block"}:
+                continue
+            if name in {"move_to", "dig", "place"} and not isinstance(args.get("pos"), (list, str)):
+                if name != "place":
+                    continue
+            ready.append(step)
+        self._raw_queue = []
+        if ready:
+            self._ready_queue.extend(ready)
+
     def _take_prefetch(self, timeout=8.0):
         """The prefetched decision, waiting briefly for it to finish.
 
@@ -1076,7 +1149,14 @@ class Runner:
                     show_progress("planning", step=step)
                 if hasattr(self.planner, "set_deadline"):
                     self.planner.set_deadline(deadline)
-                if self._step_queue:
+                self._collect_predict()
+                self._filter_raw()
+                if self._ready_queue:
+                    decision = self._ready_queue.pop(0)
+                    self.record({"type": "pipeline_step", "step": step,
+                                 "action": decision.get("action"),
+                                 "left": len(self._ready_queue)})
+                elif self._step_queue:
                     decision = self._step_queue.pop(0)
                     self.record({"type": "queued_step", "step": step,
                                  "action": decision.get("action"),
@@ -1210,6 +1290,7 @@ class Runner:
                     execution = self.executor.execute(decision, self.world, deadline=deadline)
             # Start the next decision now, while the result is being handled.
             self._start_prefetch()
+            self._start_predict()
             self._start_resource_probe()
             if execution["status"] != "success" and self._step_queue:
                 # A queued plan is built on the observation before the failed
