@@ -1465,15 +1465,17 @@ def _stack_material(counts):
     # Dirt is genuinely worthless; never reserve it.
     if counts.get("dirt", 0) > 0:
         return "dirt"
-    candidates = (_STACK_PRIORITY + tuple(_STACK_DIG_PREFERENCE)
-                  + tuple(name for name in counts if name.endswith("_planks")))
+    # Planes are never a step: a plank is a table, a pickaxe or a stick, and
+    # those are worth more than one block of height.
+    candidates = _STACK_PRIORITY + tuple(_STACK_DIG_PREFERENCE)
     for name in candidates:
+        if name.endswith(("_planks", "_log", "_wood")):
+            continue
         have = counts.get(name, 0)
         if have <= 0:
             continue
         need = max(SURPLUS_TARGETS.get(name, 0),
-                   _STACK_RESERVED_ALL.get(name, 0),
-                   _STACK_RESERVED.get(name, 0))
+                   _STACK_RESERVED_ALL.get(name, 0))
         if have > need:
             return name
     return None
