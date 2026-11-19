@@ -708,7 +708,11 @@ def seal_shaft_decision(world):
     place a cap one cell over the head.
     """
     home = _pos(world)
-    if home is None or home[1] > 56:
+    if home is None:
+        return None
+    # Any depth below the surface has a shaft problem; the old y>56 guard meant
+    # the deep mines (y=80+) were never sealed at all.
+    if home[1] > 100:
         return None
     above = _block_at(world, [float(home[0]), float(home[1] + 1), float(home[2])])
     if above is not None and above.get("name") not in AIR_BLOCKS:
@@ -994,9 +998,12 @@ def survival_decision(world, allow_fight=False):
             flees = flee_decision(world, closest, FLEE_MAX_RADIUS)
             if flees is not None:
                 return flees
+            here = _pos(world)
+            if here is None:
+                return None
             return {"reason": "critical health, cornered: keep moving",
                     "action": "move_to",
-                    "args": {"pos": [int(home[0]) + 3, int(home[1]), int(home[2])],
+                    "args": {"pos": [int(here[0]) + 3, int(here[1]), int(here[2])],
                              "range": 1}}
         return food_decision(world)
 
@@ -1030,9 +1037,12 @@ def survival_decision(world, allow_fight=False):
         if patrol is not None:
             patrol["reason"] = "creeper in reach: keep moving"
             return patrol
+        here = _pos(world)
+        if here is None:
+            return None
         return {"reason": "creeper in reach: back away",
                 "action": "move_to",
-                "args": {"pos": [int(home[0]) + 4, int(home[1]), int(home[2])],
+                "args": {"pos": [int(here[0]) + 4, int(here[1]), int(here[2])],
                          "range": 1}}
 
     # Melee: get to 16 blocks; if it is still coming, keep going to 32 and hide.
@@ -1267,9 +1277,12 @@ def wander_decision(world):
         if ceiling is not None:
             ceiling["reason"] = "wander blocked everywhere; break out upward"
             return ceiling
+        here = _pos(world)
+        if here is None:
+            return None
         return {"reason": "wander blocked everywhere; dig forward",
                 "action": "dig",
-                "args": {"pos": [int(home[0]) + 1, int(home[1]), int(home[2])],
+                "args": {"pos": [int(here[0]) + 1, int(here[1]), int(here[2])],
                          "collect": True}}
     # Keep heading away from where we started: the sign of the current cell
     # decides, so the trip grows instead of doubling back.  A blocked heading

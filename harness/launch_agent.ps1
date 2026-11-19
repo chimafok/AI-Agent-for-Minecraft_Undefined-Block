@@ -22,7 +22,25 @@ if (Test-Path $traj) {
     if (Test-Path $report) {
         Copy-Item $report (Join-Path $runsDir "$stamp-exit.txt") -Force
     }
-    Write-Host "archived previous run as $stamp" -ForegroundColor Gray
+    # A short digest beats a 200MB copy: last few events + the goal.
+    $summaryPath = Join-Path $runsDir "$stamp-summary.txt"
+    $tail = Get-Content $traj -Tail 200 -ErrorAction SilentlyContinue
+    $actions = @()
+    foreach ($line in $tail) {
+        if ($line -match '"decision":\s*\{"action":\s*"([a-z_/]+)"') {
+            $actions += $matches[1]
+        }
+    }
+    $counts = $actions | Group-Object | Sort-Object Count -Descending |
+        Select-Object -First 6 | ForEach-Object { "$($_.Name)x$($_.Count)" }
+    $text = @(
+        "run: $stamp",
+        "recent actions: " + ($counts -join ", "),
+        "exit report:"
+    )
+    if (Test-Path $report) { $text += (Get-Content $report -ErrorAction SilentlyContinue) }
+    $text | Set-Content $summaryPath -Encoding UTF8
+    Write-Host "archived previous run as $stamp (summary written)" -ForegroundColor Gray
 }
 
 # 2) Keep only the five newest run archives

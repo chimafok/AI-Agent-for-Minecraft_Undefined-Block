@@ -87,6 +87,16 @@ def configure_output():
 
 _AIR_BLOCKS = ("air", "cave_air", "void_air")
 
+# Every action name the pipeline filter accepts: the shared API's ACTIONS plus
+# the local observe/query endpoints and the harness-local wait.
+_RUNNABLE_ACTIONS = {
+    "attack", "chat", "connect", "craft", "dig", "disconnect", "dismount",
+    "drop", "equip", "interact", "move_to", "pillar", "place", "posture",
+    "shoot", "stop", "use_item", "window/act",
+    "wait", "find_blocks", "get_block", "get_entities", "advancements",
+    "inventory", "status", "events", "window/view",
+}
+
 
 _PREFETCH_ENABLED = os.environ.get("MC_AGENT_PREFETCH", "1").strip() in {"1", "true", "yes"}
 
@@ -507,6 +517,16 @@ class Runner:
         except KeyboardInterrupt:
             self.record({"type": "stop", "why": "interrupted"})
             raise
+        except BaseException as exc:  # noqa: BLE001 - a crash must not vanish
+            # A bug in any layer should not end the game: log it, give the world
+            # a moment, and report a resumable outcome so the loop can continue.
+            import traceback
+            detail = traceback.format_exc()[-1500:]
+            self.record({"type": "crash", "error": {"code": type(exc).__name__,
+                                                    "message": str(exc)[:400],
+                                                    "trace": detail}})
+            self._write_exit_report("crash", f"{type(exc).__name__}: {str(exc)[:200]}")
+            return "crash"
         finally:
             self._running = False
 
@@ -1017,10 +1037,7 @@ class Runner:
                 continue
             if name == "batch":
                 continue
-            if name not in (ACTIONS if hasattr(self, "ACTIONS") else ()) and name not in {
-                    "wait", "move_to", "dig", "place", "craft", "attack", "equip",
-                    "use_item", "drop", "pillar", "posture", "interact",
-                    "window/act", "find_blocks", "get_block"}:
+            if name not in _RUNNABLE_ACTIONS:
                 continue
             if name in {"move_to", "dig", "place"} and not isinstance(args.get("pos"), (list, str)):
                 if name != "place":
@@ -1573,8 +1590,19 @@ def main(argv=None):
             # executor are not fought over.
             runner.executor = DirectExecutor(api, sleep=time.sleep, clock=time.monotonic)
             runner.survival_recovery = False
-        result = runner.run()
-        print(json.dumps({"outcome": result, "trace": opts.log}, ensure_ascii=False))
+        # A crash is a bug to survive, not an exit condition: wait and retry a
+        # few times before letting the process end.
+        crashes = 0
+        while True:
+            result = runner.run()
+            if result != "crash" or crashes >= 3:
+                break
+            crashes += 1
+            print(json.dumps({"type": "crash_retry", "attempt": crashes,
+                              "wait_s": 5}, ensure_ascii=False), flush=True)
+            time.sleep(5)
+        print(json.dumps({"outcome": result, "trace": opts.log,
+                          "crash_retries": crashes}, ensure_ascii=False))
         return 0 if result == "complete" else 2
     finally:
         if not opts.offline_demo:
