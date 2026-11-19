@@ -184,11 +184,17 @@ class StrategyPlanner:
         return decode_decision(json.dumps(decision, ensure_ascii=False))
 
     def _attach_evidence(self, decision):
-        """Verify a computed coordinate live and ship the proof with it.
+        """Ask member A to LOOK at the cell, then hand the observation back.
 
-        The strategy is allowed to compute cells (underfoot, overhead, a step
-        away) as long as it proves them first; the executor accepts either an
-        observed block or a get_block proof attached here.
+        The strategy computes cells (underfoot, overhead, a step sideways) that
+        the periodic observation cannot cover.  Rather than invent a private
+        proof format for C to validate, we do what a brain does with eyes: ask
+        A for one more look and record the answer as ordinary observation data.
+        The coordinate is then grounded exactly like every other target, and the
+        executor needs no special case.
+
+        The observation is attached under ``observations``; the runner records
+        it into the world ledger before acting.
         """
         if self.api is None:
             return decision
@@ -203,16 +209,11 @@ class StrategyPlanner:
             result = self.api.observe("get_block", {"pos": cell})
         except (RuntimeError, OSError, ValueError):
             return decision
-        name = result.get("name") if isinstance(result, dict) else None
-        if not isinstance(name, str) or not name:
+        if not isinstance(result, dict):
             return decision
-        is_air = name in {"air", "cave_air", "void_air"}
-        # Walking to a cell is legal even when it is empty -- that is how the
-        # bot picks up a drop sitting where the block used to be.  Digging air
-        # is not, so only move_to gets the air proof.
-        if is_air and decision.get("action") != "move_to":
-            return decision
-        args["evidence"] = {"endpoint": "get_block", "name": name, "pos": cell}
+        decision.setdefault("observations", []).append(
+            {"endpoint": "get_block", "args": {"pos": cell},
+             "result": result})
         return decision
 
 

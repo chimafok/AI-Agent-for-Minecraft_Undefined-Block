@@ -771,6 +771,15 @@ class Runner:
                 decision = decide_with_safety(self.planner, snapshot, deadline=deadline,
                                               clock=self.clock, check_safety=self._poll_planning_safety)
                 decision = decode_decision(json.dumps(decision, ensure_ascii=False))
+                # The planner may have asked A for one extra look at a computed
+                # cell.  Record it like any other observation, so that cell is
+                # grounded data rather than a private proof format.
+                for probe in decision.pop("observations", []) or []:
+                    try:
+                        record_observation(self.world, probe["endpoint"],
+                                           probe["result"], args=probe.get("args"))
+                    except (KeyError, TypeError, ValueError):
+                        continue
                 name, args = decision["action"], decision["args"]
             except PlanningInterrupted as exc:
                 self._planning_inflight = exc.inflight
