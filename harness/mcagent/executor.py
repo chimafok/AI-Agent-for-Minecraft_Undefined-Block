@@ -26,9 +26,9 @@ _SUPPORTED = {"dig", "craft", "move_to", "place", "equip", "use_item",
               "window/view", "window/act", "pillar"} | _ACK_ACTIONS
 _ADMIN = {"chat", "connect", "disconnect", "stop"}
 _ARGUMENTS = {
-    "craft": {"item", "count"},
+    "craft": {"item", "count", "station_pos"},
     "dig": {"pos", "x", "y", "z", "collect", "timeout", "expected_item"},
-    "move_to": {"pos", "x", "y", "z", "range", "timeout", "entity_id"},
+    "move_to": {"pos", "x", "y", "z", "range", "timeout", "entity_id", "arrive_within"},
     "place": {"item", "pos", "x", "y", "z", "timeout"},
     "equip": {"item", "slot"},
     "use_item": {"item"},
@@ -440,15 +440,28 @@ class ActionManager:
 
     def _prepare(self, world, name, args):
         inventory = world["inventory"]
+        arrive_within = args.pop("arrive_within", None) if name == "move_to" else None
+        if arrive_within is not None and (
+                type(arrive_within) not in (int, float) or not math.isfinite(arrive_within)
+                or arrive_within <= 0 or "pos" not in args):
+            raise ValueError("arrive_within 要求 pos 和有限的正数距离")
         positioned_action = name in {"attack", "shoot", "interact"} and any(
             key in args for key in ("pos", "x", "y", "z", "entity_id"))
         target = (self._target(world, name, args) if positioned_action or
                   name in {"dig", "move_to", "window/view", "window/act"} else None)
         check_survival(name, world["status"], inventory, target)
         if name == "craft":
+            station_pos = args.pop("station_pos", None)
             spec = prepare_craft(args, inventory)
-            if spec["needs_table"] and not any(map(within_reach, stations(world, "crafting_table"))):
-                raise MinecraftError("need_crafting_table", "需要在合成距离内的工作台")
+            if station_pos is not None and (not spec["needs_table"] or not valid_position(station_pos, block=True)):
+                raise ValueError("station_pos 要求需要工作台的配方和有效坐标")
+            if spec["needs_table"]:
+                tables = stations(world, "crafting_table")
+                nearest = tables[0] if tables and within_reach(tables[0]) else None
+                if station_pos is not None and (nearest is None or list(station_pos) != list(nearest["pos"])):
+                    raise MinecraftError("station_changed", "最近的可用工作台已改变，请重新规划")
+                if nearest is None:
+                    raise MinecraftError("need_crafting_table", "需要在合成距离内的工作台")
         elif name == "dig":
             expected_item = args.pop("expected_item", None)
             if expected_item is not None and (not isinstance(expected_item, str) or not expected_item.strip()):
@@ -464,6 +477,7 @@ class ActionManager:
             walk = target.get("type") != "item" and not world["status"].get("in_vehicle")
             spec = {"kind": "position", "pos": deepcopy(target["pos"]),
                     "range": args.get("range", 1 if walk else 2),
+                    "arrive_within": arrive_within,
                     "horizontal": "entity_id" not in args and "pos" not in args and "y" not in args,
                     "walk": walk}
             if "entity_id" in args:
@@ -567,6 +581,10 @@ class ActionManager:
             axes = (0, 2) if spec["horizontal"] else (0, 1, 2)
             target = spec["pos"]
             distance = math.dist([pos[i] for i in axes], [target[i] for i in axes])
+            if (reach := spec.get("arrive_within")) is not None:
+                if verification is not None:
+                    verification.update(distance=distance, required_distance=reach)
+                return distance <= reach
             if not spec.get("walk"):
                 return distance <= spec["range"] + 0.1
             # goNear 可在三维近距离内直接返回；寻路终点则按脚下方块格判定。

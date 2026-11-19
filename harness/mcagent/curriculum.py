@@ -11,7 +11,7 @@ from .exploration import rank_targets
 from .recovery import spatial_attempt
 from .skills.smelting import smelt
 from .skills.survival import FOOD_PRIORITY
-from .skills.workstations import APPROACH_RANGE, placement, stations, within_reach
+from .skills.workstations import WORKSTATION_REACH, failed_crafting_table, placement, stations, within_reach
 
 
 class PlanBlocked(RuntimeError):
@@ -33,10 +33,12 @@ TABLE = "crafting_table"
 FURNACE = "furnace"
 RESOURCES = {**task_graph.GATHER_BLOCKS, "cobblestone": ("stone", "cobblestone")}
 SEARCH_RADII = (24, 48, 64)
+RESOURCE_REACH = 3
 ROUTE_FAILURES = {"path_not_found", "stalled", "postcondition_failed", "out_of_reach",
-                  "no_such_entity", "nothing_to_dig", "invalid_target", "target_attempt_exhausted"}
+                  "out_of_range", "no_such_entity", "nothing_to_dig", "dig_unconfirmed",
+                  "invalid_target", "target_attempt_exhausted"}
 PLACEMENT_FAILURES = {"no_support", "occupied", "blocked_by_self", "place_failed", "ungrounded_target"}
-CRAFT_FAILURES = {"need_crafting_table", "missing_ingredients", "no_window", "no_recipe"}
+CRAFT_FAILURES = {"missing_ingredients", "no_recipe"}
 
 
 class SkillLibrary:
@@ -53,8 +55,16 @@ class SkillLibrary:
                         for action, pos, reach in observation.get("exhausted_targets", [])}
         self.blocked.update(spatial_attempt(row) for row in self.recent
                             if row.get("action") in {"dig", "move_to"}
+                            and ("arrive_within" not in row["args"]
+                                 or tuple(row.get("route_origin") or self.feet or ()) == self.feet)
                             and (row.get("error") or {}).get("code") in ROUTE_FAILURES)
         self.workstations = {name: stations(self.world, name) for name in (TABLE, FURNACE)}
+        self.failed_tables = {tuple(pos) for pos in observation.get("failed_workstations", [])}
+        for row in self.recent:
+            if row.get("action") == "craft":
+                pos = failed_crafting_table(row, row.get("error") or {})
+                if pos:
+                    self.failed_tables.add(pos)
 
     def allowed(self, step):
         key = spatial_attempt(step.decision())
@@ -73,11 +83,23 @@ class SkillLibrary:
                 return True
         return False
 
+    def nearby_station(self, name):
+        targets = self.workstations.get(name, ())
+        if name == TABLE:
+            # The API chooses the closest table even if it failed earlier.
+            return (targets[0] if targets and within_reach(targets[0])
+                    and tuple(targets[0]["pos"]) not in self.failed_tables else None)
+        return next((target for target in targets if within_reach(target)), None)
+
     def approaches(self, name):
-        steps = [SkillStep("approach_station", name, "move_to", {"pos": t["pos"], "range": APPROACH_RANGE})
-                 for t in self.workstations[name] if not within_reach(t)
-                 and not any(action == "move_to" and pos == tuple(t["pos"])
-                             for action, pos, _ in self.blocked)]
+        targets = self.workstations[name]
+        switching_table = name == TABLE and targets and tuple(targets[0]["pos"]) in self.failed_tables
+        reach = 1.5 if switching_table else WORKSTATION_REACH
+        steps = [SkillStep("approach_station", name, "move_to",
+                           {"pos": target["pos"], "range": 1 if switching_table else 3,
+                            "arrive_within": reach})
+                 for target in targets if target["distance"] > reach
+                 and (name != TABLE or tuple(target["pos"]) not in self.failed_tables)]
         return [step for step in steps if self.allowed(step)]
 
     def ensure_station(self, name):
@@ -90,8 +112,7 @@ class SkillLibrary:
         return self.approaches(name)
 
     def plan(self, objective, *, advancement=False, count=1):
-        placed = {name for name, targets in self.workstations.items()
-                  if any(map(within_reach, targets)) or self.approaches(name)}
+        placed = {name for name in self.workstations if self.nearby_station(name) or self.approaches(name)}
         if advancement:
             plan = task_graph.plan_for_advancement(objective, self.counts, stations_placed=placed)
         else:
@@ -106,7 +127,7 @@ class SkillLibrary:
         for job in plan["craft"]:
             recipe = task_graph.RECIPES[job["abstract"]]
             station = recipe["station"]
-            nearby = next((t for t in self.workstations.get(station, ()) if within_reach(t)), None)
+            nearby = self.nearby_station(station)
             if job["kind"] == "smelt" and nearby:
                 action = smelt(job["item"], nearby["pos"], self.counts, self.recent)
                 if action:
@@ -123,7 +144,10 @@ class SkillLibrary:
                     return preparation
                 continue
             if job["kind"] == "craft":
-                step = SkillStep("craft", job["item"], "craft", {"item": job["item"], "count": recipe["output"]})
+                args = {"item": job["item"], "count": recipe["output"]}
+                if station == TABLE:
+                    args["station_pos"] = nearby["pos"]
+                step = SkillStep("craft", job["item"], "craft", args)
                 if not self.craft_rejected(step):
                     return [step]
                 if station and (preparation := self.ensure_station(station)):
@@ -155,11 +179,12 @@ class SkillLibrary:
                   or (self.feet and (p := target["pos"])[0] == self.feet[0]
                       and p[2] == self.feet[2] and p[1] < self.feet[1])):
                 continue
-            elif target["distance"] <= 2.5:
+            elif target["distance"] <= RESOURCE_REACH:
                 expected = target["name"] if resource == "log" else item
                 step = SkillStep("collect", expected, "dig", {**target["dig"], "expected_item": expected})
             else:
-                step = SkillStep("approach_resource", item, "move_to", {"pos": target["pos"], "range": 2})
+                step = SkillStep("approach_resource", item, "move_to",
+                                 {"pos": target["pos"], "range": 1, "arrive_within": RESOURCE_REACH})
             if self.allowed(step):
                 choices.append(step)
         if choices:

@@ -10,6 +10,7 @@ import time
 from collections import Counter
 from copy import deepcopy
 from datetime import datetime, timezone
+from math import floor
 from pathlib import Path
 from uuid import uuid4
 
@@ -26,6 +27,7 @@ from .recovery import RecoveryPolicy, sanitize, spatial_attempt
 from .state import RunnerLease
 from .runtime_planner import PlanningInterrupted, decide_with_safety
 from .skills.crafting import LOGS
+from .skills.workstations import failed_crafting_table
 from .simulation import FakeAPI, StorySimulation
 
 # Stations are placed by us, so they must be watched too: without them in the
@@ -55,7 +57,7 @@ TARGET_FAILURES = {"postcondition_failed", "path_not_found", "stalled", "out_of_
                    "protected_region"}
 REPLANNABLE_ACTION_ERRORS = TARGET_FAILURES | {
     "ungrounded_target", "invalid_target", "missing_tool", "missing_ingredients", "missing_item",
-    "need_crafting_table", "need_furnace", "inventory_full", "unsupported_skill", "unsupported_recipe",
+    "need_crafting_table", "station_changed", "need_furnace", "inventory_full", "unsupported_skill", "unsupported_recipe",
     "no_recipe", "no_window", "no_support", "occupied", "place_failed", "blocked_by_self",
     "not_loaded", "not_hungry", "cannot_use", "need_block_target", "bad_args", "invalid_decision",
     "survival_risk", "target_attempt_exhausted",
@@ -260,6 +262,8 @@ class Runner:
         self._next_step = 1
         self._last_stop_error = None
         self._exhausted_targets = {}
+        self._failed_skill_routes = {}
+        self._failed_crafting_tables = {}
 
     def record(self, row):
         if row.get("type") == "stop":
@@ -373,10 +377,13 @@ class Runner:
         pending = next((goal for goal in self.goal_advancements if goal not in self.advancements), None)
         if pending:
             snapshot["goal_advancement"] = pending
-        exhausted = [attempt[1:] for attempt in self._exhausted_targets
-                     if attempt[0] == status.get("dimension")]
+        dimension = status.get("dimension")
+        exhausted = [attempt[1:] for attempt in self._exhausted_targets if attempt[0] == dimension]
+        exhausted.extend(self._failed_skill_routes.get(self._route_origin(status), ()))
         if exhausted:
             snapshot["exhausted_targets"] = exhausted
+        if tables := self._failed_crafting_tables.get(dimension):
+            snapshot["failed_workstations"] = sorted(tables)
         return snapshot
 
     def _update_advancements(self, world):
@@ -457,6 +464,11 @@ class Runner:
         attempt = spatial_attempt(decision)
         return (self.world["status"].get("dimension"), *attempt) if attempt else None
 
+    @staticmethod
+    def _route_origin(status):
+        pos = status.get("pos")
+        return (status.get("dimension"), tuple(map(floor, pos))) if valid_position(pos) else None
+
     def _recover(self, error, decision, step, deadline, *, known_failure=False, retry_until_deadline=False):
         now = self.clock()
         plan = self.recovery.handle(error, decision=decision, now=now, remaining_seconds=deadline - now,
@@ -465,7 +477,8 @@ class Runner:
             code = error["code"]
             target = self._target_attempt(decision) if code in TARGET_FAILURES else None
             if target is not None:
-                self._exhausted_targets[target] = code
+                if "arrive_within" not in decision["args"]:
+                    self._exhausted_targets[target] = code
                 plan = {"action": "replan", "reason": "target_attempt_exhausted", "delay": 0}
             elif self.keep_connected and code in REPLANNABLE_ACTION_ERRORS:
                 plan = {"action": "replan", "reason": "action_attempt_exhausted", "delay": 0}
@@ -708,6 +721,8 @@ class Runner:
             self.known_positions.clear()
             self.recent.clear()
             self._exhausted_targets.clear()
+            self._failed_skill_routes.clear()
+            self._failed_crafting_tables.clear()
             self.advancements.clear()
             self.consecutive_failures = 0
             self.executor.invalidate_life_context()
@@ -980,6 +995,15 @@ class Runner:
                 execution = self.executor.execute(decision, self.world, deadline=deadline)
             self.events_seq = max(self.events_seq, self.world.get("events", {}).get("last_seq", 0))
             result, error = execution["result"], execution["error"]
+            route_origin = None
+            if name == "move_to" and "arrive_within" in args:
+                route_origin = self._route_origin(snapshot["world"]["status"])
+            if error and execution["status"] == "failed":
+                if route_origin and error["code"] in TARGET_FAILURES:
+                    self._failed_skill_routes.setdefault(route_origin, set()).add(spatial_attempt(decision))
+                if table := failed_crafting_table(decision, error):
+                    dimension = snapshot["world"]["status"].get("dimension")
+                    self._failed_crafting_tables.setdefault(dimension, set()).add(table)
             if execution["status"] == "success":
                 self.consecutive_failures = 0
                 self.recovery.resolved(decision)
@@ -999,6 +1023,8 @@ class Runner:
                 "result": condensed(result) if result is not None else None,
                 "error": error
             })
+            if route_origin:
+                self.recent[-1]["route_origin"] = route_origin[1]
             self.recent = self.recent[-8:]
             if execution.get("emergency"):
                 stop = self._handle_safety(execution["emergency"], step, deadline,

@@ -8,18 +8,32 @@ from .survival import SOLID_FLOORS
 
 
 WORKSTATION_REACH = 4.5
-APPROACH_RANGE = 3
+STATION_FAILURES = {"need_crafting_table", "no_window", "stalled", "path_not_found",
+                    "out_of_reach", "out_of_range"}
 PLACEMENT_CELLS = ((1, 0), (0, 1), (-1, 0), (0, -1))
 FREE_CELLS = {"air", "cave_air"}
 CLEARABLE = SOLID_FLOORS - {"sand", "gravel"}
 
 
 def stations(world, name):
+    # /craft opens a table automatically. Use the nearest observed table for
+    # the same choice when preparing a craft or attributing a failure.
+    if name == "crafting_table":
+        return rank_targets(world, [name], limit=64, risk_weight=0)
     return rank_targets(world, [name], limit=64)
 
 
 def within_reach(target):
     return target["distance"] <= WORKSTATION_REACH
+
+
+def failed_crafting_table(decision, error):
+    if decision["action"] != "craft" or error.get("code") not in STATION_FAILURES:
+        return None
+    table = error.get("details", {}).get("table")
+    if not valid_position(table, block=True):
+        table = decision["args"].get("station_pos")
+    return tuple(table) if valid_position(table, block=True) else None
 
 
 def placement(world, name, recent):

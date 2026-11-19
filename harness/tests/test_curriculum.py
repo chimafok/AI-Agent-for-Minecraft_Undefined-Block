@@ -42,6 +42,24 @@ class CurriculumTest(TestCase):
         decision = CurriculumPlanner(goal_item="cobblestone").decide(obs)
         self.assertEqual(decision["args"]["pos"], [1, 64, 0])
 
+    def test_digs_tree_at_logged_position_instead_of_moving_again(self):
+        tree = [-12322, 84, -12236]
+        obs = snapshot([-12321.5, 84, -12233.4], blocks=[("birch_log", tree)])
+        decision = CurriculumPlanner(goal_item="crafting_table").decide(obs)
+        self.assertEqual(decision["action"], "dig")
+        self.assertEqual(decision["args"], {"pos": tree, "collect": True, "expected_item": "birch_log"})
+
+    def test_stalled_table_is_rebuilt_when_no_other_table_is_available(self):
+        table = [-12324, 78, -12224]
+        obs = snapshot([-12321.4, 78, -12224.5], blocks=[("crafting_table", table)],
+                       counts={"cobblestone": 4, "oak_planks": 3, "stick": 2, "oak_log": 1})
+        planner = CurriculumPlanner(goal_item="stone_pickaxe")
+        craft = planner.decide(obs)
+        self.assertEqual(craft["args"]["station_pos"], table)
+        obs["recent"] = [{**craft, "error": {"code": "stalled"}},
+                         {"action": "move_to", "args": {"pos": [-12321, 78, -12225]}, "error": None}]
+        self.assertEqual(planner.decide(obs)["args"], {"item": "oak_planks", "count": 4})
+
     def test_model_returns_an_option_index_and_cannot_supply_game_arguments(self):
         class Model:
             timeout = 20

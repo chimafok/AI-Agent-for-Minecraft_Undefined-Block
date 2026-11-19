@@ -44,19 +44,19 @@ class AdvancementChainTest(TestCase):
         self.assertTrue(all(row["execution"]["verification"]["verified"] for row in traces
                             if row["decision"]["action"] in {"dig", "craft", "window/act"}))
 
-    def test_exhausted_walk_switches_trees_instead_of_digging_stone(self):
-        class TwoTrees(FakeAPI):
-            blocked_tree = [3, 64, 0]
-            wood_pos = [6, 64, 0]
+    def test_noop_walk_is_rejected_and_unreachable_trees_stay_blocked(self):
+        class UnreachableTrees(FakeAPI):
+            blocked_trees = [[x, 64, 0] for x in range(3, 12)]
+            wood_pos = [13, 64, 0]
 
             def __init__(self):
                 super().__init__()
                 self.wood_pos = type(self).wood_pos
-                self.pos = [0, 64, 0]
+                self.pos = [0, 64, 0.9]
                 self.walks = []
 
             def observe(self, name, args=None):
-                blocks = [("oak_log", self.blocked_tree), ("oak_log", self.wood_pos), ("stone", [1, 64, 0])]
+                blocks = [("oak_log", pos) for pos in [*self.blocked_trees, self.wood_pos]]
                 if name == "find_blocks":
                     return {"blocks": [{"name": block, "pos": pos} for block, pos in blocks]}
                 if name == "get_block":
@@ -69,19 +69,71 @@ class AdvancementChainTest(TestCase):
 
             def act(self, name, args):
                 if name == "move_to":
-                    destination = args.get("pos") or [args["x"], self.pos[1], args["z"]]
+                    destination = args["pos"]
+                    if "arrive_within" in args:
+                        raise AssertionError("arrive_within is local to the harness")
                     self.walks.append(destination)
-                    if destination == self.blocked_tree:
-                        raise MinecraftError("path_not_found", "first tree is unreachable")
-                    self.pos = [5, 64, 0]
+                    if destination == self.blocked_trees[0]:
+                        return {"pos": self.pos}
+                    if destination in self.blocked_trees:
+                        raise MinecraftError("path_not_found", "tree is unreachable")
+                    self.pos = [14, 64, 0]
                     return {"pos": self.pos}
                 return super().act(name, args)
 
-        api = TwoTrees()
+        api = UnreachableTrees()
         with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "alternate-tree.jsonl"
             Runner(api, CurriculumPlanner(), goal_advancements=(GOALS[-1],),
-                   max_steps=3, recovery_max_attempts=2, sleep=lambda _: None,
-                   log_file=Path(directory) / "alternate-tree.jsonl").run()
-        self.assertEqual(api.walks, [api.blocked_tree, api.wood_pos])
+                   max_steps=11, keep_connected=True, sleep=lambda _: None, log_file=path).run()
+            rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        first = next(row for row in rows if row["type"] == "trace")
+        self.assertEqual(first["error"]["code"], "postcondition_failed")
+        self.assertGreater(first["execution"]["verification"]["distance"], 3)
+        self.assertEqual(api.walks, [*api.blocked_trees, api.wood_pos])
         self.assertEqual(api.actions, ["dig"])
         self.assertEqual(api.items["oak_log"], 1)
+
+    def test_stalled_craft_approaches_another_table_and_completes(self):
+        class TwoTables(StorySimulation):
+            first_table = [1, 64, 0]
+            second_table = [-3, 64, 0]
+
+            def __init__(self):
+                super().__init__()
+                self.blocks[tuple(self.first_table)] = "crafting_table"
+                self.blocks[tuple(self.second_table)] = "crafting_table"
+                self.items.update({"cobblestone": 3, "stick": 2})
+                self.pos = [0, 64, 0]
+
+            def observe(self, name, args=None):
+                result = super().observe(name, args)
+                if name == "status":
+                    result["pos"] = self.pos
+                return result
+
+            def act(self, name, args):
+                if name == "move_to":
+                    self.pos = [-3, 64, 1]
+                    return {"pos": self.pos}
+                if name == "craft":
+                    if args != {"item": "stone_pickaxe", "count": 1}:
+                        raise AssertionError(f"Unexpected API craft arguments: {args}")
+                    if self.pos == [0, 64, 0]:
+                        raise MinecraftError("stalled", "pathfinder made no progress")
+                return super().act(name, args)
+
+        api = TwoTables()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "alternate-table.jsonl"
+            outcome = Runner(api, CurriculumPlanner(), goal_advancements=(GOALS[1],),
+                             max_steps=3, sleep=lambda _: None, log_file=path).run()
+            rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        traces = [row for row in rows if row["type"] == "trace"]
+        self.assertEqual(outcome, "complete", [(row["decision"], row["error"]) for row in traces])
+        self.assertEqual([row["decision"]["action"] for row in traces], ["craft", "move_to", "craft"])
+        self.assertEqual(traces[0]["error"]["code"], "stalled")
+        self.assertEqual(traces[0]["decision"]["args"]["station_pos"], api.first_table)
+        self.assertEqual(traces[1]["decision"]["args"]["pos"], api.second_table)
+        self.assertEqual(traces[2]["decision"]["args"]["station_pos"], api.second_table)
+        self.assertEqual(api.items["stone_pickaxe"], 1)
