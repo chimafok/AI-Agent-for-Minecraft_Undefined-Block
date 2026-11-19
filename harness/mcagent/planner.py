@@ -435,10 +435,19 @@ class OpenAIPlanner:
             if reasoning:
                 # Show the model's reasoning in the live stream; it is never
                 # treated as a decision, only as commentary.
-                snippet = str(reasoning).strip()
+                # The terminal view only needs the gist of the reasoning.
+                full = str(reasoning).strip()
+                snippet = full
+                for marker in ("\n\n", "。", ". "):
+                    idx = full.find(marker)
+                    if 40 <= idx <= 160:
+                        snippet = full[:idx + len(marker)]
+                        break
+                if len(snippet) > 180:
+                    snippet = snippet[:180] + "…"
                 print(json.dumps({"type": "thinking",
-                                  "chars": len(snippet),
-                                  "text": snippet[:1200]}, ensure_ascii=False), flush=True)
+                                  "chars": len(full),
+                                  "text": snippet}, ensure_ascii=False), flush=True)
             if not str(content).strip():
                 # Some thinking endpoints put the answer after the reasoning or
                 # return an empty content when the budget ran out.

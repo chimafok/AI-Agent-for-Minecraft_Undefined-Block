@@ -1562,6 +1562,48 @@ def floor_below(world, depth=3):
     return None
 
 
+DIAMOND_Y = 16          # diamonds live below this level
+DIAMOND_PICKAXES = ("iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe")
+
+
+def vertical_dig_decision(world, goal_item=None):
+    """Dig straight down toward the diamond layer once an iron pickaxe exists.
+
+    The strategy had lateral and ceiling digs but nothing that increases depth,
+    so the bot kept farming surface stone at y=73 while the target layer was
+    forty blocks below.
+    """
+    if goal_item not in (None, "diamond", "diamond_pickaxe"):
+        return None
+    home = _pos(world)
+    if home is None or home[1] <= DIAMOND_Y:
+        return None
+    counts = _counts(world)
+    if counts.get("diamond"):
+        return None
+    if not any(counts.get(tool) for tool in DIAMOND_PICKAXES):
+        return None
+    # A hostile mob in the shaft below makes a straight descent a trap.  Tunnels
+    # the bot digs itself are safe; the cave it is about to break into is not.
+    below_gap = None
+    for entity in (world or {}).get("entities") or []:
+        if not isinstance(entity, dict) or entity.get("type") != "hostile":
+            continue
+        pos = entity.get("pos")
+        if not isinstance(pos, list):
+            continue
+        if abs(pos[0] - home[0]) <= 6 and abs(pos[2] - home[2]) <= 6 and pos[1] < home[1] + 1:
+            below_gap = entity.get("dist")
+            break
+    if below_gap is not None:
+        # Tunnel sideways away from the pocket before continuing down.
+        return lateral_dig_decision(world)
+    # Never dig the block under the feet: one column down, then step into it.
+    below = [int(home[0]), int(home[1] - 1), int(home[2])]
+    return {"reason": f"dig down toward the diamond layer (y={DIAMOND_Y})",
+            "action": "dig", "args": {"pos": below, "collect": True}}
+
+
 def lateral_dig_decision(world):
     """Tunnel sideways when straight down is unsafe (a cave or a drop)."""
     pos = _pos(world)
@@ -2457,23 +2499,33 @@ def stage_decision(world, stage, goal_item=None):
         return None
 
     if stage == "mine":
-        # Find the ore.  Underground ore is only visible once we are low
-        # enough, so descending is part of mining rather than a separate task.
-        names = GATHER_BLOCKS.get("raw_iron", ("iron_ore", "deepslate_iron_ore"))
+        # What to mine depends on the pinned goal: the smelt milestones want
+        # iron, diamond wants the deep layer.  The old code always searched for
+        # iron, which is why a diamond run kept farming iron at y=73.
+        goal = (world.get("goal_item") or "") if isinstance(world, dict) else ""
+        if goal in ("diamond", "diamond_pickaxe"):
+            names = ("diamond_ore", "deepslate_diamond_ore")
+            target_y = DIAMOND_Y
+            label = "diamond"
+        else:
+            names = GATHER_BLOCKS.get("raw_iron", ("iron_ore", "deepslate_iron_ore"))
+            target_y = 16
+            label = "iron"
         ore = pick_candidate(world, names)
         if ore:
             decision = gather_decision(world, ore)
             if decision:
                 return decision
-            return {"reason": f"{prefix}dig the ore at {ore.get('pos')}",
+            return {"reason": f"{prefix}dig the {label} ore at {ore.get('pos')}",
                     "action": "find_blocks",
                     "args": {"types": list(names), "radius": SEARCH_RADIUS, "limit": 8}}
         home = _pos(world)
-        if home is not None and home[1] > 24:
-            descend = descend_decision(world, target_y=16)
+        if home is not None and home[1] > target_y:
+            descend = vertical_dig_decision(world, goal) or descend_decision(
+                world, target_y=target_y)
             if descend:
                 return descend
-        return {"reason": f"{prefix}look for iron ore",
+        return {"reason": f"{prefix}look for {label} ore",
                 "action": "find_blocks",
                 "args": {"types": list(names), "radius": SEARCH_RADIUS, "limit": 8}}
 
