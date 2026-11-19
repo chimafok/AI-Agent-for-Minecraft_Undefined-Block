@@ -462,8 +462,14 @@ class Runner:
         resumable = reason in {"hurt_emergency", "low_health", "nearby_hostile", "safety_history_incomplete",
                                "dead", "death_detected", "respawn_detected", "survival_recovered_waiting_model",
                                "safety_unavailable"}
+        # Per-target failures are routine: a path that times out means "pick a
+        # different target", not "end the session".  Only transport/safety
+        # errors used to resume, which is why a single move timeout killed runs.
         resumable |= reason == "recovery_exhausted" and self._last_stop_error in {
-            "busy", "not_ready", "not_connected", "not_loaded", "safety_unavailable", "transport_error"}
+            "busy", "not_ready", "not_connected", "not_loaded", "safety_unavailable",
+            "transport_error", "path_not_found", "stalled", "out_of_reach",
+            "nothing_to_dig", "missing_ingredients", "postcondition_failed",
+            "bridge_error", "missing_item", "need_crafting_table"}
         if not resumable:
             cause = (self._last_stop_error or reason) if reason == "recovery_exhausted" else reason
             if self.executor.has_pending:
