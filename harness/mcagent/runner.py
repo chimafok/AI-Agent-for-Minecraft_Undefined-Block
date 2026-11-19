@@ -780,6 +780,20 @@ class Runner:
                                            probe["result"], args=probe.get("args"))
                     except (KeyError, TypeError, ValueError):
                         continue
+                    cell = (probe.get("args") or {}).get("pos")
+                    if not (isinstance(cell, list) and len(cell) == 3):
+                        continue
+                    self.known_positions.add(tuple(cell))
+                    # rank_targets (and therefore the executor's target list)
+                    # reads world["blocks"], so the cell A just looked at has to
+                    # appear there too -- otherwise the coordinate is "known"
+                    # to the runner but invisible to C.
+                    if probe.get("endpoint") == "get_block":
+                        result = probe.get("result") or {}
+                        name = result.get("name")
+                        if isinstance(name, str) and name:
+                            self.world.setdefault("blocks", []).append(
+                                {"name": name, "pos": [int(v) for v in cell]})
                 name, args = decision["action"], decision["args"]
             except PlanningInterrupted as exc:
                 self._planning_inflight = exc.inflight

@@ -43,6 +43,16 @@ def _first(counts, names):
     return None, 0
 
 
+# Crafting needs the table within arm's reach (the executor enforces 4.5), not
+# merely somewhere in the observed chunk.  Using the same radius here stops the
+# strategy from insisting "the table is placed" while C rejects every craft.
+TABLE_REACH = 4.0
+
+
+def _table_in_reach(world):
+    return _placed(world, "crafting_table", max_distance=TABLE_REACH)
+
+
 def _placed(world, name, max_distance=64):
     """True when an observed block of ``name`` is reasonably close."""
     home = _pos(world)
@@ -131,7 +141,7 @@ def quick_action(world, goal_item=None):
                 "action": "craft", "args": {"item": "crafting_table", "count": 1}}
 
     # --- table in the bag but not on the ground -------------------------
-    if table_item and not table_placed and _allows(allowed, "crafting_table"):
+    if table_item and not _table_in_reach(world) and _allows(allowed, "crafting_table"):
         return {"reason": "quick: place the carrying crafting table",
                 "action": "place", "args": {"item": "crafting_table"}}
 
@@ -155,7 +165,7 @@ def quick_action(world, goal_item=None):
                               ("stone_pickaxe", "iron_pickaxe", "diamond_pickaxe"))
     if (_allows(allowed, "stone_pickaxe") and counts.get("wooden_pickaxe")
             and not has_stone_or_better
-            and counts.get("cobblestone", 0) >= 3 and table_placed):
+            and counts.get("cobblestone", 0) >= 3 and _table_in_reach(world)):
         return {"reason": "quick: craft the stone pickaxe",
                 "action": "craft", "args": {"item": "stone_pickaxe", "count": 1}}
 
@@ -169,7 +179,7 @@ def quick_action(world, goal_item=None):
     furnace_placed = _placed(world, "furnace")
     if (_allows(allowed, "furnace") and counts.get("stone_pickaxe")
             and not counts.get("furnace") and not furnace_placed
-            and counts.get("cobblestone", 0) >= 8 and table_placed):
+            and counts.get("cobblestone", 0) >= 8 and _table_in_reach(world)):
         return {"reason": "quick: craft the furnace",
                 "action": "craft", "args": {"item": "furnace", "count": 1}}
 
