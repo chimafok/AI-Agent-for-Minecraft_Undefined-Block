@@ -92,12 +92,15 @@ def diagnose(grid):
     if isinstance(under, str) and not is_air(under):
         if all(isinstance(v, str) and not is_air(v) for v in sides.values()):
             return "boxed_in", "side", _first_solid(sides) or (1, 0, 0)
-        return "open_floor", "down", (0, -1, 0)
+        # Floor missing underfoot: digging further down is exactly how the bot
+        # fell into a shaft it cannot leave.  Break upward instead and climb
+        # back to a level it can walk from.
+        return "open_floor", "up", (0, 1, 0)
 
     side = _first_solid(sides)
     if side:
         return "walled_in", "side", side
-    return "unknown", "down", (0, -1, 0)
+    return "unknown", "up", (0, 1, 0)
 
 
 def _first_solid(sides):

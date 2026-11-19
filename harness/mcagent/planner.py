@@ -172,7 +172,13 @@ class StrategyPlanner:
         world.setdefault("step", (observation or {}).get("step"))
         trapped = (strategy._last_error_code(world) in strategy.TRAPPED_CODES
                    or strategy._stuck_moves(world))
-        if trapped and self.api is not None:
+        # Let the strategy answer first: its trap handling digs toward the
+        # current goal, which is what "stuck" should resolve to.  The blind
+        # rescue probe (any direction) is only a last resort -- running it
+        # first is how the bot ended up digging away from its target.
+        decision = strategy.decide(world, goal=self.goal,
+                                   goal_item=self.goal_item)
+        if decision is None and trapped and self.api is not None:
             decision, diagnosis = escape.rescue_decision(self.api, strategy._pos(world))
             if decision is not None:
                 decision = dict(decision)
@@ -180,8 +186,6 @@ class StrategyPlanner:
                 self.last_diagnosis = diagnosis
                 decision = self._attach_evidence(decision)
                 return decode_decision(json.dumps(decision, ensure_ascii=False))
-        decision = strategy.decide(world, goal=self.goal,
-                                   goal_item=self.goal_item)
         if decision is None:
             raise RuntimeError("strategy has no deterministic answer for this step")
         decision = dict(decision)

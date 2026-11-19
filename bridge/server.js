@@ -380,12 +380,20 @@ const handlers = {
   async move_to(args) {
     const b = requireBot();
     busy = "move_to";
+    // A target the pathfinder cannot reach otherwise parks the whole agent
+    // forever: cap every walk and report it as a failed move.
+    const budgetMs = Math.min(Math.max((args.timeout || 20) * 1000, 2000), 45000);
+    let timer = null;
+    const expired = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(Object.assign(
+        new Error("move timed out"), { code: "path_not_found" })), budgetMs);
+    });
     try {
       if (args.entity_id !== undefined) {
         const target = b.entities[args.entity_id];
         if (!target) throw Object.assign(new Error("no such entity"), { code: "invalid_target" });
-        await b.pathfinder.goto(new goals.GoalNear(
-          target.position.x, target.position.y, target.position.z, args.range || 2));
+        await Promise.race([b.pathfinder.goto(new goals.GoalNear(
+          target.position.x, target.position.y, target.position.z, args.range || 2)), expired]);
       } else {
         // The planner may send {x, z} without y (walk to that column) or a full
         // pos; a missing y means "keep the current height".
@@ -400,10 +408,13 @@ const handlers = {
         const y = pos[1] === undefined || pos[1] === null
           ? (b.entity ? b.entity.position.y : 64) : pos[1];
         const range = args.range === undefined ? 1 : args.range;
-        await b.pathfinder.goto(new goals.GoalNear(
-          Math.floor(pos[0]), Math.floor(y), Math.floor(pos[2]), Math.max(1, range)));
+        await Promise.race([b.pathfinder.goto(new goals.GoalNear(
+          Math.floor(pos[0]), Math.floor(y), Math.floor(pos[2]), Math.max(1, range))), expired]);
       }
-    } finally { busy = null; }
+    } finally {
+      if (timer) clearTimeout(timer);
+      busy = null;
+    }
     return { pos: posArray(b.entity) };
   },
 
@@ -552,6 +563,50 @@ const handlers = {
                                                      { code: "forbidden" });
     b.chat(message);
     return { sent: message };
+  },
+
+  async jump(args) {
+    const b = requireBot();
+    // Tap jump: hold for a moment so the physics tick registers it, then let go.
+    const hold = Math.min(Math.max(args.hold_ms || 120, 50), 400);
+    b.setControlState("jump", true);
+    await new Promise((r) => setTimeout(r, hold));
+    b.setControlState("jump", false);
+    await new Promise((r) => setTimeout(r, 120));
+    return { jumped: true, pos: posArray(b.entity) };
+  },
+
+  async pillar(args) {
+    const b = requireBot();
+    const itemName = args.item || "cobblestone";
+    const item = b.inventory.items().find((it) => it.name === itemName)
+      || b.inventory.items().find((it) => it.name.endsWith("_planks"))
+      || b.inventory.items().find((it) => it.name === "dirt");
+    if (!item) {
+      throw Object.assign(new Error("no block to stack"), { code: "missing_item" });
+    }
+    const p = b.entity.position;
+    const bx = Math.floor(p.x), by = Math.floor(p.y), bz = Math.floor(p.z);
+    const base = b.blockAt(new Vec3(bx, by - 1, bz));
+    if (!base || base.name === "air") {
+      throw Object.assign(new Error("no_support"), { code: "no_support" });
+    }
+    busy = "pillar";
+    try {
+      await b.equip(item, "hand");
+      // Jump, then place the block into the cell we just left: the bot lands
+      // on top of it, one block higher.
+      b.setControlState("jump", true);
+      await new Promise((r) => setTimeout(r, 150));
+      await b.placeBlock(base, new Vec3(0, 1, 0));
+      b.setControlState("jump", false);
+      await new Promise((r) => setTimeout(r, 250));
+    } finally {
+      try { b.setControlState("jump", false); } catch (_) {}
+      busy = null;
+    }
+    return { stacked: item.name, pos: posArray(b.entity),
+             inventory: itemCounts().counts };
   },
 
   async posture(args) {

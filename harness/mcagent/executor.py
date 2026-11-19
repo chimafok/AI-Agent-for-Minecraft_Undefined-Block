@@ -25,7 +25,7 @@ def _free_targets():
     """Allow targets that were not observed (member B override)."""
     return os.environ.get("MC_AGENT_FREE_TARGETS", "0") == "1"
 
-_SUPPORTED = {"dig", "craft", "move_to", "place", "equip", "use_item", "window/view"}
+_SUPPORTED = {"dig", "craft", "move_to", "place", "equip", "use_item", "window/view", "pillar"}
 _ADMIN = {"chat", "connect", "disconnect", "stop"}
 # `evidence` is a local grounding proof (a get_block result the planner
 # attached).  It never goes over the wire -- it is stripped just before the
@@ -37,6 +37,7 @@ _ARGUMENTS = {
     "place": {"item", "pos", "x", "y", "z", "timeout", "evidence"},
     "equip": {"item", "slot"},
     "use_item": {"item"},
+    "pillar": {"item"},
     "window/view": {"target"},
     "wait": {"seconds"},
 }
@@ -453,6 +454,11 @@ class Executor:
                     "walk": walk}
             if "entity_id" in args:
                 spec["range"] = max(2, spec["range"])
+        elif name == "pillar":
+            item = args.get("item")
+            if not isinstance(item, str) or inventory["counts"].get(item, 0) < 1:
+                raise MinecraftError("missing_item", "叠方块需要背包里有该方块")
+            spec = {"kind": "inventory_spend", "item": item, "count": 1}
         elif name == "place":
             item = args.get("item")
             if not isinstance(item, str) or inventory["counts"].get(item, 0) < 1:
@@ -479,6 +485,8 @@ class Executor:
             return True
         if spec["kind"] == "inventory_gain":
             return after.get(spec["item"], 0) - before.get(spec["item"], 0) >= spec["count"]
+        if spec["kind"] == "inventory_spend":
+            return before.get(spec["item"], 0) - after.get(spec["item"], 0) >= spec["count"]
         if spec["kind"] == "position":
             pos = world["status"].get("pos")
             if not valid_position(pos):

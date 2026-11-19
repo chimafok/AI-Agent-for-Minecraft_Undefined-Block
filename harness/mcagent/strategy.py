@@ -990,12 +990,18 @@ def _candidates(world):
             out.append({"kind": "block", "name": name, "pos": list(pos),
                         "distance": distance, "score": distance, "risk": 0,
                         "dig": {"pos": list(pos), "collect": True},
-                        # Full 3D target: walking to a column leaves the bot
-                        # stuck above the ore it is trying to reach whenever
-                        # the target is deeper than the current floor.
-                        "move_to": {"pos": [int(pos[0]), int(pos[1]), int(pos[2])],
+                        # Walk to the tree at the bot's own height: the visible
+                        # logs are usually the canopy, and a pathfinder cannot
+                        # climb seven blocks to reach them.
+                        "move_to": {"pos": [int(pos[0]),
+                                            int(origin[1]) if name.endswith("_log") else int(pos[1]),
+                                            int(pos[2])],
                                     "range": 2}})
-    out.sort(key=lambda c: c.get("score", c.get("distance", 1e9)))
+    # A tree's upper logs sit out of reach: prefer the lowest log of a trunk so
+    # the bot chops from the ground up instead of failing to walk to the canopy.
+    out.sort(key=lambda c: (0 if str(c.get("name", "")).endswith("_log") else 1,
+                            c.get("pos", [0, 0, 0])[1] if c.get("pos") else 0,
+                            c.get("score", c.get("distance", 1e9))))
     return out
 
 
@@ -1117,6 +1123,39 @@ def pick_candidate(world, names, max_risk=2, avoid_mobs=True):
     return fallback
 
 
+def stair_up_decision(world, goal_pos):
+    """Dig a one-block step toward a target above us.
+
+    The API has no jump, so the only way up is to open a cell one block higher
+    and let the pathfinder hop into it.  Without this the bot repeatedly walks
+    at the base of a tree and never reaches the canopy.
+    """
+    home = _pos(world)
+    if home is None or not (isinstance(goal_pos, list) and len(goal_pos) == 3):
+        return None
+    dx = (goal_pos[0] > home[0]) - (goal_pos[0] < home[0])
+    dz = (goal_pos[2] > home[2]) - (goal_pos[2] < home[2])
+    if not dx and not dz:
+        return None
+    # Break observed blocks one step toward the goal at head height, then the
+    # one above, so the bot can step up with its head clear.  Neighbours are
+    # read from the observation, not computed: a computed cell can miss by one
+    # because the bot's fractional position floors to the neighbouring block.
+    for offset in ((dx, 1, 0), (0, 1, dz), (dx, 2, 0), (0, 2, dz),
+                   (dx, 1, dz), (0, 1, 0), (0, 2, 0)):
+        block = _neighbor_block(world, offset)
+        if block is None or block.get("name") in DANGER_BLOCKS:
+            continue
+        return {"reason": f"step up toward {goal_pos}: dig {block.get('name')}",
+                "action": "dig",
+                "args": {"pos": [int(v) for v in block["pos"]], "collect": True}}
+    # Nothing to break at head height: just step forward one cell.
+    return {"reason": f"step up toward {goal_pos}",
+            "action": "move_to",
+            "args": {"pos": [int(home[0]) + dx, int(home[1]) + 1, int(home[2]) + dz],
+                     "range": 1}}
+
+
 def gather_decision(world, target):
     """Turn an A candidate into a dig or move_to decision."""
     if not target:
@@ -1139,6 +1178,16 @@ def gather_decision(world, target):
         if "pos" not in args and all(k in args for k in ("x", "y", "z")):
             args["pos"] = [args.pop("x"), args.pop("y"), args.pop("z")]
         if "pos" in args or all(k in args for k in ("x", "z")):
+            # The climb check uses the BLOCK's real height, not the move
+            # target's y: the walk target sits at the bot's own level, so
+            # comparing against it would never notice a canopy seven blocks up.
+            block_pos = target.get("pos") or []
+            home = _pos(world)
+            if (home is not None and isinstance(block_pos, list) and len(block_pos) == 3
+                    and block_pos[1] > home[1] + 1):
+                stair = stair_up_decision(world, block_pos)
+                if stair is not None:
+                    return stair
             return {"reason": f"move toward {name} before digging", "action": "move_to",
                     "args": args}
     return None
@@ -1205,6 +1254,25 @@ def path_ahead_open(world, goal_pos):
     return checked > 0
 
 
+def counts_of(world):
+    return ((world or {}).get("inventory") or {}).get("counts") or {}
+
+
+def _stack_material(counts):
+    for name in ("cobblestone", "cobbled_deepslate", "dirt"):
+        if counts.get(name, 0) > 0:
+            return name
+    for name, amount in counts.items():
+        if name.endswith("_planks") and amount > 0:
+            return name
+    return "cobblestone"
+
+
+def _pillar_ok(world):
+    """Standing on solid ground is enough to stack upward."""
+    return _neighbor_block(world, (0, -1, 0)) is not None
+
+
 def approach_dig(world, goal_pos):
     """Dig one step toward ``goal_pos`` when walking there is blocked.
 
@@ -1216,18 +1284,43 @@ def approach_dig(world, goal_pos):
         return None
     dx = (goal_pos[0] > home[0]) - (goal_pos[0] < home[0])
     dz = (goal_pos[2] > home[2]) - (goal_pos[2] < home[2])
-    if goal_pos[1] < home[1] - 1:
-        candidates = ([home[0], home[1] - 1, home[2]],
-                      [home[0] + dx, home[1], home[2]],
-                      [home[0], home[1], home[2] + dz])
+    # Work from observed neighbours instead of computed cells: the bot's
+    # fractional position floors to one block while the observation may list
+    # the block next to it, and a computed candidate then misses every time.
+    if goal_pos[1] > home[1] + 1:
+        # A stack of blocks is cheaper and safer than tunnelling up: jump, put
+        # one underfoot, repeat.  Only fall back to digging when empty-handed.
+        stackable = (counts_of(world).get("cobblestone", 0)
+                     + counts_of(world).get("dirt", 0)
+                     + sum(v for k, v in counts_of(world).items()
+                           if k.endswith("_planks") or k == "cobbled_deepslate"))
+        if stackable >= 2 and _pillar_ok(world):
+            return {"reason": f"stack up toward {goal_pos}",
+                    "action": "pillar",
+                    "args": {"item": _stack_material(counts_of(world))}}
+        offsets = [(0, 2, 0), (0, 1, 0)]
+    elif goal_pos[1] < home[1] - 1:
+        offsets = [(0, -1, 0)]
     else:
-        candidates = ([home[0] + dx, home[1], home[2]] if dx else None,
-                      [home[0], home[1], home[2] + dz] if dz else None,
-                      [home[0] + dx, home[1], home[2] + dz] if dx and dz else None)
+        offsets = []
+    if dx:
+        offsets += [(dx, 0, 0), (dx, 1, 0)]
+    if dz:
+        offsets += [(0, 0, dz), (0, 1, dz)]
+    if dx and dz:
+        offsets.append((dx, 0, dz))
+    candidates = []
+    for offset in offsets:
+        block = _neighbor_block(world, offset)
+        if block is not None:
+            candidates.append([int(v) for v in block["pos"]])
+    if not candidates:
+        return None
     ranges = threat_range(world)
-    # Where the bot stands must be stable too: a dig beside a self-supported
-    # ledge is how a "good" tunnel ends with a fall.
-    if not has_support(world, home):
+    # Only a downward move can drop the bot, so the "is there a floor under me"
+    # check matters when the goal is below.  Requiring it while climbing would
+    # veto every upward dig, because the floor underfoot is rarely observed.
+    if goal_pos[1] < home[1] and not has_support(world, home):
         return None
     for cell in candidates:
         if cell is None:
@@ -1792,6 +1885,27 @@ def _decide_for(world, objective):
     counts = _counts(world)
     wood = tg.wood_prefix(counts)
     plan = objective["plan"]
+    # The first rule of vertical movement: if the target is far above us and we
+    # carry blocks, stack up.  Checked before any plan branch so a craft plan
+    # that is merely missing wood cannot send the bot tunnelling downward.
+    home = _pos(world)
+    if home is not None:
+        wanted = set()
+        for abstract, names in GATHER_BLOCKS.items():
+            wanted.update(names)
+        above = [c for c in _candidates(world)
+                 if c.get("name") in wanted
+                 and isinstance(c.get("pos"), list)
+                 and c["pos"][1] > home[1] + 2]
+        if above:
+            stackable = sum(amount for name, amount in counts.items()
+                            if name in ("cobblestone", "cobbled_deepslate", "dirt")
+                            or name.endswith("_planks"))
+            if stackable >= 2:
+                return {"reason": f"stack up toward {above[0]['pos']}",
+                        "action": "pillar",
+                        "args": {"item": _stack_material(counts)}}
+
     if plan is None or plan.get("blocked"):
         plan = tg.plan_next(counts, completed=completed_stations(world), wood=wood,
                                  stations_placed=completed_stations(world))
@@ -1847,6 +1961,31 @@ def _decide_for(world, objective):
                              "radius": SEARCH_RADIUS, "limit": 8}}
         return {"reason": f"{prefix}place {station} before crafting",
                 "action": "place", "args": {"item": station}}
+
+    # A station the current craft needs may have been left behind (or never
+    # placed).  Without this the plan looks complete while ready_craft answers
+    # "no", and _decide_for falls through to None: the agent stops dead.
+    required = tg.RECIPES.get((plan.get("craft") or [{}])[0].get("abstract", ""), {}).get("station")
+    if required and not station_available(world, required):
+        if counts.get(required):
+            return {"reason": f"{prefix}place {required} before crafting",
+                    "action": "place", "args": {"item": required}}
+        if tg.count_of(counts, "plank") >= 4 or tg.count_of(counts, "planks") >= 4:
+            return {"reason": f"{prefix}craft a {required} to work at",
+                    "action": "craft", "args": {"item": required, "count": 1}}
+        # Chop whatever wood is already in sight instead of re-querying for it
+        # forever: a search that keeps succeeding but never digs is a loop.
+        wood_names = tuple(GATHER_BLOCKS["log"])
+        tree = pick_candidate(world, wood_names)
+        if tree:
+            decision = gather_decision(world, tree)
+            if decision:
+                decision["reason"] = prefix + decision["reason"]
+                return decision
+        return {"reason": f"{prefix}need wood for a {required}",
+                "action": "find_blocks",
+                "args": {"types": list(wood_names),
+                         "radius": SEARCH_RADIUS, "limit": 8}}
 
     craft = ready_craft(plan, counts, world)
     if craft:
