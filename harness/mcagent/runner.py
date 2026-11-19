@@ -82,6 +82,9 @@ def configure_output():
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
 
 
+_PREFETCH_ENABLED = os.environ.get("MC_AGENT_PREFETCH", "1").strip() in {"1", "true", "yes"}
+
+
 def _planner_world(world):
     """Copy of the world for the planner, with the evidence ledger renamed."""
     snapshot = deepcopy({key: value for key, value in world.items()
@@ -199,6 +202,10 @@ class Runner:
         self.survival_recovery = survival_recovery
         self._survival_actions = 0
         self._planning_inflight = None
+        # Pipelined planning: while an action runs, a background thread asks the
+        # model for the next decision.  The next step consumes it instead of
+        # paying the model round-trip again.
+        self._prefetch = None
         self.keep_connected, self.session_poll_seconds = keep_connected, session_poll_seconds
         self.session_wait_seconds = session_wait_seconds
         self._next_step = 1
@@ -745,6 +752,47 @@ class Runner:
             return False
         return step - dropped_at <= 10
 
+    def _start_prefetch(self):
+        """Ask the model for the next decision while the action runs."""
+        if not _PREFETCH_ENABLED:
+            return
+        if self._prefetch is not None:
+            return
+        try:
+            snapshot = _planner_world(self.world or {})
+        except (TypeError, ValueError):
+            return
+        try:
+            import threading
+            done = threading.Event()
+            box = {"done": done, "decision": None, "error": None}
+
+            def infer():
+                try:
+                    box["decision"] = self.planner.decide(snapshot)
+                except BaseException as exc:  # noqa: BLE001 - reported, not raised
+                    box["error"] = exc
+                finally:
+                    done.set()
+
+            threading.Thread(target=infer, name="mcagent-prefetch", daemon=True).start()
+            self._prefetch = box
+        except Exception:
+            self._prefetch = None
+
+    def _take_prefetch(self):
+        """The prefetched decision if it finished, else None."""
+        box = self._prefetch
+        self._prefetch = None
+        if not isinstance(box, dict) or not box["done"].is_set():
+            return None
+        if box.get("error") is not None:
+            return None
+        decision = box.get("decision")
+        if not isinstance(decision, dict) or not isinstance(decision.get("action"), str):
+            return None
+        return decision
+
     def _model_executor(self):
         """Pass-through executor used for model (side-quest) decisions."""
         if getattr(self, "_direct_executor", None) is None:
@@ -885,7 +933,12 @@ class Runner:
                     show_progress("planning", step=step)
                 if hasattr(self.planner, "set_deadline"):
                     self.planner.set_deadline(deadline)
-                if self._loop_pending and hasattr(self.planner, "force_model"):
+                prefetched = self._take_prefetch()
+                if prefetched is not None:
+                    self.record({"type": "prefetch_used", "step": step,
+                                 "action": prefetched.get("action")})
+                    decision = prefetched
+                elif self._loop_pending and hasattr(self.planner, "force_model"):
                     # The deterministic policy is repeating itself: hand this
                     # one decision to the model instead of waiting for the
                     # failure guard to end the run.
@@ -1001,6 +1054,8 @@ class Runner:
                         decision, self.world, deadline=deadline)
                 else:
                     execution = self.executor.execute(decision, self.world, deadline=deadline)
+            # Start the next decision now, while the result is being handled.
+            self._start_prefetch()
             self.events_seq = max(self.events_seq, self.world.get("events", {}).get("last_seq", 0))
             result, error = execution["result"], execution["error"]
             if execution["status"] == "success":
