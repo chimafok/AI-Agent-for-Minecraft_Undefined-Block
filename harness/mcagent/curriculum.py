@@ -9,6 +9,7 @@ from . import advancements, task_graph
 from .api import valid_position
 from .exploration import rank_targets
 from .recovery import spatial_attempt
+from .skills.memory import SkillMemory
 from .skills.smelting import smelt
 from .skills.workstations import WORKSTATION_REACH, failed_crafting_table, placement, stations, within_reach
 
@@ -26,6 +27,14 @@ class SkillStep:
 
     def decision(self):
         return {"reason": f"{self.skill} {self.target}", "action": self.action, "args": self.args}
+
+
+@dataclass(frozen=True)
+class Task:
+    objective: str
+    subtask: str
+    steps: list[SkillStep]
+    priority: float = 0
 
 
 TABLE = "crafting_table"
@@ -206,14 +215,16 @@ class SkillLibrary:
 
 
 class CurriculumPlanner:
-    """A model may choose a listed skill. The harness owns the action and arguments."""
+    """Select an objective, resolve its prerequisites and bind a verified skill."""
 
     def __init__(self, model=None, *, goal_item=None, goal_count=1, mode="hybrid", model_timeout=None,
-                 clock=time.monotonic):
+                 memory=None, clock=time.monotonic):
         self.model_client = model
         self.api_key = getattr(model, "api_key", None)
         self.goal_item, self.goal_count = goal_item, goal_count
         self.mode, self.model_timeout, self.clock = mode, model_timeout, clock
+        self.memory = memory if memory is not None else SkillMemory()
+        self.active_objective = None
         self.deadline, self.model_calls, self.last_info = None, 0, {}
 
     @property
@@ -225,39 +236,52 @@ class CurriculumPlanner:
 
     def decide(self, observation, *, request_model=False):
         skills = SkillLibrary(observation)
-        goal = observation.get("goal_advancement")
-        if goal or self.goal_item:
-            goal = goal or self.goal_item
+        goal = observation.get("goal_advancement") or self.goal_item
+        if goal:
             plan = skills.plan(goal, advancement=bool(observation.get("goal_advancement")), count=self.goal_count)
-            candidates = skills.options(plan) if plan else []
+            tasks = [self._task(goal, skills, plan)] if plan else []
         else:
-            completed = advancements.completed_from_world(skills.world)
-            ranked = []
-            for objective in task_graph.ADVANCEMENT_PLANS:
-                meta = advancements.get(objective) or {}
-                if (objective in completed or meta.get("scored") != "yes"
-                        or not meta.get("points") or not advancements.requirements_met(objective, completed)):
-                    continue
-                plan = skills.plan(objective, advancement=True)
-                if plan and (steps := skills.options(plan)):
-                    cost = max(1, task_graph.estimate_cost(plan, skills.counts))
-                    ranked.append((meta["points"] / cost, objective, steps))
-            if not ranked and "minecraft:story/mine_stone" not in completed:
-                goal = "minecraft:story/mine_stone"
-                candidates = skills.options(skills.plan(goal, advancement=True))
-            elif ranked:
-                _, goal, candidates = max(ranked, key=lambda candidate: candidate[0])
-            else:
-                goal, candidates = "scored advancements", []
+            tasks = self._frontier(skills)
+            active = next((task for task in tasks if task.objective == self.active_objective), None)
+            if active and not request_model:
+                tasks = [active]
+        candidates = [(task, step) for task in tasks[:5] for step in task.steps]
         if not candidates:
             self.last_info = {"source": "skill", "objective": goal, "model_calls": self.model_calls}
-            raise PlanBlocked(f"No executable skill for {goal}")
-        return self._choose(goal, candidates, request_model or self.mode == "llm")
+            raise PlanBlocked(f"No executable skill for {goal or 'scored advancements'}")
+        return self._choose(goal, candidates, request_model or self.mode == "llm", skills.recent)
+
+    def _task(self, objective, skills, plan, priority=0):
+        subtask = plan.get("requirement") or plan["goal"]
+        steps = skills.options(plan)
+        steps.sort(key=lambda s: self.memory.count(s.skill, s.target, s.action), reverse=True)
+        return Task(objective, subtask, steps, priority)
+
+    def _frontier(self, skills):
+        completed = advancements.completed_from_world(skills.world)
+        tasks = []
+        for objective in task_graph.ADVANCEMENT_PLANS:
+            meta = advancements.get(objective) or {}
+            if (objective in completed or meta.get("scored") != "yes" or not meta.get("points")
+                    or not advancements.requirements_met(objective, completed)):
+                continue
+            plan = skills.plan(objective, advancement=True)
+            if plan:
+                cost = max(1, task_graph.estimate_cost(plan, skills.counts))
+                task = self._task(objective, skills, plan, meta["points"] / cost)
+                if task.steps:
+                    tasks.append(task)
+        first = "minecraft:story/mine_stone"
+        if not tasks and first not in completed:
+            plan = skills.plan(first, advancement=True)
+            if plan:
+                tasks.append(self._task(first, skills, plan))
+        return sorted(tasks, key=lambda task: task.priority, reverse=True)
 
     def force_model(self, observation):
         return self.decide(observation, request_model=True)
 
-    def _choose(self, goal, candidates, consult):
+    def _choose(self, goal, candidates, consult, recent):
         started = self.clock()
         selected = 0
         source = "skill"
@@ -267,14 +291,30 @@ class CurriculumPlanner:
                 timeout = min(self.model_client.timeout, self.model_timeout or float("inf"), remaining)
                 self.model_calls += 1
                 try:
-                    index = self.model_client.choose_skill(goal, [{"id": i, "skill": s.skill, "target": s.target,
-                                                                  "position": s.args.get("pos")}
-                                                                 for i, s in enumerate(candidates)], timeout=timeout)
+                    feedback = [{"action": row.get("action"), "error": (row.get("error") or {}).get("code")}
+                                for row in recent[-4:]]
+                    options = [{"id": i, "objective": task.objective, "subtask": task.subtask,
+                                "skill": step.skill, "target": step.target, "position": step.args.get("pos"),
+                                "verified_uses": self.memory.count(step.skill, step.target, step.action)}
+                               for i, (task, step) in enumerate(candidates)]
+                    index = self.model_client.choose_skill(
+                        {"objective": goal, "recent": feedback}, options, timeout=timeout)
                     if type(index) is int and 0 <= index < len(candidates):
                         selected, source = index, "model_skill"
                 except (RuntimeError, ValueError, TimeoutError):
                     source = "skill_fallback"
-        step = candidates[selected]
-        self.last_info = {"source": source, "objective": goal, "skill": step.skill, "model_calls": self.model_calls,
+        task, step = candidates[selected]
+        self.active_objective = task.objective
+        self.last_info = {"source": source, "objective": task.objective, "subtask": task.subtask,
+                          "skill": step.skill, "target": step.target,
+                          "verified_uses": self.memory.count(step.skill, step.target, step.action),
+                          "model_calls": self.model_calls,
                           "elapsed_ms": round((self.clock() - started) * 1000, 3)}
         return step.decision()
+
+    def record_effect(self, decision, execution):
+        verification = execution.get("verification", {})
+        if (execution["status"] == "success" and verification.get("verified")
+                and verification.get("kind") in {"dig", "inventory_gain", "block_placed", "window_ops"}
+                and self.last_info.get("skill") and self.last_info.get("target")):
+            self.memory.add(self.last_info["skill"], self.last_info["target"], decision["action"])

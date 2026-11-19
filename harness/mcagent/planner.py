@@ -330,10 +330,13 @@ class OpenAIPlanner:
 
     def choose_skill(self, goal, skills, *, timeout):
         """Select a locally enumerated option by ID."""
+        context = goal if isinstance(goal, dict) else {"objective": goal}
         messages = [
-            {"role": "system", "content": "Select one available skill for the active Minecraft objective. "
+            {"role": "system", "content": "Select one available Minecraft skill that advances the active task. "
+             "When no objective is specified, select an achievable objective and its next skill. "
+             "Use subtask dependencies, recent action errors and previously verified skills to choose. "
              "Return a JSON object with one integer field named id."},
-            {"role": "user", "content": json.dumps({"objective": goal, "skills": skills}, ensure_ascii=False)},
+            {"role": "user", "content": json.dumps({**context, "skills": skills}, ensure_ascii=False)},
         ]
         content = self._completion(messages, timeout=timeout, thinking=False, report_thinking=False)
         selection = json.loads(content)

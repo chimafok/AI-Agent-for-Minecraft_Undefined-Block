@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import re
+import sqlite3
 import sys
 import time
 from collections import Counter
@@ -27,6 +28,7 @@ from .recovery import RecoveryPolicy, sanitize, spatial_attempt
 from .state import RunnerLease
 from .runtime_planner import PlanningDeadline, decide_before_deadline
 from .skills.crafting import LOGS
+from .skills.memory import SkillMemory
 from .skills.workstations import failed_crafting_table
 from .simulation import FakeAPI, StorySimulation
 
@@ -42,6 +44,7 @@ DIGGABLE = ["stone", "cobblestone", "dirt", "grass_block", "deepslate",
 
 DEFAULT_GOAL = "从空背包开始，通过采集木头，合成并获得 crafting_table；保持存活。"
 DEFAULT_LOG_FILE = Path(__file__).resolve().parents[2] / "test" / "trajectory.jsonl"
+DEFAULT_SKILL_MEMORY = Path(__file__).resolve().parents[2] / ".mcagent" / "skills.sqlite3"
 # Outcomes that mean the session is over rather than paused.
 SESSION_END_OUTCOMES = {"complete", "time_budget", "step_budget", "emergency_stop", "plan_blocked"}
 OBSERVE_RADIUS = 48
@@ -580,6 +583,7 @@ class Runner:
                                  "error": execution["error"], "execution": execution})
                     if execution["status"] == "success":
                         self.recovery.resolved(decision)
+                        self._record_effect(decision, execution, self._next_step - 1)
                     status = world["status"]
                 self.record({"type": "session_wait", "why": reason, "attempt": attempt,
                              "remaining_seconds": max(0, until - self.clock()), "result": {
@@ -615,6 +619,14 @@ class Runner:
         decision = decode_decision(json.dumps(raw, ensure_ascii=False))
         self._record_strategy_probes(decision.pop("observations", []), snapshot)
         return decision
+
+    def _record_effect(self, decision, execution, step):
+        learn = getattr(self.planner, "record_effect", None)
+        if learn is not None:
+            try:
+                learn(decision, execution)
+            except (OSError, sqlite3.Error) as exc:
+                self.record({"type": "skill_memory_error", "step": step, "error": {"message": str(exc)}})
 
     def _record_strategy_probes(self, probes, snapshot):
         skill = getattr(self.planner, "skill", None)
@@ -710,6 +722,7 @@ class Runner:
                 if execution["status"] == "success":
                     self.consecutive_failures = 0
                     self.recovery.resolved(decision)
+                    self._record_effect(decision, execution, step)
                     if self._goal_complete(step, deadline, refresh=True):
                         return "complete"
                 else:
@@ -795,6 +808,7 @@ class Runner:
             if execution["status"] == "success":
                 self.consecutive_failures = 0
                 self.recovery.resolved(decision)
+                self._record_effect(decision, execution, step)
             elif not (self.keep_connected and execution["status"] == "failed" and error
                       and error["code"] in REPLANNABLE_ACTION_ERRORS):
                 self.consecutive_failures += 1
@@ -854,6 +868,8 @@ def main(argv=None):
                             help="Inventory item that determines success; empty enables open-ended planning")
     completion.add_argument("--goal-advancement", action="append", default=[],
                             help="Server advancement ID; repeat to complete several in order")
+    completion.add_argument("--auto-curriculum", action="store_true",
+                            help="Select the next scored advancement from the executable frontier")
     parser.add_argument("--max-steps", type=int, default=60)
     parser.add_argument("--planning-mode", choices=("hybrid", "llm"), default="hybrid",
                         help="hybrid 默认用确定性技能；llm 让模型从可用技能选项中选择")
@@ -873,7 +889,11 @@ def main(argv=None):
     parser.add_argument("--session-wait-seconds", type=float, default=30,
                         help="每次会话恢复的时间上限，默认 30 秒；总任务预算耗尽后立即结束")
     parser.add_argument("--log", default=str(DEFAULT_LOG_FILE))
+    parser.add_argument("--skill-memory", type=Path,
+                        help="SQLite skill memory path (live default: .mcagent/skills.sqlite3)")
     opts = parser.parse_args(argv)
+    if opts.auto_curriculum:
+        opts.goal_item = ""
     if any(not ADVANCEMENT_ID.fullmatch(goal) for goal in opts.goal_advancement):
         parser.error("--goal-advancement 需要完整进度 ID")
     keep_connected = not opts.offline_demo and not opts.stop_on_incomplete
@@ -904,10 +924,16 @@ def main(argv=None):
         lease.acquire()
         deadline = time.monotonic() + opts.max_seconds
         api.deadline = deadline
-    planner = CurriculumPlanner(model, goal_item=None if opts.goal_advancement else opts.goal_item,
-                                goal_count=opts.goal_count, mode=opts.planning_mode,
-                                model_timeout=opts.model_timeout)
     try:
+        memory_path = opts.skill_memory or (None if opts.offline_demo else DEFAULT_SKILL_MEMORY)
+        try:
+            memory = SkillMemory(memory_path)
+        except (OSError, sqlite3.Error) as exc:
+            show_progress("skill_memory_error", message=str(exc))
+            memory = SkillMemory()
+        planner = CurriculumPlanner(model, goal_item=None if opts.goal_advancement else opts.goal_item,
+                                    goal_count=opts.goal_count, mode=opts.planning_mode,
+                                    model_timeout=opts.model_timeout, memory=memory)
         initial_seq = 0
         if access is not None:
             if opts.live:

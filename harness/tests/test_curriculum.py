@@ -7,6 +7,7 @@ from unittest import TestCase
 from mcagent.curriculum import CurriculumPlanner
 from mcagent.perception import normalize_world
 from mcagent.runner import FakeAPI, Runner
+from mcagent.skills.memory import SkillMemory
 
 
 def snapshot(pos, *, blocks, counts=None, entities=(), recent=()):
@@ -65,11 +66,14 @@ class CurriculumTest(TestCase):
             timeout = 20
 
             def choose_skill(self, goal, options, *, timeout):
+                self.context = goal
                 self.options = options
                 self.timeout_used = timeout
                 return self.result
 
-        obs = snapshot([0, 64, 0], blocks=[("oak_log", [1, 64, 0]), ("birch_log", [2, 64, 0])])
+        obs = snapshot([0, 64, 0], blocks=[("oak_log", [1, 64, 0]), ("birch_log", [2, 64, 0])],
+                       recent=[{"action": "move_to", "args": {"pos": [10, 64, 0]},
+                                "error": {"code": "stalled"}}])
         model = Model()
         agent = CurriculumPlanner(model, goal_item="crafting_table", mode="llm",
                                   model_timeout=3, clock=lambda: 5)
@@ -78,8 +82,41 @@ class CurriculumTest(TestCase):
         self.assertEqual(agent.decide(obs)["args"]["pos"], [2, 64, 0])
         self.assertEqual(model.timeout_used, 2)
         self.assertEqual({choice["skill"] for choice in model.options}, {"collect"})
+        self.assertEqual(model.context["recent"], [{"action": "move_to", "error": "stalled"}])
+        self.assertEqual(model.options[0]["subtask"], "crafting_table")
         model.result = {"action": "dig", "args": {"pos": [100, 64, 0]}}
         self.assertEqual(agent.decide(obs)["args"]["pos"], [1, 64, 0])
+
+    def test_verified_skill_is_reused_across_runs_with_a_fresh_target(self):
+        class BirchGame(FakeAPI):
+            def observe(self, name, args=None):
+                if name == "find_blocks":
+                    return {"blocks": [{"name": "birch_log", "pos": [1, 64, 0]}]}
+                return super().observe(name, args)
+
+            def act(self, name, args):
+                self.assert_dig(name, args)
+                self.items["birch_log"] += 1
+                return {"dug": "birch_log", "gained": {"birch_log": 1}}
+
+            @staticmethod
+            def assert_dig(name, args):
+                if name != "dig" or args["pos"] != [1, 64, 0]:
+                    raise AssertionError((name, args))
+
+        with tempfile.TemporaryDirectory() as directory:
+            db = Path(directory) / "skills.sqlite3"
+            first = CurriculumPlanner(goal_item="crafting_table", memory=SkillMemory(db))
+            result = Runner(BirchGame(), first, goal_item="birch_log", max_steps=1,
+                            sleep=lambda _: None, log_file=Path(directory) / "first.jsonl").run()
+            self.assertEqual(result, "complete")
+            second = CurriculumPlanner(goal_item="crafting_table", memory=SkillMemory(db))
+            obs = snapshot([100, 64, 0], blocks=[("oak_log", [101, 64, 0]), ("birch_log", [102, 64, 0])])
+            self.assertEqual(second.decide(obs)["args"]["pos"], [102, 64, 0])
+            self.assertEqual(second.last_info["verified_uses"], 1)
+            second.record_effect(second.decide(obs), {"status": "failed",
+                                                     "verification": {"verified": False, "kind": "dig"}})
+            self.assertEqual(SkillMemory(db).count("collect", "birch_log", "dig"), 1)
 
     def test_exhausted_search_ends_with_an_explicit_blocker(self):
         api = FakeAPI()

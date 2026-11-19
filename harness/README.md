@@ -12,8 +12,8 @@ python -B -m mcagent.runner --offline-demo --goal-advancement minecraft:story/mi
 
 ## 执行路径
 
-1. **CurriculumPlanner** 选择当前未完成的进度，或服从指定的物品目标。任务图根据最新背包展开材料、工具和工作站依赖。
-2. **SkillLibrary** 提供当前可执行的采集、拾取、合成、移步、部署工作站和熔炼步骤。这些技能由可复用的 Python 函数实现。多个方案可用时，`--planning-mode llm` 允许模型选择当前选项编号。模型的回答只能改变选项。
+1. **CurriculumPlanner** 处理指定的进度顺序或物品目标。`--auto-curriculum` 按已完成进度、可执行性和预计行动成本选择下一项积分进度。选中的目标会持续到完成、无可执行步骤或重新规划。任务图根据最新背包展开材料、工具和工作站依赖。
+2. **SkillLibrary** 提供采集、拾取、合成、移步、部署工作站和熔炼技能。多个方案可用时，`--planning-mode llm` 允许模型参考活跃子任务、近期错误和已验证的技能，从选项编号里选择。技能从当前观察绑定参数。实服会把已验证的技能变体记入 `.mcagent/skills.sqlite3`，下次优先复用。也可通过 `--skill-memory` 指定路径。
 3. **ActionManager** 串行动作，检查证据、工具和工作站距离，并依据背包、位置或 API 回执核验结果。逾时的写入保留待核验状态。恢复时若服务端仍忙碌，先请求取消并检查动作锁。
 4. **Runner** 管理会话、时限和 JSONL。进度任务以服务器的 `/advancements` 确认。缺少可执行步骤时，记录 `plan_blocked` 并退出。重新规划会排除在当前观察中已经失败的路线。
 
@@ -28,3 +28,5 @@ python -B -m unittest discover -s tests -q
 ```
 
 模拟器验证空背包到石器、石镐、熔炼和进度确认的完整控制流程。实际地形寻路与比赛成绩以服务器结果为准。
+
+动作管理参考 [Mindcraft ActionManager](https://github.com/mindcraft-bots/mindcraft/blob/develop/src/agent/action_manager.js)，任务课程与技能记忆参考 [Voyager](https://github.com/MineDojo/Voyager)。游戏执行使用 [Minecraft Agent API](https://github.com/Zyzzyva0381/mc-agent-api/blob/main/docs/API.md)。
