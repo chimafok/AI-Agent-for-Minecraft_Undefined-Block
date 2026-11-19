@@ -16,7 +16,7 @@ QUERY_POST = {"find_blocks", "get_block", "get_entities", "advancements", "windo
 # a failed action and falls back to digging.
 ACTIONS = {"move_to", "dig", "place", "interact", "use_item", "attack", "pillar",
            "shoot", "craft", "window/act", "equip", "posture",
-           "dismount", "drop", "chat", "stop", "connect", "disconnect"}
+           "dismount", "drop", "control", "chat", "stop", "connect", "disconnect"}
 ALLOWED = OBSERVE | QUERY_POST | ACTIONS | {"wait"}
 _STOP_ON_DEATH = ACTIONS - {"chat", "connect", "disconnect", "stop", "pillar"}
 
@@ -90,6 +90,14 @@ def validate_action(name, args):
         n = args.get("seconds", 1)
         if not isinstance(n, (int, float)) or isinstance(n, bool) or not math.isfinite(n) or not 0 <= n <= 10:
             raise ValueError("wait.seconds must be finite within [0,10]")
+    if name == "control":
+        keys = ("forward", "back", "left", "right", "jump", "sneak", "sprint", "wait")
+        if any(key in args and type(args[key]) is not bool for key in keys):
+            raise ValueError("control keys and wait must be boolean")
+        if any(key in args and not _number(args[key]) for key in ("yaw", "pitch")):
+            raise ValueError("control angles must be finite")
+        if "ms" in args and (not _integer(args["ms"], 50) or args["ms"] > 3000):
+            raise ValueError("control.ms must be an integer within [50,3000]")
     if "pos" in args:
         p = args["pos"]
         if not (isinstance(p, list) and len(p) == 3

@@ -13,6 +13,7 @@ from .skills.memory import SkillMemory
 from .skills.mining import ORE_APPROACH_TIMEOUT_MS, ORE_MATERIALS, descent_step, failed_ore_route, in_blocked_vein
 from .skills.navigation import chunk_at, scout_destinations
 from .skills.smelting import smelt
+from .skills.swimming import in_water, swim_control
 from .skills.workstations import WORKSTATION_REACH, failed_crafting_table, placement, stations, within_reach
 
 
@@ -290,6 +291,16 @@ class CurriculumPlanner:
     def decide(self, observation, *, request_model=False):
         skills = SkillLibrary(observation)
         goal = observation.get("goal_advancement") or self.goal_item
+        if in_water(skills.world["status"]):
+            swim = swim_control(skills.world, skills.recent, observation.get("last_dry_pos"))
+            objective = goal or self.active_objective or "exploration"
+            if swim:
+                target, args = swim
+                step = SkillStep("leave_water", target, "control", args)
+                return self._choose(goal, [(Task(objective, "leave_water", [step]), step)], False, skills.recent)
+            self.last_info = {"source": "skill", "objective": objective, "subtask": "leave_water",
+                              "model_calls": self.model_calls}
+            raise PlanBlocked("No direction made progress out of the water")
         if goal:
             plan = skills.plan(goal, advancement=bool(observation.get("goal_advancement")), count=self.goal_count)
             tasks = [self._task(goal, skills, plan)] if plan else []

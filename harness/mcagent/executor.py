@@ -15,6 +15,7 @@ from .recovery import sanitize
 from .skills.crafting import prepare_craft
 from .skills.mining import OPEN
 from .skills.navigation import scout_destinations
+from .skills.swimming import in_water, swim_progress
 from .skills.survival import check_status, prepare_item_action
 from .task_graph import TOOL_FOR_BLOCK, has_tool
 from .skills.workstations import stations, within_reach
@@ -25,12 +26,13 @@ _CONTEXT_LOCK = Lock()
 
 _ACK_ACTIONS = {"attack", "shoot", "interact", "posture", "drop", "dismount"}
 _SUPPORTED = {"dig", "craft", "move_to", "place", "equip", "use_item",
-              "window/view", "window/act", "pillar"} | _ACK_ACTIONS
+              "window/view", "window/act", "pillar", "control"} | _ACK_ACTIONS
 _ADMIN = {"chat", "connect", "disconnect", "stop"}
 _ARGUMENTS = {
     "craft": {"item", "count", "station_pos"},
     "dig": {"pos", "x", "y", "z", "collect", "timeout", "expected_item"},
     "move_to": {"pos", "x", "y", "z", "range", "timeout", "entity_id", "arrive_within", "scout"},
+    "control": {"forward", "jump", "yaw", "ms"},
     "place": {"item", "pos", "x", "y", "z", "timeout"},
     "equip": {"item", "slot"},
     "use_item": {"item"},
@@ -246,6 +248,14 @@ class ActionManager:
 
     def _prepare(self, world, name, args):
         inventory = world["inventory"]
+        if name == "control":
+            status = world["status"]
+            if not in_water(status):
+                raise MinecraftError("water_state_changed", "角色已离开水域，请重新规划")
+            if args.get("jump") is not True or not valid_position(status.get("pos")):
+                raise ValueError("游泳控制需要跳跃键和当前坐标")
+            before = {"pos": status["pos"], "submerged": status.get("submerged")}
+            return {"kind": "swim", "status": before, "yaw": args.get("yaw")}, None
         scout = args.pop("scout", False) if name == "move_to" else False
         arrive_within = args.pop("arrive_within", None) if name == "move_to" else None
         if arrive_within is not None and (
@@ -420,6 +430,13 @@ class ActionManager:
                 return True
             return math.dist([math.floor(pos[i]) for i in axes],
                              [math.floor(target[i]) for i in axes]) <= spec["range"]
+        if spec["kind"] == "swim":
+            progress = swim_progress(spec["status"], world["status"], spec["yaw"])
+            if progress is None:
+                return False
+            if verification is not None:
+                verification.update(progress)
+            return progress["progressed"]
         if spec["kind"] == "block_placed":
             # The planner may omit the cell and let the game pick one; the
             # response then carries where it actually landed.  Prefer that over
@@ -508,6 +525,10 @@ class ActionManager:
             item = verification.get("expected_item")
             error["message"] = f"方块已挖掉，未确认 {item or '掉落物'} 进入背包"
             error["details"] = {"block_verified": True, "expected_item": item}
+        elif not unknown and verification["kind"] == "swim":
+            error["message"] = "游泳后未观察到上浮或朝岸边移动"
+            error["details"] = {key: verification.get(key)
+                                for key in ("actual_pos", "in_water", "submerged", "rise", "forward_progress")}
         return self._outcome("unknown" if unknown else "failed", result=context["result"],
                              error=error, verification=verification)
 

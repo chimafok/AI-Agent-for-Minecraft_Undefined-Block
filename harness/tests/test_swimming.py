@@ -1,0 +1,114 @@
+"""Verify the task loop uses official controls to cross the water boundary."""
+import json
+import tempfile
+from math import pi
+from pathlib import Path
+from unittest import TestCase
+
+from mcagent.api import MinecraftError
+from mcagent.curriculum import CurriculumPlanner
+from mcagent.runner import FakeAPI, Runner
+from test_curriculum import snapshot
+
+
+class SwimmingTest(TestCase):
+    def test_mining_resumes_after_surfacing_and_swimming_toward_the_old_shore(self):
+        class Pond(FakeAPI):
+            def __init__(self):
+                super().__init__()
+                self.items["stone_pickaxe"] = 1
+                self.pos = [0.5, 64, 0.5]
+                self.wet = False
+                self.submerged = False
+                self.shore_reached = False
+                self.writes = []
+
+            def observe(self, name, args=None):
+                if name == "status":
+                    result = super().observe(name, args)
+                    return {**result, "pos": self.pos, "in_water": self.wet,
+                            "submerged": self.submerged, "on_ground": not self.wet}
+                if name == "find_blocks":
+                    ore = [1, 64, 0] if self.shore_reached else [0, 54, 10]
+                    return {"blocks": [{"name": "iron_ore", "pos": ore}]}
+                return super().observe(name, args)
+
+            def act(self, name, args):
+                self.writes.append((name, args))
+                if name == "move_to":
+                    if self.wet:
+                        raise AssertionError("Mining pathfinder ran while wet")
+                    self.pos = [2.5, 61, 0.5]
+                    self.wet = self.submerged = True
+                    raise MinecraftError("timeout", "Path reached the pond", {"http_status": 200})
+                if name == "control":
+                    if self.submerged:
+                        self.pos = [2.5, 62.5, 0.5]
+                        self.submerged = False
+                    else:
+                        self.pos = [0.5, 64, 0.5]
+                        self.wet = False
+                        self.shore_reached = True
+                    return {"pos": self.pos, "in_water": self.wet}
+                if name == "dig" and self.shore_reached:
+                    self.items["raw_iron"] += 1
+                    return {"dug": "iron_ore", "gained": {"raw_iron": 1}}
+                raise AssertionError((name, args))
+
+        api = Pond()
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "pond.jsonl"
+            outcome = Runner(api, CurriculumPlanner(goal_item="raw_iron"), goal_item="raw_iron", max_steps=6,
+                             sleep=lambda _: None, log_file=log).run()
+            traces = [row for line in log.read_text("utf-8").splitlines()
+                      if (row := json.loads(line))["type"] == "trace"]
+        self.assertEqual(outcome, "complete")
+        self.assertEqual([name for name, _ in api.writes], ["move_to", "control", "control", "dig"])
+        self.assertEqual(api.writes[1][1], {"jump": True, "ms": 1100})
+        self.assertEqual(api.writes[2][1], {"forward": True, "jump": True, "yaw": pi / 2, "ms": 1100})
+        self.assertTrue(traces[1]["execution"]["verification"]["in_water"])
+        self.assertTrue(traces[2]["execution"]["verification"]["dry"])
+
+    def test_failed_swim_heading_is_replaced(self):
+        class BlockedBank(FakeAPI):
+            def __init__(self):
+                super().__init__()
+                self.pos = [0.5, 62, 0.5]
+                self.wet = True
+                self.moves = []
+
+            def observe(self, name, args=None):
+                if name == "status":
+                    return {**super().observe(name, args), "pos": self.pos, "in_water": self.wet,
+                            "submerged": False, "on_ground": not self.wet}
+                if name == "find_blocks":
+                    return {"blocks": [{"name": "grass_block", "pos": [0, 61, -1]}]}
+                return super().observe(name, args)
+
+            def act(self, name, args):
+                if name != "control":
+                    raise AssertionError(name)
+                self.moves.append(args["yaw"])
+                if len(self.moves) == 2:
+                    self.pos = [2.5, 63, 0.5]
+                    self.wet = False
+                    self.items["raw_iron"] += 1
+                return {"pos": self.pos, "in_water": self.wet}
+
+        api = BlockedBank()
+        with tempfile.TemporaryDirectory() as directory:
+            runner = Runner(api, CurriculumPlanner(goal_item="raw_iron"), goal_item="raw_iron",
+                            max_steps=4, sleep=lambda _: None, log_file=Path(directory) / "bank.jsonl")
+            self.assertEqual(runner.run(), "complete")
+        self.assertEqual(api.moves, [0, -pi / 2])
+
+    def test_surface_failure_tries_a_sideways_swim(self):
+        obs = snapshot([0.5, 60, 0.5], blocks=[])
+        obs["world"]["status"].update(in_water=True, submerged=True)
+        planner = CurriculumPlanner(goal_item="raw_iron")
+        first = planner.decide(obs)
+        obs["recent"] = [{**first, "water_cell": [0, 0], "error": {"code": "postcondition_failed"}}]
+        second = planner.decide(obs)
+        self.assertEqual(first["reason"], "leave_water surface")
+        self.assertEqual(second["reason"], "leave_water shore")
+        self.assertTrue(second["args"]["forward"])

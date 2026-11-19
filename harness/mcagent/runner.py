@@ -31,6 +31,7 @@ from .skills.crafting import LOGS
 from .skills.memory import SkillMemory
 from .skills.mining import failed_ore_route
 from .skills.navigation import chunk_at
+from .skills.swimming import in_water, water_cell
 from .skills.workstations import failed_crafting_table
 from .simulation import FakeAPI, StorySimulation
 
@@ -65,7 +66,7 @@ REPLANNABLE_ACTION_ERRORS = TARGET_FAILURES | {
     "need_crafting_table", "station_changed", "need_furnace", "inventory_full", "unsupported_skill", "unsupported_recipe",
     "no_recipe", "no_window", "no_support", "occupied", "place_failed", "blocked_by_self",
     "not_loaded", "not_hungry", "cannot_use", "need_block_target", "bad_args", "invalid_decision",
-    "exploration_origin_changed", "target_attempt_exhausted",
+    "exploration_origin_changed", "water_state_changed", "target_attempt_exhausted",
 }
 BLOCK_SEARCH_MAX_AGE_SECONDS = 30
 AUTH_ERRORS = {"invalid_token", "unauthorized", "http_401"}
@@ -268,6 +269,7 @@ class Runner:
         self._failed_crafting_tables = {}
         self._failed_ore_routes = {}
         self._surveyed_chunks = {}
+        self._last_dry_pos = {}
 
     def record(self, row):
         if row.get("type") == "stop":
@@ -384,6 +386,10 @@ class Runner:
         if valid_position(status.get("pos")):
             self._surveyed_chunks.setdefault(dimension, set()).add(chunk_at(status["pos"]))
             snapshot["surveyed_chunks"] = sorted(self._surveyed_chunks[dimension])
+            if in_water(status) and dimension in self._last_dry_pos:
+                snapshot["last_dry_pos"] = self._last_dry_pos[dimension]
+            elif status.get("in_water") is False and status.get("on_ground") is True and not in_water(status):
+                self._last_dry_pos[dimension] = status["pos"]
         exhausted = [attempt[1:] for attempt in self._exhausted_targets if attempt[0] == dimension]
         exhausted.extend(self._failed_skill_routes.get(self._route_origin(status), ()))
         if exhausted:
@@ -561,6 +567,7 @@ class Runner:
         self._failed_crafting_tables.clear()
         self._failed_ore_routes.clear()
         self._surveyed_chunks.clear()
+        self._last_dry_pos.clear()
         self.consecutive_failures = 0
 
     def _wait_connected(self, reason, deadline):
@@ -854,6 +861,8 @@ class Runner:
             })
             if route_origin:
                 self.recent[-1]["route_origin"] = route_origin[1]
+            if name == "control" and valid_position(snapshot["world"]["status"].get("pos")):
+                self.recent[-1]["water_cell"] = water_cell(snapshot["world"]["status"]["pos"])
             if name == "find_blocks" and valid_position(snapshot["world"]["status"].get("pos")):
                 self.recent[-1]["survey_chunk"] = chunk_at(snapshot["world"]["status"]["pos"])
             self.recent = self.recent[-8:]
