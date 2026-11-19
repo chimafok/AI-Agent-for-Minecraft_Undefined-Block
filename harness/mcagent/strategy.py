@@ -43,8 +43,10 @@ SEARCH_RADIUS = 64
 # Search widens step by step instead of jumping straight to the maximum: a tree
 # at 20 blocks should not cost a 64-block query, but a target that is genuinely
 # far still gets found.
-SEARCH_STAGES = (24, 48, 64, 96)
-SEARCH_LIMITS = {24: 16, 48: 24, 64: 32, 96: 48}
+# find_blocks only accepts 1..64; anything beyond that is rejected outright
+# and the strategy would retry the same illegal radius forever.
+SEARCH_STAGES = (24, 48, 64)
+SEARCH_LIMITS = {24: 16, 48: 24, 64: 32}
 
 # One table, owned by task_graph: keeping a second copy here silently drifted
 # out of sync (raw_iron, diamond, obsidian were missing) and made plans that
@@ -55,7 +57,12 @@ AIR_BLOCKS = ("air", "cave_air", "void_air")
 DANGER_BLOCKS = ("lava", "water", "bedrock", "fire", "soul_fire", "magma_block")
 
 # Digging reach on this server is ~4-5 blocks; closer targets need no walk.
-REACH = 4.5
+REACH = 4.5          # how far an arm reaches
+# Digging from the full arm's length separates the block from its drop: the drop
+# lands where the block was, and pickup only works within a block of it.  A bot
+# that mines at 4.5 blocks therefore never actually gains the item, retries, and
+# slowly excavates the terrain while the packet says "postcondition failed".
+DIG_REACH = 2.5
 
 # ---- threat model -------------------------------------------------------
 # Mobs in this API arrive as entities with ``type`` and a concrete ``name``.
@@ -476,12 +483,26 @@ def shelter_material(counts):
     return None
 
 
+BUNKER_MAX_ROUNDS = 8
+
+
 def bunker_step(world):
     """Dig-three-fill-one: sink a 1x1 shaft and cap it.
 
     Used when running is not enough -- a skeleton keeps shooting no matter how
     far the bot sprints, so it has to break line of sight with a roof.
+
+    Hiding is a delay, not a solution: a skeleton at night can stay in range
+    forever, and a bot that keeps excavating its own shelter never does any
+    work.  After a bounded number of rounds the strategy stops hiding and
+    trusts the escort to keep running the task instead.
     """
+    rounds = 0
+    for entry in recent_actions(world):
+        if "bunker:" in str(entry.get("reason") or ""):
+            rounds += 1
+    if rounds >= BUNKER_MAX_ROUNDS:
+        return None
     pos = _pos(world)
     counts = _counts(world)
     if pos is None:
@@ -490,12 +511,15 @@ def bunker_step(world):
     if floor is None:
         return None  # no observed floor to dig into
     below = [int(v) for v in floor["pos"]]
+    # Count consecutive digs rather than matching a fixed cell: every dig drops
+    # the bot one block, so "the cell we are about to dig" is a different cell
+    # each time and an equality check would never reach three.
     sunk = 0
     for entry in reversed(recent_actions(world)):
-        args = entry.get("args") or {}
-        if entry.get("action") == "dig" and args.get("pos") == below:
+        action = entry.get("action")
+        if action == "dig":
             sunk += 1
-        elif entry.get("action") == "move_to":
+        elif action in ("move_to", "wait", "posture"):
             continue
         else:
             break
@@ -966,7 +990,11 @@ def _candidates(world):
             out.append({"kind": "block", "name": name, "pos": list(pos),
                         "distance": distance, "score": distance, "risk": 0,
                         "dig": {"pos": list(pos), "collect": True},
-                        "move_to": {"x": pos[0], "z": pos[2], "range": 2}})
+                        # Full 3D target: walking to a column leaves the bot
+                        # stuck above the ore it is trying to reach whenever
+                        # the target is deeper than the current floor.
+                        "move_to": {"pos": [int(pos[0]), int(pos[1]), int(pos[2])],
+                                    "range": 2}})
     out.sort(key=lambda c: c.get("score", c.get("distance", 1e9)))
     return out
 
@@ -1097,7 +1125,7 @@ def gather_decision(world, target):
     dig = target.get("dig")
     move = target.get("move_to")
     name = target.get("name")
-    if isinstance(distance, (int, float)) and distance <= REACH and dig:
+    if isinstance(distance, (int, float)) and distance <= DIG_REACH and dig:
         return {"reason": f"dig nearby {name} at {target.get('pos')}",
                 "action": "dig", "args": dict(dig)}
     # The way there is blocked: break the block in the direction of the target

@@ -308,8 +308,36 @@ class Executor:
         self.context.survival.complete_recovery(world, quiet_since=quiet_since, life_sync=life_sync)
 
     @staticmethod
+    def _ledger_evidence(world, target_args):
+        """Find A's get_block record for this cell in the observation ledger."""
+        pos = target_args.get("pos")
+        if pos is None:
+            pos = [target_args.get("x"), target_args.get("y"), target_args.get("z")]
+        if not (isinstance(pos, list) and len(pos) == 3
+                and all(isinstance(v, (int, float)) for v in pos)):
+            return None
+        cell = [int(math.floor(v)) for v in pos]
+        for entry in (world.get("observations") or {}).values():
+            if entry.get("endpoint") != "get_block":
+                continue
+            args = entry.get("args") or {}
+            args_pos = args.get("pos")
+            if not (isinstance(args_pos, list) and len(args_pos) == 3):
+                continue
+            if [int(math.floor(v)) for v in args_pos] != cell:
+                continue
+            result = entry.get("result") or {}
+            return {"endpoint": "get_block", "name": result.get("name"),
+                    "pos": cell}
+        return None
+
+    @staticmethod
     def _evidence_target(world, name, target_args, evidence):
         """Build a target from a live get_block proof, or None if invalid."""
+        if not isinstance(evidence, dict):
+            # B asks A for one more look and records the answer as ordinary
+            # observation data; that record grounds the cell just as well.
+            evidence = Executor._ledger_evidence(world, target_args)
         if not isinstance(evidence, dict):
             return None
         if evidence.get("endpoint") != "get_block":

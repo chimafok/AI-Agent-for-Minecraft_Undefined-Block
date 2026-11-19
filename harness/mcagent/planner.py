@@ -88,7 +88,13 @@ def decode_decision(text):
     validate_action(action, args)
     if action in {"connect", "disconnect", "chat", "stop"}:
         raise ValueError("administrative commands are not delegated to the LLM")
-    return {"reason": str(doc.get("reason", ""))[:400], "action": action, "args": args}
+    out = {"reason": str(doc.get("reason", ""))[:400], "action": action, "args": args}
+    # Observations A was asked for on the way to this decision must survive
+    # decoding; the runner records them as normal observation data.
+    observations = doc.get("observations")
+    if isinstance(observations, list) and observations:
+        out["observations"] = observations
+    return out
 
 
 def strategy_hint(observation):
