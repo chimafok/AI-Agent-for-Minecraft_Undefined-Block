@@ -563,7 +563,9 @@ class Runner:
             "busy", "not_ready", "not_connected", "not_loaded", "safety_unavailable",
             "transport_error", "path_not_found", "stalled", "out_of_reach",
             "nothing_to_dig", "missing_ingredients", "postcondition_failed",
-            "bridge_error", "missing_item", "need_crafting_table"}
+            "bridge_error", "missing_item", "need_crafting_table",
+            "unknown_endpoint", "invalid_decision", "hazard_below",
+            "no_station", "invalid_target", "missing_material"}
         if not resumable:
             cause = (self._last_stop_error or reason) if reason == "recovery_exhausted" else reason
             if self.executor.has_pending:

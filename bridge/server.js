@@ -333,6 +333,22 @@ const handlers = {
     return { total: blocks.length, blocks };
   },
 
+  async interact(args) {
+    const b = requireBot();
+    const pos = args.pos || (args.target && args.target.pos);
+    if (!pos) throw Object.assign(new Error("interact needs a pos"), { code: "invalid_target" });
+    const block = b.blockAt(makeVec(pos));
+    if (!block || block.name === "air") {
+      throw Object.assign(new Error(`nothing to interact at ${JSON.stringify(pos)}`),
+                          { code: "no_station" });
+    }
+    busy = "interact";
+    try {
+      await b.activateBlock(block);
+    } finally { busy = null; }
+    return { interacted: block.name, pos };
+  },
+
   async drop(args) {
     const b = requireBot();
     const item = b.inventory.items().find((it) => it.name === args.item);

@@ -1,10 +1,10 @@
-why: step_budget
-cause: step_budget
-last_stop_error: None
-step: 9
+why: recovery_exhausted
+cause: unknown_endpoint
+last_stop_error: unknown_endpoint
+step: 32
 health: 20 food: 20
-pos: [-1025.5, 90, 729.5]
-inventory: {}
-recent: {"step": 6, "action": "move_to", "args": {"x": -1026, "z": 730, "range": 2}, "result": "{\"pos\":[-1025.5,90,729.5]}", "error": null}
-recent: {"step": 7, "action": "dig", "args": {"pos": [-1026, 88, 730], "collect": true}, "result": "{\"dug\":\"oak_log\",\"gained\":{},\"inventory\":{},\"tool\":\"hand\"}", "error": null}
-recent: {"step": 8, "action": "dig", "args": {"pos": [-1026, 88, 730], "collect": true}, "result": null, "error": {"code": "nothing_to_dig", "message": "nothing_to_dig: block at [-1026,88,730] is air", "details": {"code": "nothing_to_dig", "message": "block at [-1026,88,730] is air", "http_status": 500}}}
+pos: [-1027.471666677322, 87, 1108.5]
+inventory: {"raw_iron": 2, "wooden_pickaxe": 2, "coal": 3, "dirt": 5, "crafting_table": 1, "stone_pickaxe": 1, "stick": 7, "cobblestone": 9, "spruce_sapling": 1, "spruce_planks": 4}
+recent: {"step": 29, "action": "place", "args": {"item": "furnace"}, "result": null, "error": {"code": "missing_item", "message": "missing_item: not carrying furnace", "details": {"code": "missing_item", "message": "not carrying furnace", "http_status": 500}}}
+recent: {"step": 30, "action": "interact", "args": {"pos": [-1027, 87, 1108]}, "result": null, "error": {"code": "unknown_endpoint", "message": "unknown_endpoint: no handler for interact", "details": {"code": "unknown_endpoint", "message": "no handler for interact", "http_status": 404}}}
+recent: {"step": 31, "action": "interact", "args": {"pos": [-1027, 87, 1108]}, "result": null, "error": {"code": "unknown_endpoint", "message": "unknown_endpoint: no handler for interact", "details": {"code": "unknown_endpoint", "message": "no handler for interact", "http_status": 404}}}
