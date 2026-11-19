@@ -1,10 +1,10 @@
 why: emergency_stop
 cause: emergency_stop
 last_stop_error: None
-step: 6
+step: 17
 health: 20 food: 20
-pos: [-1012.5099735007494, 65, 707.5]
-inventory: {"oak_planks": 2, "wooden_pickaxe": 1, "cobblestone": 66, "crafting_table": 1, "stone_pickaxe": 1, "oak_sapling": 3, "oak_button": 1, "leaf_litter": 9, "dirt": 11}
-recent: {"step": 2, "action": "dig", "args": {"pos": [-1013, 66, 706], "collect": true}, "result": "{\"dug\":\"stone\",\"gained\":{\"cobblestone\":3},\"inventory\":{\"oak_planks\":2,\"wooden_pickaxe\":1,\"cobblestone\":66,\"crafting_table\":1,\"stone_pickaxe\":1,\"oak_sapling\":3,\"oak_button\":1,\"leaf_lit
-recent: {"step": 3, "action": "dig", "args": {"pos": [-1013, 65, 707], "collect": true}, "result": "{\"dug\":\"stone\",\"gained\":{},\"inventory\":{\"oak_planks\":2,\"wooden_pickaxe\":1,\"cobblestone\":66,\"crafting_table\":1,\"stone_pickaxe\":1,\"oak_sapling\":3,\"oak_button\":1,\"leaf_litter\":9,\"dirt\":
-recent: {"step": 4, "action": "dig", "args": {"pos": [-1012, 66, 706], "collect": true}, "result": "{\"dug\":\"stone\",\"gained\":{},\"inventory\":{\"oak_planks\":2,\"wooden_pickaxe\":1,\"cobblestone\":67,\"crafting_table\":1,\"stone_pickaxe\":1,\"oak_sapling\":3,\"oak_button\":1,\"leaf_litter\":9,\"dirt\":
+pos: [-1024.500000241164, 29, 706.5]
+inventory: {"torch": 3, "iron_ingot": 1, "oak_button": 1, "cobblestone": 232, "oak_sapling": 3, "furnace": 1, "andesite": 11, "raw_iron": 2, "oak_log": 2, "granite": 2, "gravel": 1, "iron_pickaxe": 1, "stick": 1, "stone_pickaxe": 1, "crafting_table": 1, "wooden_pickaxe": 1, "leaf_litter": 9, "dirt": 5}
+recent: {"step": 13, "action": "equip", "args": {"item": "iron_pickaxe", "slot": "hand"}, "result": "{\"equipped\":\"iron_pickaxe\"}", "error": null}
+recent: {"step": 14, "action": "dig", "args": {"pos": [-1025, 29, 706], "collect": true}, "result": "{\"dug\":\"stone\",\"gained\":{},\"inventory\":{\"torch\":3,\"iron_ingot\":1,\"oak_button\":1,\"cobblestone\":232,\"oak_sapling\":3,\"furnace\":1,\"andesite\":11,\"raw_iron\":2,\"oak_log\":2,\"granite\":2,\"
+recent: {"step": 15, "action": "dig", "args": {"pos": [-1025, 28, 706], "collect": true}, "result": "{\"dug\":\"stone\",\"gained\":{},\"inventory\":{\"torch\":3,\"iron_ingot\":1,\"oak_button\":1,\"cobblestone\":233,\"oak_sapling\":3,\"furnace\":1,\"andesite\":11,\"raw_iron\":2,\"oak_log\":2,\"granite\":2,\"

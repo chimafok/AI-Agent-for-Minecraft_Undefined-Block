@@ -88,6 +88,16 @@ def configure_output():
 _PREFETCH_ENABLED = os.environ.get("MC_AGENT_PREFETCH", "1").strip() in {"1", "true", "yes"}
 
 
+def _block_at_world(world, pos):
+    """Observed block at an integer cell, or None if the cell is unobserved."""
+    for block in (world or {}).get("blocks") or []:
+        bpos = block.get("pos")
+        if isinstance(bpos, list) and len(bpos) == 3 and \
+                [int(v) for v in bpos] == [int(v) for v in pos]:
+            return block
+    return None
+
+
 def _planner_world(world, goal_item=None):
     """Copy of the world for the planner, with the evidence ledger renamed."""
     snapshot = deepcopy({key: value for key, value in world.items()
@@ -924,11 +934,16 @@ class Runner:
     PIPELINE_BATCH = 8
 
     def _start_predict(self):
-        """Stage 1: ask the model for a batch of steps."""
+        """Stage 1: ask the model for a batch of steps.
+
+        The prediction thread runs continuously: as soon as one batch lands the
+        next one starts from the latest observation, without waiting for the
+        filter.  The buffer cap keeps stale plans from piling up.
+        """
         if not _PREFETCH_ENABLED or self._predict_box is not None:
             return
-        if len(self._raw_queue) + len(self._ready_queue) > 3:
-            return                      # plenty buffered
+        if len(self._raw_queue) + len(self._ready_queue) > self.PIPELINE_BATCH * 2:
+            return                      # two batches is the cap
         try:
             import threading as _threading
             snapshot = _planner_world(self.world or {}, self.goal_item)
@@ -984,6 +999,14 @@ class Runner:
             if name in {"move_to", "dig", "place"} and not isinstance(args.get("pos"), (list, str)):
                 if name != "place":
                     continue
+            # Staleness check: a dig/place target that no longer exists in the
+            # world the batch was built from is dropped rather than replayed.
+            if name in {"dig", "place"}:
+                pos = args.get("pos")
+                if isinstance(pos, list) and len(pos) == 3:
+                    live = _block_at_world(self.world or {}, pos)
+                    if live is not None and live.get("name") in AIR_BLOCKS:
+                        continue
             ready.append(step)
         self._raw_queue = []
         if ready:
@@ -1292,11 +1315,12 @@ class Runner:
             self._start_prefetch()
             self._start_predict()
             self._start_resource_probe()
-            if execution["status"] != "success" and self._step_queue:
+            if execution["status"] != "success" and (self._step_queue or self._ready_queue):
                 # A queued plan is built on the observation before the failed
                 # step; after a failure the world no longer matches it.
-                dropped = len(self._step_queue)
+                dropped = len(self._step_queue) + len(self._ready_queue)
                 self._step_queue = []
+                self._ready_queue = []
                 self.record({"type": "queue_cleared", "step": step,
                              "dropped": dropped,
                              "cause": (error or {}).get("code") if isinstance(error, dict) else None})
