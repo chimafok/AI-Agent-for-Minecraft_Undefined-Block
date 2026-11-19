@@ -1423,6 +1423,9 @@ def _placeable_blocks(counts):
 # Blocks the crafting chain still needs; spending past these hurts more than
 # digging a fresh step block.
 _STACK_RESERVED = {"oak_planks": 8, "birch_planks": 8, "spruce_planks": 8,
+                   "jungle_planks": 8, "acacia_planks": 8, "dark_oak_planks": 8,
+                   "oak_log": 6, "birch_log": 6, "spruce_log": 6,
+                   "jungle_log": 6, "acacia_log": 6, "dark_oak_log": 6,
                    "stick": 4}
 
 
@@ -1465,17 +1468,19 @@ def _stack_material(counts):
     # Dirt is genuinely worthless; never reserve it.
     if counts.get("dirt", 0) > 0:
         return "dirt"
-    # Planes are never a step: a plank is a table, a pickaxe or a stick, and
-    # those are worth more than one block of height.
-    candidates = _STACK_PRIORITY + tuple(_STACK_DIG_PREFERENCE)
+    # Everything is judged by the deficit, planks and logs included: keep what
+    # the crafting chain needs, spend only the excess.  Planks reserve eight
+    # (a table plus a pickaxe), logs reserve six.
+    candidates = _STACK_PRIORITY + tuple(_STACK_DIG_PREFERENCE) + tuple(
+        name for name in counts
+        if name.endswith(("_planks", "_log", "_wood")))
     for name in candidates:
-        if name.endswith(("_planks", "_log", "_wood")):
-            continue
         have = counts.get(name, 0)
         if have <= 0:
             continue
         need = max(SURPLUS_TARGETS.get(name, 0),
-                   _STACK_RESERVED_ALL.get(name, 0))
+                   _STACK_RESERVED_ALL.get(name, 0),
+                   _STACK_RESERVED.get(name, 0))
         if have > need:
             return name
     return None
