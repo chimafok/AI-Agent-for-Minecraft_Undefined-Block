@@ -47,6 +47,11 @@ const ADMIN_STOP_NAMES = (process.env.ADMIN_STOP_NAMES || "AlysaC,AlsyaC")
 let currentActivity = null;
 let stopSignal = null;
 
+// Player commands typed in public chat with a leading "!" (status, come, help).
+// The harness drains this queue every step and answers in chat.
+const commandQueue = [];
+const COMMAND_PREFIX = "!";
+
 function recordActivity(action, args, note) {
   currentActivity = { action, args: args || {}, note: note || "", at: Date.now() };
 }
@@ -128,9 +133,15 @@ function createBot() {
     });
     created.on("chat", (username, message) => {
       pushEvent("chat", { player: username, username, message });
-      if (ADMIN_STOP_NAMES.includes(String(username).toLowerCase())
-          && String(message).trim().toLowerCase() === "stop") {
+      const sender = String(username).toLowerCase();
+      const text = String(message).trim();
+      if (ADMIN_STOP_NAMES.includes(sender) && text.toLowerCase() === "stop") {
         emergencyStop(username, message);
+        return;
+      }
+      if (ADMIN_STOP_NAMES.includes(sender) && text.startsWith(COMMAND_PREFIX)) {
+        commandQueue.push({ player: username, command: text.slice(COMMAND_PREFIX.length).trim(), at: Date.now() });
+        if (commandQueue.length > 20) commandQueue.shift();
       }
     });
     created.on("entityHurt", (entity) => {
@@ -706,6 +717,19 @@ const handlers = {
   async stop() {
     if (bot) { try { bot.clearControlStates(); } catch (_) {} }
     return { stopped: true };
+  },
+
+  async commands() {
+    const drained = commandQueue.splice(0, commandQueue.length);
+    return { commands: drained };
+  },
+
+  async chat(args) {
+    const b = requireBot();
+    const text = String((args && args.text) || "").slice(0, 240);
+    if (!text) throw Object.assign(new Error("empty chat"), { code: "invalid_target" });
+    b.chat(text);
+    return { sent: text };
   },
 
   async stop_signal() {

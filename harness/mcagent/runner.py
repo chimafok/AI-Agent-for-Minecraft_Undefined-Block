@@ -543,6 +543,13 @@ class Runner:
             self._skip_after_drop = True
             self.record({"type": "pending_dropped", "cause": reason})
             return "resume"
+        # A respawn is not a reason to abandon the run: if the bot is alive
+        # again, keep working toward the goal.
+        status = (self.world or {}).get("status") or {}
+        if status.get("alive") is True and (status.get("health") or 0) > 0:
+            self.record({"type": "respawn_resume", "why": reason,
+                         "health": status.get("health")})
+            return "resume"
         return self._end_session("session_recovery_exhausted", reason)
 
     def _poll_planning_safety(self):
