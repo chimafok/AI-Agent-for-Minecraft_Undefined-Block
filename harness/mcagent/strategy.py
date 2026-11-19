@@ -1272,11 +1272,24 @@ def gather_decision(world, target):
             # comparing against it would never notice a canopy seven blocks up.
             block_pos = target.get("pos") or []
             home = _pos(world)
-            if (home is not None and isinstance(block_pos, list) and len(block_pos) == 3
-                    and block_pos[1] > home[1] + 1 and path_failed(world)):
-                stair = stair_up_decision(world, block_pos)
-                if stair is not None:
-                    return stair
+            if home is not None and isinstance(block_pos, list) and len(block_pos) == 3:
+                vertical = block_pos[1] - home[1]
+                horizontal = _horizontal_gap(home, block_pos)
+                # Standing under a canopy: walking horizontally cannot close a
+                # vertical gap, so climb.  A failed path is also reason enough.
+                must_climb = vertical > 1 and (horizontal <= 3.5 or path_failed(world))
+                if must_climb:
+                    bag = _counts(world)
+                    stackable = sum(amount for mat, amount in bag.items()
+                                    if mat in ("cobblestone", "cobbled_deepslate", "dirt")
+                                    or mat.endswith("_planks"))
+                    if stackable >= 2:
+                        return {"reason": f"stack up toward {block_pos}",
+                                "action": "pillar",
+                                "args": {"item": _stack_material(_counts(world))}}
+                    stair = stair_up_decision(world, block_pos)
+                    if stair is not None:
+                        return stair
             return {"reason": f"move toward {name} before digging", "action": "move_to",
                     "args": args}
     return None
@@ -1840,13 +1853,43 @@ def unstick_decision(world):
 # the agent kept re-deciding the same thing.  This replaces the "what next"
 # question with an explicit ladder, so progress is monotone and each stage has
 # one job.
-STAGES = ("tools", "stock", "station", "mine", "smelt", "done")
+STAGES = ("wood", "tools", "stock", "station", "mine", "smelt", "done")
 
 _GEAR_TARGETS = {
     "wooden": ("wooden_pickaxe",),
     "stone": ("stone_pickaxe",),
     "iron": ("iron_pickaxe",),
 }
+
+
+WOOD_SEARCH_LIMIT = 4
+
+
+def _wood_search_exhausted(world):
+    """True when several wood searches in a row found nothing.
+
+    Stockpiling eight logs is a nicety; blocking the whole mainline because the
+    area is treeless is not.  After a few empty searches the stage advances and
+    the bot works with what it has.
+    """
+    misses = 0
+    for entry in reversed(recent_actions(world)):
+        if entry.get("action") != "find_blocks":
+            break
+        args = entry.get("args") or {}
+        types = args.get("types") or []
+        if not any(str(t).endswith("_log") for t in types):
+            continue
+        result = _entry_result(entry)
+        if result is None:
+            break
+        total = result.get("total") or len(result.get("blocks") or [])
+        if total:
+            return False
+        misses += 1
+        if misses >= WOOD_SEARCH_LIMIT:
+            return True
+    return False
 
 
 def current_stage(world, goal_item=None):
@@ -1856,6 +1899,12 @@ def current_stage(world, goal_item=None):
         # No pinned goal: leave the objective ranking (and the model) alone.
         return "done"
     if goal_item == "iron_ingot":
+        # Wood gates everything: no wood -> no table -> no stone tools, and
+        # descending first is how the bot ends up back at the surface for
+        # sticks.  Stock the full target before touching stone.
+        if (tg.count_of(counts, "log") < SURPLUS_TARGETS.get("log", 8)
+                and not _wood_search_exhausted(world)):
+            return "wood"
         # Tools first: nothing else can be mined bare-handed.
         if not any(counts.get(tool) for tool in
                    ("stone_pickaxe", "iron_pickaxe", "diamond_pickaxe")):
@@ -1882,6 +1931,26 @@ def stage_decision(world, stage, goal_item=None):
     """One concrete action for the current stage, or None to fall through."""
     counts = _counts(world)
     prefix = ""
+    if stage == "wood":
+        names = tuple(GATHER_BLOCKS["log"])
+        tree = pick_candidate(world, names)
+        if tree:
+            decision = gather_decision(world, tree)
+            if decision:
+                return decision
+        radius, limit = search_radius(world, names)
+        if radius is not None:
+            return {"reason": f"{prefix}need wood; search nearby",
+                    "action": "find_blocks",
+                    "args": {"types": list(names), "radius": radius, "limit": limit}}
+        wander = wander_decision(world)
+        if wander is not None:
+            wander["reason"] = f"{prefix}need wood; wander further"
+            return wander
+        return {"reason": f"{prefix}need wood; explore",
+                "action": "find_blocks",
+                "args": {"types": list(names), "radius": SEARCH_RADIUS, "limit": 8}}
+
     if stage == "tools":
         material = tool_material(counts)
         want = _GEAR_TARGETS.get(material, ("stone_pickaxe",))[0]
@@ -2212,7 +2281,7 @@ def _decide_for(world, objective):
             if stackable >= 2:
                 return {"reason": f"stack up toward {above[0]['pos']}",
                         "action": "pillar",
-                        "args": {"item": _stack_material(counts)}}
+                        "args": {"item": _stack_material(_counts(world))}}
 
     if plan is None or plan.get("blocked"):
         plan = tg.plan_next(counts, completed=completed_stations(world), wood=wood,

@@ -249,6 +249,9 @@ async function collectNearbyDrops(b, budgetMs) {
 const handlers = {
   async "auth/login"(args) {
     if (args && args.username) CONFIG.username = args.username;
+    // A new session must not inherit an old emergency stop: that latch belongs
+    // to the run that was interrupted, not to every future one.
+    stopSignal = null;
     if (!bot) {
       bot = await createBot();
     }
@@ -588,6 +591,12 @@ const handlers = {
     busy = "pillar";
     let placed = false;
     try {
+      // Stacking needs headroom: jumping into a ceiling does nothing.
+      const p0 = b.entity.position;
+      const head = b.blockAt(new Vec3(Math.floor(p0.x), Math.floor(p0.y) + 2, Math.floor(p0.z)));
+      if (head && head.name !== "air" && head.name !== "cave_air") {
+        throw Object.assign(new Error("no headroom to stack"), { code: "no_headroom" });
+      }
       await b.equip(item, "hand");
       // Placement while airborne is timing sensitive; retry a few takes with
       // slightly different jump-hold windows before giving up.
