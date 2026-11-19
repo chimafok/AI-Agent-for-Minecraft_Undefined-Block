@@ -2300,6 +2300,19 @@ def decide(world, *, goal=None, goal_item=None):
             if reclaim is not None:
                 return reclaim
 
+    # Being inside a block breaks placement and movement: clear the cell at the
+    # body and above the head before doing anything else.
+    home = _pos(world)
+    if home is not None:
+        for offset in ((0, 0, 0), (0, 1, 0)):
+            cell = [float(home[0] + offset[0]), float(home[1] + offset[1]),
+                    float(home[2] + offset[2])]
+            block = _block_at(world, cell)
+            if block is not None and block.get("name") not in AIR_BLOCKS:
+                return {"reason": f"stuck inside {block.get('name')}; clear the cell",
+                        "action": "dig",
+                        "args": {"pos": [int(v) for v in block["pos"]], "collect": True}}
+
     # Keep the mine lit: a torch in reach is worth more than three more metres
     # of tunnel, because unlit corridors spawn mobs behind us.
     torch = torch_decision(world)
