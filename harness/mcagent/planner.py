@@ -69,6 +69,15 @@ move_to 和 dig 的坐标必须来自 world.candidates 或 known_positions；自
 MULTI_STEP_NOTE = ("You may answer with {\"steps\": [{action, args}, ...]} to queue up "
                    "to four actions, or with a single {action, args} object as before.\n\n")
 
+# Four-layer decision frame: detect -> pre-compute -> filter -> execute.
+LAYER_NOTE = ("思考分四层, 同层并行:\n"
+              "L1 检测: 状态/安全/资源/物品栏/上一步执行结果\n"
+              "L2 预计算: 行为预输入(候选动作), 资源预计算(还缺什么), 完成链路(距离目标还差几步)\n"
+              "L3 筛选: 从 L2 的候选里按安全>收益>成本排序, 选出要执行的动作\n"
+              "L4 执行: 动作发出前再看一眼安全(脚下液体/怪/血); 危险则打断并重新规划\n"
+              "输出只写最终选出的动作(或 steps), 不要输出分层过程.\n\n")
+
+
 # The planner can ask the perception layer (member A) for exactly the evidence
 # it needs instead of accepting whatever the fixed observation happened to
 # include.  The runner executes these probes before the action.
@@ -373,7 +382,7 @@ class OpenAIPlanner:
         """
         hint = strategy_hint(observation)
         return [
-            {"role": "system", "content": SYSTEM + "\n\n" + MULTI_STEP_NOTE + ON_DEMAND_NOTE + hint},
+            {"role": "system", "content": SYSTEM + "\n\n" + MULTI_STEP_NOTE + ON_DEMAND_NOTE + LAYER_NOTE + hint},
             {"role": "user", "content": json.dumps(observation, ensure_ascii=False)},
         ]
 

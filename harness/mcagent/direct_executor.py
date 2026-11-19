@@ -35,7 +35,29 @@ class DirectExecutor:
         return None
 
     def inspect_safety(self, world, *, interruption=None):
-        """No autonomous emergency handling: the strategy layer owns danger."""
+        """Layer 4 pre-execution check: a liquid under the feet, lethal health or
+        an adjacent hostile aborts the planned action."""
+        if not isinstance(world, dict):
+            return None
+        status = world.get("status") or {}
+        health = status.get("health")
+        if isinstance(health, (int, float)) and health <= 4:
+            return {"code": "low_health", "life_changed": False,
+                    "message": f"health {health}"}
+        for cell in world.get("below") or []:
+            name = str((cell or {}).get("name") or "")
+            if "lava" in name or "water" in name:
+                return {"code": "hazard_below", "life_changed": False,
+                        "message": f"{name} under the feet"}
+        home = status.get("pos")
+        for entity in world.get("entities") or []:
+            if not isinstance(entity, dict) or entity.get("type") != "hostile":
+                continue
+            pos = entity.get("pos")
+            gap = entity.get("dist")
+            if isinstance(gap, (int, float)) and gap <= 3:
+                return {"code": "nearby_hostile", "life_changed": False,
+                        "message": f"hostile {gap} blocks away"}
         return None
 
     def pending_decision(self):
@@ -80,6 +102,13 @@ class DirectExecutor:
             self.last_result = {"waited": seconds}
             self.execution_error = None
             return {"status": "success", "result": {"waited": seconds}, "error": None}
+        # Layer 4: safety can interrupt any planned action.  The strategy built
+        # the plan a step earlier; the world may have changed since.
+        emergency = self.inspect_safety(world)
+        if emergency is not None and name not in {"wait", "move_to", "use_item"}:
+            return {"status": "failed", "result": None,
+                    "error": {"code": emergency["code"],
+                              "message": emergency.get("message", "")}}
         try:
             if name in OBSERVE | QUERY_POST:
                 result = self.api.observe(name, args)
