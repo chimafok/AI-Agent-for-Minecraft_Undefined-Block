@@ -14,7 +14,7 @@ from .perception import normalize_inventory, parse_time, record_observation, utc
 from .recovery import sanitize
 from .skills.combat import attacker_ids, within_defense_reach
 from .skills.crafting import prepare_craft
-from .skills.navigation import OPEN, scout_destinations
+from .skills.navigation import OPEN, WALK_SUPPORT, local_control, scout_destinations
 from .skills.swimming import in_water, swim_progress
 from .skills.survival import check_status, prepare_item_action
 from .task_graph import TOOL_FOR_BLOCK, has_tool
@@ -32,8 +32,9 @@ _INTERRUPTIBLE_WORK = {"move_to", "dig", "place", "craft", "window/view", "windo
 _ARGUMENTS = {
     "craft": {"item", "count", "station_pos"},
     "dig": {"pos", "x", "y", "z", "collect", "timeout", "expected_item"},
-    "move_to": {"pos", "x", "y", "z", "range", "timeout", "entity_id", "arrive_within", "scout", "land_on_block"},
-    "control": {"forward", "jump", "yaw", "ms", "land_at"},
+    "move_to": {"pos", "x", "y", "z", "range", "timeout", "entity_id", "arrive_within", "scout",
+                "land_on_block", "retreat"},
+    "control": {"forward", "jump", "yaw", "ms", "land_at", "shore_at", "swim_search", "check_landing"},
     "place": {"item", "pos", "x", "y", "z", "timeout"},
     "equip": {"item", "slot"},
     "use_item": {"item"},
@@ -252,6 +253,9 @@ class ActionManager:
         inventory = world["inventory"]
         if name == "control":
             status = world["status"]
+            shore = args.pop("shore_at", None)
+            args.pop("swim_search", None)
+            check_landing = args.pop("check_landing", False)
             landing = args.pop("land_at", None)
             if landing is not None:
                 if not valid_position(landing, block=True) or not valid_position(status.get("pos")):
@@ -261,7 +265,22 @@ class ActionManager:
                 if (in_water(status) or status.get("on_ground") is False or abs(x - landing[0]) + abs(z - landing[2]) != 1
                         or landing[1] not in (y - 1, y, y + 1)):
                     raise MinecraftError("local_step_changed", "局部跳跃的起点已改变，请重新规划")
+                if check_landing:
+                    sx, sy, sz = landing
+                    support = self._observe(world, "get_block", {"pos": [sx, sy - 1, sz]})
+                    if (support.get("name") not in WALK_SUPPORT
+                            or (support.get("properties") or {}).get("waterlogged") in (True, "true")):
+                        raise MinecraftError("path_not_found", "撤退方向缺少乾燥的落腳支撐")
+                    clearance = [landing, [sx, sy + 1, sz]]
+                    if sy > y:
+                        clearance.append([x, y + 2, z])
+                    for cell in clearance:
+                        if self._observe(world, "get_block", {"pos": cell}).get("name") not in OPEN:
+                            raise MinecraftError("path_not_found", "撤退方向没有足够的空間")
                 target = self._target(world, "move_to", {"pos": landing})
+                controls = local_control(status["pos"], landing)
+                controls.pop("land_at")
+                args.update(controls)
                 return {"kind": "position", "pos": landing, "horizontal": False,
                         "arrive_within": 0.9, "land_on_block": True}, target
             if not in_water(status) and (status.get("on_ground") is not False or status.get("in_vehicle")):
@@ -269,10 +288,19 @@ class ActionManager:
             if args.get("jump") is not True or not valid_position(status.get("pos")):
                 raise ValueError("游泳控制需要跳跃键和当前坐标")
             before = {"pos": status["pos"], "submerged": status.get("submerged")}
-            return {"kind": "swim", "status": before, "yaw": args.get("yaw")}, None
+            return {"kind": "swim", "status": before, "yaw": args.get("yaw"), "shore": shore}, None
         scout = args.pop("scout", False) if name == "move_to" else False
+        retreat = args.pop("retreat", False) if name == "move_to" else False
         arrive_within = args.pop("arrive_within", None) if name == "move_to" else None
         land_on_block = args.pop("land_on_block", False) if name == "move_to" else False
+        if retreat:
+            anchor = [args.get(axis) for axis in ("x", "y", "z")]
+            current = world["status"].get("pos")
+            if (anchor != world.get("dry_retreat") or not valid_position(anchor) or not valid_position(current)
+                    or math.dist(current, anchor) > 4 or in_water(world["status"])
+                    or {"pos", "entity_id"} & args.keys()):
+                raise MinecraftError("local_step_changed", "撤退落脚点已改变，请重新规划")
+            return {"kind": "position", "pos": anchor, "horizontal": False, "arrive_within": 0.75}, None
         if arrive_within is not None and (
                 type(arrive_within) not in (int, float) or not math.isfinite(arrive_within)
                 or arrive_within <= 0 or ("pos" not in args and not scout)):
@@ -316,11 +344,14 @@ class ActionManager:
                 if expected_item is not None:
                     raise ValueError("collect=false 不接受 expected_item")
                 return {"kind": "block_cleared", "pos": target["pos"], "block": target["name"]}, target
+            if expected_item and self.defend_while_working and in_water(world["status"]):
+                raise MinecraftError("wet_route", "目标需要在陆地落脚后采集")
             spec = {"kind": "dig", "block": target["name"], "expected_item": expected_item}
             if inventory.get("empty_slots") == 0:
                 raise MinecraftError("inventory_full", "采集前需要预留背包空间")
         elif name == "move_to" and target.get("pickup_item"):
-            spec = {"kind": "inventory_gain", "item": target["pickup_item"], "count": 1}
+            spec = {"kind": "inventory_gain", "item": target["pickup_item"], "count": 1,
+                    "pickup_pos": target["pos"]}
         elif name == "move_to":
             walk = target.get("type") != "item" and not world["status"].get("in_vehicle")
             spec = {"kind": "position", "pos": deepcopy(target["pos"]),
@@ -429,6 +460,8 @@ class ActionManager:
             task_item_collected = expected in collected if expected else bool(collected)
             return task_item_collected and (block_verified or context["result"] is None)
         if spec["kind"] == "inventory_gain":
+            if verification is not None and "pickup_pos" in spec:
+                verification.update(target_pos=spec["pickup_pos"], actual_pos=world["status"].get("pos"))
             return after.get(spec["item"], 0) - before.get(spec["item"], 0) >= spec["count"]
         if spec["kind"] == "inventory_spend":
             return before.get(spec["item"], 0) - after.get(spec["item"], 0) >= spec["count"]
@@ -443,6 +476,12 @@ class ActionManager:
                 if verification is not None:
                     verification.update(distance=distance, required_distance=reach, actual_pos=pos, target_pos=target,
                                         start_pos=spec["start_pos"], dimension=context["dimension"])
+                if spec.get("dry_arrival") and in_water(world["status"]):
+                    if verification is not None:
+                        verification["arrived_in_water"] = True
+                    return False
+                if spec.get("dry_arrival") and world["status"].get("on_ground") is False:
+                    return False
                 if spec.get("land_on_block"):
                     on_ground = world["status"].get("on_ground")
                     actual_block = list(map(math.floor, pos))
@@ -458,7 +497,7 @@ class ActionManager:
             return math.dist([math.floor(pos[i]) for i in axes],
                              [math.floor(target[i]) for i in axes]) <= spec["range"]
         if spec["kind"] == "swim":
-            progress = swim_progress(spec["status"], world["status"], spec["yaw"])
+            progress = swim_progress(spec["status"], world["status"], spec["yaw"], spec["shore"])
             if progress is None:
                 return False
             if verification is not None:
@@ -546,7 +585,9 @@ class ActionManager:
         error = {"code": "uncertain_action" if unknown else "postcondition_failed",
                  "message": "动作结果尚未确认" if unknown else "重新观察未满足动作后置条件",
                  "details": verification.get("error", {})}
-        if not unknown and "actual_block" in verification:
+        if not unknown and verification.get("arrived_in_water"):
+            error.update(code="wet_route", message="移动后角色在水中，未到达可站立的陆地")
+        elif not unknown and "actual_block" in verification:
             error["message"] = "重新观察后未站稳在目标方块"
             error["details"] = {key: verification[key] for key in ("actual_block", "target_pos", "on_ground")}
         elif not unknown and "required_distance" in verification:
@@ -603,6 +644,10 @@ class ActionManager:
             check_status(world["status"])
             self._observe(world, "inventory")
             spec, target = self._prepare(world, name, args)
+            if self.defend_while_working and name == "move_to":
+                if spec["kind"] == "position" and not world["status"].get("in_vehicle"):
+                    spec["dry_arrival"] = True
+                args.setdefault("timeout", 8000)
             if (self.defend_while_working and name in _INTERRUPTIBLE_WORK and not in_water(world["status"])
                     and not decision.get("reason", "").startswith("evade ")):
                 args["stop_on"] = ["hurt", "death"]
@@ -644,7 +689,7 @@ class ActionManager:
                     context["uncertain"] = True
                     context["uncertainty"] = self._error(exc)
                 else:
-                    if target and exc.code in {"path_not_found", "no_such_entity", "not_loaded"}:
+                    if target and exc.code in {"path_not_found", "no_such_entity", "not_loaded", "nothing_to_dig"}:
                         invalidate_target(world, target, exc.code)
                     raise
             outcome = self._verify(world, context, deadline)

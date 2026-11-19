@@ -22,6 +22,19 @@ def snapshot(pos, *, blocks, counts=None, entities=(), recent=()):
 
 
 class CurriculumTest(TestCase):
+    def test_air_error_refreshes_the_workstation_cell_and_then_places(self):
+        cell = [1, 64, 0]
+        counts = {"crafting_table": 1, "oak_planks": 3, "stick": 2}
+        obs = snapshot([0.5, 64, 0.5], blocks=[("dirt", [1, 63, 0])], counts=counts,
+                       recent=[{"action": "dig", "args": {"pos": cell, "collect": True},
+                                "error": {"code": "nothing_to_dig"}}])
+        planner = CurriculumPlanner(goal_item="wooden_pickaxe")
+        check = planner.decide(obs)
+        self.assertEqual((check["action"], check["args"]), ("get_block", {"pos": cell}))
+        obs = snapshot([0.5, 64, 0.5], blocks=[("dirt", [1, 63, 0]), ("air", cell)],
+                       counts=counts, recent=[*obs["recent"], check])
+        self.assertEqual(planner.decide(obs)["args"], {"item": "crafting_table", "pos": cell})
+
     def test_table_at_logged_boundary_requires_movement_and_failed_route_replans(self):
         table = [-12325, 69, -12236]
         obs = snapshot([-12321.7, 69, -12232.5],
@@ -171,8 +184,8 @@ class CurriculumTest(TestCase):
                             sleep=lambda _: None, log_file=path).run()
             rows = [json.loads(line) for line in path.read_text("utf-8").splitlines()]
         self.assertEqual(outcome, "complete")
-        self.assertEqual(api.moves, [{"x": 24, "z": 8, "range": 2, "stop_on": ["hurt", "death"]},
-                                     {"x": 8, "z": 24, "range": 2, "stop_on": ["hurt", "death"]}])
+        self.assertEqual(api.moves, [{"x": 24, "z": 8, "range": 2, "stop_on": ["hurt", "death"], "timeout": 8000},
+                                     {"x": 8, "z": 24, "range": 2, "stop_on": ["hurt", "death"], "timeout": 8000}])
         scout = [row for row in rows if (row.get("planning") or {}).get("skill") == "scout"]
         self.assertEqual(scout[0]["error"]["code"], "postcondition_failed")
         self.assertTrue(scout[1]["execution"]["verification"]["verified"])

@@ -9,6 +9,7 @@ from .survival import SOLID_FLOORS
 
 MAX_DESCENT = 16
 OPEN = {"air", "cave_air"}
+WATER_BLOCKS = ("water", "bubble_column", "kelp", "kelp_plant", "seagrass", "tall_seagrass")
 TERRAIN = {"stone", "deepslate", "andesite", "granite", "diorite", "tuff",
            "dirt", "grass_block", "cobblestone", "cobbled_deepslate"}
 WALK_SUPPORT = TERRAIN | SOLID_FLOORS
@@ -28,6 +29,20 @@ def scout_destinations(pos):
             for dx, dz in ((1, 0), (0, 1), (-1, 0), (0, -1))]
 
 
+def crosses_water(origin, goal, liquids):
+    """Reject a nearby stretch of observed water on the direct approach."""
+    x, y, z = origin
+    dx, dz = goal[0] - x, goal[2] - z
+    distance = dist((dx, dz), (0, 0))
+    if distance < 2:
+        return False
+    water_columns = {(wx, wz) for wx, wy, wz in liquids if floor(y) - 2 <= wy <= floor(y)}
+    cells = dict.fromkeys((floor(x + dx * step / distance), floor(z + dz * step / distance))
+                          for step in range(1, min(12, floor(distance)) + 1))
+    wet = [cell in water_columns for cell in cells]
+    return any(left and right for left, right in zip(wet, wet[1:]))
+
+
 def can_descend(feet, goal):
     if feet is None:
         return False
@@ -40,7 +55,16 @@ def local_walk(landing):
     return {"pos": list(landing), "range": 0.5, "arrive_within": 0.9, "land_on_block": True}
 
 
-def _terrain_step(landing, clearance, blocks, counts, allowed, *, clear, reserved=(), repair=False, jump_from=None):
+def local_control(origin, landing):
+    dx, dz = origin[0] - (landing[0] + 0.5), origin[2] - (landing[2] + 0.5)
+    jump = landing[1] > floor(origin[1])
+    duration = round(dist((dx, dz), (0, 0)) * 230)
+    return {"forward": True, "jump": jump, "yaw": atan2(dx, dz), "ms": max(100, min(400, duration)),
+            "land_at": list(landing)}
+
+
+def _terrain_step(landing, clearance, blocks, counts, allowed, *, clear, reserved=(), repair=False,
+                  jump_from=None, prefer_control=False):
     x, y, z = landing
     support = (x, y - 1, z)
     floor_block = blocks.get(support)
@@ -50,22 +74,26 @@ def _terrain_step(landing, clearance, blocks, counts, allowed, *, clear, reserve
         if (not clear or cell in reserved or block["name"] not in TERRAIN or "dig" not in block
                 or not has_tool(counts, TOOL_FOR_BLOCK.get(block["name"]))):
             return None
-    move = ("move_to", local_walk(landing))
-    if not allowed(*move):
-        if jump_from is None:
-            return None
-        yaw = atan2(jump_from[0] - x, jump_from[2] - z)
-        move = ("control", {"forward": True, "jump": y >= jump_from[1], "yaw": yaw, "ms": 400,
-                            "land_at": list(landing)})
-        if not allowed(*move):
-            return None
-    if floor_block is not None and floor_block["name"] not in WALK_SUPPORT:
+    moves = [("move_to", local_walk(landing))]
+    if jump_from is not None:
+        origin = [jump_from[0] + 0.5, jump_from[1], jump_from[2] + 0.5]
+        control = ("control", local_control(origin, landing))
+        moves.insert(0 if prefer_control or y == jump_from[1] else 1, control)
+    move = next((move for move in moves if allowed(*move)), None)
+    if move is None:
+        return None
+    if floor_block is not None and (floor_block["name"] not in WALK_SUPPORT
+                                    or (floor_block.get("properties") or {}).get("waterlogged") in (True, "true")):
         if repair and floor_block["name"] in OPEN:
             return _repair_support(support, blocks, counts, allowed)
         return None
     unknown = next((cell for cell in (support, *clearance) if cell not in blocks), None)
     if unknown is not None:
-        action = ("get_block", {"pos": list(unknown)})
+        if prefer_control and not clear and floor_block is not None and move[0] == "control":
+            # Evasion can check the missing clearance and move in the same action.
+            action = ("control", {**move[1], "check_landing": True})
+        else:
+            action = ("get_block", {"pos": list(unknown)})
     elif solids:
         action = ("dig", {"pos": list(solids[0]), "collect": False})
     else:
@@ -89,6 +117,26 @@ def _repair_support(support, blocks, counts, allowed):
     return None
 
 
+def mining_floor(target, blocks, counts, expected, allowed):
+    """Check the block that will catch drops from a face mined from above."""
+    x, y, z = target
+    below = (x, y - 1, z)
+    info = blocks.get(below)
+    if info is None:
+        args = {"pos": list(below)}
+        return ("get_block", args) if allowed("get_block", args) else None
+    if info["name"] in WALK_SUPPORT and (info.get("properties") or {}).get("waterlogged") not in (True, "true"):
+        return True
+    if info["name"] in OPEN:
+        material = next((name for name in SUPPORT_BLOCKS if counts.get(name) and name != expected), None)
+        if material:
+            # The mining face itself supplies the top attachment for the catch block.
+            args = {"pos": list(below), "item": material}
+            if allowed("place", args):
+                return "place", args
+    return None
+
+
 def descent_step(feet, goal, blocks, counts, allowed, *, reserved=()):
     """Inspect, open or descend one adjacent step toward a block or an entity."""
     if not can_descend(feet, goal):
@@ -104,6 +152,22 @@ def descent_step(feet, goal, blocks, counts, allowed, *, reserved=()):
         if action:
             return action
     return None
+
+
+def pickup_step(feet, goal, blocks, counts, allowed, *, reserved=()):
+    """Bring the player onto a supported neighboring cell at a drop's height."""
+    dest = tuple(map(floor, goal))
+    if abs(feet[0] - dest[0]) + abs(feet[2] - dest[2]) == 1 and abs(feet[1] - dest[1]) <= 1:
+        x, y, z = dest
+        clearance = [(x, y, z), (x, y + 1, z)]
+        if y < feet[1]:
+            clearance.append((x, y + 2, z))
+        elif y > feet[1]:
+            clearance.append((feet[0], feet[1] + 2, feet[2]))
+        if action := _terrain_step(dest, clearance, blocks, counts, allowed, clear=True, reserved=reserved,
+                                   jump_from=feet, prefer_control=True):
+            return action
+    return descent_step(feet, goal, blocks, counts, allowed, reserved=reserved)
 
 
 def return_step(feet, landing, blocks, counts, allowed):
@@ -127,7 +191,8 @@ def local_exits(feet, blocks, counts, allowed, reserved, *, away=None):
             if height > y:
                 clearance.insert(0, (x, y + 2, z))
             action = _terrain_step((sx, height, sz), clearance, blocks, counts, allowed,
-                                   clear=away is None, reserved=reserved, jump_from=feet)
+                                   clear=away is None, reserved=reserved, jump_from=feet,
+                                   prefer_control=away is not None)
             if action:
                 yield action
 

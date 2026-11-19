@@ -21,12 +21,13 @@ class Game(FakeAPI):
         self.hostile = False
         self.attacks = []
         self.dig_stops = []
+        self.items["wooden_sword"] = 1
 
     def observe(self, name, args=None):
         if name == "find_blocks":
             return {"blocks": [{"name": "oak_log", "pos": pos} for pos in self.trees]}
         if name == "status":
-            return {**super().observe(name, args), "health": 5, "food": 3}
+            return {**super().observe(name, args), "food": 3}
         if name == "get_entities":
             return {"entities": [{"id": 42, "name": "zombie", "type": "hostile", "pos": [0, 64, 2.5]}]
                     if self.hostile else []}
@@ -36,7 +37,7 @@ class Game(FakeAPI):
         if name == "attack":
             self.attacks.append(args)
             self.hostile = False
-            return {"hits": 2, "killed": True}
+            return {"hits": 1, "killed": True}
         if name != "dig":
             return super().act(name, args)
         self.dig_stops.append(args.get("stop_on"))
@@ -85,7 +86,7 @@ class ActionFeedbackTest(TestCase):
         self.assertEqual(first["decision"]["reason"], "defend zombie")
         self.assertEqual(first["execution"]["verification"]["kind"], "melee")
         self.assertTrue(first["execution"]["verification"]["verified"])
-        self.assertEqual(api.attacks, [{"entity_id": 42, "max_hits": 2, "timeout": 2000}])
+        self.assertEqual(api.attacks, [{"entity_id": 42, "max_hits": 1, "timeout": 1500}])
 
     def test_interruption_without_material_replans_without_pending_write(self):
         for interruption in ("no_drop", "error"):

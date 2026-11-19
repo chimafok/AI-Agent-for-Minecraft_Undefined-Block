@@ -338,6 +338,64 @@ class ExecutorTest(TestCase):
         self.assertEqual(result["verification"]["actual_block"], [-1, 64, 0])
         self.assertEqual(api.sent, {"pos": [0, 64, 0], "range": 0.5})
 
+    def test_dry_scout_does_not_accept_a_horizontal_arrival_in_water(self):
+        class Flooded(FakeAPI):
+            pos = [0.5, 64, 0.5]
+            wet = False
+
+            def observe(self, name, args=None):
+                result = super().observe(name, args)
+                if name == "status":
+                    result.update(pos=self.pos, in_water=self.wet, on_ground=not self.wet)
+                return result
+
+            def act(self, name, args):
+                self.pos = [24, 62, 8]
+                self.wet = True
+                return {"pos": self.pos}
+
+        api, world, _ = self.make_executor(Flooded())
+        executor = Executor(api, sleep=lambda _: None, defend_while_working=True)
+        outcome = executor.execute(decision("move_to", x=24, z=8, range=2, scout=True, arrive_within=3), world)
+        self.assertEqual(outcome["error"]["code"], "wet_route")
+        self.assertTrue(outcome["verification"]["arrived_in_water"])
+
+    def test_evasion_checks_clearance_and_steers_from_the_actual_position(self):
+        class Ledge(FakeAPI):
+            pos = [0.85, 64, 0.2]
+            blocked = False
+
+            def observe(self, name, args=None):
+                if name == "get_block":
+                    pos = args["pos"]
+                    block = "stone" if pos[1] == 63 or self.blocked else "air"
+                    return {"name": block, "pos": pos}
+                reply = super().observe(name, args)
+                if name == "status":
+                    reply.update(pos=self.pos, on_ground=True, in_water=False)
+                return reply
+
+            def act(self, name, args):
+                self.actions.append(args)
+                self.pos = [1.5, 64, 0.5]
+                return {"pos": self.pos}
+
+        for blocked in (False, True):
+            with self.subTest(blocked=blocked):
+                api, world, executor = self.make_executor(Ledge())
+                api.blocked = blocked
+                move = decision("control", forward=True, jump=True, yaw=0, ms=400,
+                                land_at=[1, 64, 0], check_landing=True)
+                result = executor.execute(move, world)
+                if blocked:
+                    self.assertEqual(result["error"]["code"], "path_not_found")
+                    self.assertEqual(api.actions, [])
+                else:
+                    self.assertEqual(result["status"], "success")
+                    self.assertFalse(api.actions[0]["jump"])
+                    self.assertNotEqual(api.actions[0]["yaw"], 0)
+                    self.assertLess(api.actions[0]["ms"], 400)
+
     def test_entity_pickup_target_is_refreshed_by_id(self):
         class DropAPI(FakeAPI):
             entity_pos = [2, 64, 0]

@@ -17,17 +17,17 @@ python -B -m mcagent.runner --offline-demo --goal-advancement minecraft:story/mi
 3. **ActionManager** 串行动作，检查证据、工具和工作站距离，并依据背包、位置或 API 回执核验结果。逾时的写入保留待核验状态。恢复时若服务端仍忙碌，先请求取消并检查动作锁。
 4. **Runner** 管理会话、时限和 JSONL。进度任务以服务器的 `/advancements` 确认。缺少可执行步骤时，记录 `plan_blocked` 并退出。重新规划会排除在当前观察中已经失败的路线。
 
-工作站由规划器和动作管理器共用证据与 4.5 格距离判断。需要部署时优先寻找有支撑的邻近空位。陆上的寻路、采集、合成和工作站操作启用官方 API 的 `stop_on: ["hurt", "death"]`。动作被打断时，仍以背包和世界变化核验已产生的效果。服务器报告死亡后，Runner 等待重生并根据当前背包重新规划。
+工作站由规划器和动作管理器共用证据与 4.5 格距离判断。需要部署时优先寻找有支撑的邻近空位。清理位置时若收到 `nothing_to_dig`，废弃旧证据并重新查询该格，位置不可用时继续检查下一格。陆上的寻路、采集、合成和工作站操作启用官方 API 的 `stop_on: ["hurt", "death"]`。动作被打断时，仍以背包和世界变化核验已产生的效果。服务器报告死亡后，Runner 等待重生并根据当前背包重新规划。
 
-陆上有近身敌怪时优先使用 `defend`。沿用 Mindcraft 每次短打后重新观察的自卫流程，以官方 `/attack` 重新确认目标后短打，条件允许时用 `evade` 远离苦力怕或攻击未命中的目标。自卫可直接由技能执行，任务规划和多路线选择仍可使用模型。[Mindcraft `self_defense`](https://github.com/mindcraft-bots/mindcraft/blob/develop/src/agent/modes.js#L1350-L1376) · [Minecraft Agent API `/attack`](https://github.com/Zyzzyva0381/mc-agent-api/blob/main/docs/API.md#46-攻击)
+陆上有近身敌怪时沿用 Mindcraft 的退步和短打流程。无剑斧、血量低、敌人过近或连续攻击时优先寻找退路，用官方 `control` 移向确认的落脚点，也可退回最近的陆地站位。必须接战时用官方 `attack` 短打一次后重新观察。附近有怪且工作台和材料齐备时先制作石剑或木剑。[Mindcraft 战斗技能](https://github.com/mindcraft-bots/mindcraft/blob/develop/src/agent/library/skills.js#L2801-L2862)
 
-当前区块找不到所需材料时，先做逐级扩大的方块查询，再用官方 `move_to` 向尚未到访的相邻区块探索。角色到达后重新查询方块和实体。所有候选方向都走不通时，轨迹记录 `plan_blocked`。
+当前区块找不到所需材料时，先做逐级扩大的方块查询，再用官方 `move_to` 向尚未到访的相邻区块探索。避开已观察到的水路，只有确认角色落在陆地上才算到达。把角色带入水里的矿脉和探索方向会记入 `wet_ores` 与 `wet_scouts`。所有候选方向都走不通时，轨迹记录 `plan_blocked`。
 
-进入水域后，规划器先安排 `leave_water`。通过官方 `control` 短时按住跳跃上浮，再朝最近的已知陆地或候选岸边游。浮出水面后仍保持游泳，直到状态确认已站稳在陆地。上浮和各方向都无法移动时，先检查头顶，只有确认是当前工具能挖的障碍才清理，然后重试上浮。规划器避开贴着已观察水块的矿点，以及本轮已把角色带进水里的矿脉。过深的矿点先用附近的地形步骤或探索寻找接近路线。
+进入水域后，规划器先安排 `leave_water`。通过官方 `control` 上浮，再朝确认过的岸边游。在两格间反复往返时记录 `swim_cycle` 并换一个岸点或方向。看不到岸时，每个方向探索一段后会重新选择。氧气不足时优先检查头顶，确认是工具可挖的障碍后清理，再重试上浮。[Mindcraft `unstuck`](https://github.com/mindcraft-bots/mindcraft/blob/develop/src/agent/modes.js#L1222-L1304) · [Minecraft Agent API `/control`](https://github.com/Zyzzyva0381/mc-agent-api/blob/main/docs/API.md#416-底层键位控制绕过寻路)
 
-直达矿点的移动请求上限为 15 秒。服务端回报寻路超时后，待角色空闲且位置达到验证条件时完成动作，仍未到达则记录路线失败并继续规划。附近同一矿脉共用失败记录。矿脉在近处且高度差不超过 16 格时，`open_ore_access` 会查询侧下方的支撑和头顶空间，用 `dig` 清出阶梯，再用 `move_to` 下一级。开路时保留回程的支撑。各区块独立执行矿石专项搜索，找不到可用落脚点时换矿脉或探索相邻区块。采集时优先拾取实际观察到的目标掉落物。
+普通寻路的默认上限为 8 秒，直达矿点最多 15 秒。服务端回报寻路超时后，待角色空闲且位置达到验证条件时完成动作，仍未到达则记录路线失败并继续规划。圆石和矿石共用地形路线。挖低处矿面前先确认下方能接住掉落物，必要时放置垫块。过深的目标优先通过已确认的阶梯或在相邻区块寻找入口。[Voyager `mineBlock`](https://github.com/MineDojo/Voyager/blob/main/voyager/control_primitives/mineBlock.js#L296-L312)
 
-低处的掉落物使用同一套地形技能 `open_item_access`。每次重新观察掉落物的位置，只有走到拾取范围并确认物品进入背包后才算拾取完成。同一掉落物 ID 或方块坐标失败两次后会换目标，变换站位仍累计这笔记录。已走过的阶梯可用于 `backtrack`，退回前会重查落脚点和跳跃空间。使用 `--route-from` 加上上一轮的 JSONL 路径，可在重启后重新检查日志里的已验证阶梯。
+低处的掉落物使用 `open_item_access`，按掉落物的实际高度检查相邻站位，能够直接走过去时优先使用短程控制。位置达标后仍须确认背包增加才算拾取完成。同一掉落物 ID 或方块坐标失败两次后会换目标，变换站位仍累计这笔记录。已走过的阶梯可用于 `backtrack`，退回前会重查落脚点和跳跃空间。使用 `--route-from` 加上上一轮的 JSONL 路径，可在重启后重新检查日志里的已验证阶梯。
 
 同一站位多条路线失败后会提前尝试回程或检查附近可走的出口。采集任务没有进展时，反复回到同一格会记录 `navigation_cycle` 并触发路线恢复。回程缺一格支撑时，可用背包里的实心方块补回。短距离寻路失败时，可用官方 `control` 走向再次确认过的相邻落脚点。状态确认脚下是目标方块且已经着地后才会记为成功。混合模式会在有多个脱困选项时向模型请求选择。轨迹的 `planning.model_calls` 统计请求次数，`planning.source` 记录采用模型选项或退回本地技能。
 

@@ -36,7 +36,7 @@ def failed_crafting_table(decision, error):
     return tuple(table) if valid_position(table, block=True) else None
 
 
-def placement(world, name, recent):
+def placement(world, name, recent, allowed=lambda *_: True):
     """Prefer a verified adjacent spot. Probe each missing fact at most once per round."""
     pos = world["status"].get("pos")
     if not valid_position(pos):
@@ -45,15 +45,21 @@ def placement(world, name, recent):
     cells = [[x + dx, y, z + dz] for dx, dz in PLACEMENT_CELLS]
     observed = {tuple(t["pos"]): t["name"] for t in rank_targets(
         world, radius=4, include_open_cells=True, limit=100)}
-    probed = set()
+    probed, stale = set(), set()
     for row in recent:
         cell = row.get("args", {}).get("pos")
         if not valid_position(cell, block=True):
             continue
         if row.get("action") == "get_block":
             probed.add(tuple(cell))
+            stale.discard(tuple(cell))
+        elif row.get("action") == "dig" and (row.get("error") or {}).get("code") == "nothing_to_dig":
+            stale.add(tuple(cell))
         elif row.get("action") in {"dig", "place"} and not row.get("error"):
             probed.discard(tuple(cell))
+    for cell in cells:
+        if tuple(cell) in stale and allowed("get_block", {"pos": cell}):
+            return "get_block", {"pos": cell}
     counts = world["inventory"]["counts"]
     spare = None
     for cell in cells:
@@ -61,20 +67,27 @@ def placement(world, name, recent):
         if observed.get(support) not in SOLID_FLOORS:
             continue
         block = observed.get(tuple(cell))
-        if block in FREE_CELLS:
-            return "place", {"item": name, "pos": cell}
-        if spare is None and block in CLEARABLE and has_tool(counts, TOOL_FOR_BLOCK.get(block)):
-            spare = cell
+        place = {"item": name, "pos": cell}
+        if block in FREE_CELLS and allowed("place", place):
+            return "place", place
+        dig = {"pos": cell, "collect": True}
+        if (spare is None and block in CLEARABLE and has_tool(counts, TOOL_FOR_BLOCK.get(block))
+                and allowed("dig", dig)):
+            spare = dig
     for cell in cells:
         support = (cell[0], y - 1, cell[2])
-        if observed.get(support) in SOLID_FLOORS and tuple(cell) not in observed and tuple(cell) not in probed:
-            return "get_block", {"pos": cell}
+        query = {"pos": cell}
+        if (observed.get(support) in SOLID_FLOORS and tuple(cell) not in observed and tuple(cell) not in probed
+                and allowed("get_block", query)):
+            return "get_block", query
     if spare is not None:
-        return "dig", {"pos": spare, "collect": True}
+        return "dig", spare
     for cell in cells:
         support = [cell[0], y - 1, cell[2]]
-        if tuple(support) not in observed and tuple(support) not in probed:
-            return "get_block", {"pos": support}
-    if not any(r.get("action") == "place" and r.get("args") == {"item": name} for r in recent):
-        return "place", {"item": name}
+        query = {"pos": support}
+        if tuple(support) not in observed and tuple(support) not in probed and allowed("get_block", query):
+            return "get_block", query
+    default = {"item": name}
+    if allowed("place", default) and not any(r.get("action") == "place" and r.get("args") == default for r in recent):
+        return "place", default
     return None

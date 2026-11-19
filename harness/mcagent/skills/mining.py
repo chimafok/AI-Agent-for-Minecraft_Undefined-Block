@@ -5,6 +5,7 @@ from ..api import valid_position
 
 
 ORE_MATERIALS = {"raw_iron", "raw_gold", "coal", "diamond", "redstone", "lapis", "emerald"}
+MINED_MATERIALS = ORE_MATERIALS | {"cobblestone", "cobbled_deepslate", "raw_copper"}
 VEIN_RADIUS = 3
 ORE_APPROACH_TIMEOUT_MS = 15000
 ROUTE_ERRORS = {"stalled", "timeout", "path_not_found", "postcondition_failed", "out_of_reach", "out_of_range"}
@@ -13,7 +14,7 @@ ROUTE_ERRORS = {"stalled", "timeout", "path_not_found", "postcondition_failed", 
 def ore_route(decision):
     skill, _, item = decision.get("reason", "").partition(" ")
     if (decision.get("action") == "move_to" and skill == "approach_resource"
-            and item in ORE_MATERIALS):
+            and item in MINED_MATERIALS):
         pos = decision["args"].get("pos")
         if valid_position(pos, block=True):
             return item, tuple(pos)

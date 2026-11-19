@@ -79,8 +79,25 @@ class TerrainRouteTest(TestCase):
                        entities=[{"id": 42, "name": "creeper", "type": "hostile", "pos": [2, 64, 0.5]}])
         result = CurriculumPlanner(goal_item="raw_iron").decide(obs)
         self.assertEqual(result["reason"], "evade creeper")
-        self.assertEqual(result["action"], "move_to")
-        self.assertEqual(result["args"]["pos"], [-1, 64, 0])
+        self.assertEqual(result["action"], "control")
+        self.assertEqual(result["args"]["land_at"], [-1, 64, 0])
+        self.assertFalse(result["args"]["jump"])
+
+    def test_unarmed_bot_reuses_recent_dry_footing_to_evade_without_probes(self):
+        obs = snapshot([0.5, 64, 0.5], blocks=[], counts={"wooden_pickaxe": 1},
+                       entities=[{"id": 42, "name": "zombie", "type": "hostile", "pos": [2, 64, 0.5]}])
+        obs["dry_retreat"] = [-1.5, 64, 0.5]
+        result = CurriculumPlanner(goal_item="raw_iron").decide(obs)
+        self.assertEqual(result["reason"], "evade zombie")
+        self.assertTrue(result["args"]["retreat"])
+        self.assertEqual(result["args"]["x"], -1.5)
+
+    def test_crafts_an_affordable_sword_before_work_near_enemies(self):
+        obs = snapshot([0.5, 64, 0.5], blocks=[("crafting_table", [1, 64, 0])],
+                       counts={"oak_planks": 2, "stick": 1},
+                       entities=[{"id": 42, "name": "zombie", "type": "hostile", "pos": [8, 64, 0.5]}])
+        result = CurriculumPlanner(goal_item="raw_iron").decide(obs)
+        self.assertEqual(result["reason"], "craft wooden_sword")
 
     def test_retries_same_drop_from_two_positions_then_mines_another_source(self):
         class UnreachableDrop(TerrainGame):
@@ -88,7 +105,7 @@ class TerrainRouteTest(TestCase):
                 super().__init__()
                 self.pos = [0.5, 64, 0.5]
                 self.items["stone_pickaxe"] = 1
-                self.terrain = {(1, 64, 2): "iron_ore"}
+                self.terrain = {(1, 64, 2): "iron_ore", (1, 63, 2): "stone"}
                 self.pickups = []
 
             def observe(self, name, args=None):
@@ -168,6 +185,12 @@ class TerrainRouteTest(TestCase):
                     if dist(self.pos, self.drop) <= 0.5:
                         self.items["oak_log"] += 1
                     return {"pos": self.pos}
+                if name == "control":
+                    if args["jump"]:
+                        raise AssertionError("Descending to a drop should stay on the ground")
+                    self.pos = self.drop[:]
+                    self.items["oak_log"] += 1
+                    return {"pos": self.pos}
                 raise AssertionError((name, args))
 
         api = FallenLog()
@@ -180,10 +203,10 @@ class TerrainRouteTest(TestCase):
         self.assertEqual(outcome, "complete", [(r["decision"], r["error"]) for r in traces])
         self.assertEqual(api.items["oak_log"], 1)
         self.assertEqual(traces[0]["planning"]["skill"], "open_item_access")
-        pickups = [r for r in traces if r["planning"]["skill"] == "pick_up"]
-        self.assertEqual([r["execution"]["status"] for r in pickups], ["failed", "success"])
-        self.assertNotEqual(pickups[0]["observation"]["world"]["status"]["pos"],
-                            pickups[1]["observation"]["world"]["status"]["pos"])
+        landing = traces[-1]
+        self.assertEqual(landing["decision"]["action"], "control")
+        self.assertEqual(landing["decision"]["args"]["land_at"], [2, 67, 0])
+        self.assertEqual(landing["execution"]["status"], "success")
         self.assertTrue(any(r["observation"].get("access_parent") == [0, 69, 0] for r in traces))
 
     def test_loads_a_prior_stair_and_uses_a_jump_when_the_verified_move_fails(self):

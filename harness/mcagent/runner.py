@@ -29,9 +29,9 @@ from .state import RunnerLease
 from .runtime_planner import PlanningDeadline, decide_before_deadline
 from .skills.crafting import LOGS
 from .skills.memory import SkillMemory
-from .skills.mining import failed_ore_route, ore_route
+from .skills.mining import MINED_MATERIALS, failed_ore_route, ore_route
 from .skills.navigation import ACCESS_SKILLS, chunk_at, load_access_parents, local_walk, walk_edge
-from .skills.swimming import in_water, on_dry_ground, water_cell
+from .skills.swimming import SwimRoute, in_water, on_dry_ground, water_cell
 from .skills.workstations import failed_crafting_table
 from .simulation import FakeAPI, StorySimulation
 
@@ -57,7 +57,7 @@ OBSERVE_BLOCK_LIMIT = 80
 # server had already applied the craft, so the run retried finished work.
 API_TIMEOUT_SECONDS = 150
 LOG_TYPES = {"trace": 1}
-TARGET_FAILURES = {"postcondition_failed", "path_not_found", "stalled", "timeout", "out_of_reach",
+TARGET_FAILURES = {"postcondition_failed", "path_not_found", "stalled", "timeout", "wet_route", "out_of_reach",
                    "out_of_range", "no_such_entity", "nothing_to_dig", "undiggable", "dig_unconfirmed",
                    "interrupted",
                    "protected_region"}
@@ -275,8 +275,11 @@ class Runner:
         self._cycle_cell = None
         self._surveyed_chunks = {}
         self._last_dry_pos = {}
+        self._dry_retreat = {}
         self._leaving_water = set()
+        self._swim_routes = {}
         self._wet_ores = {}
+        self._wet_scouts = {}
         self._access_parents = deepcopy(access_parents) if access_parents else {}
 
     def record(self, row):
@@ -400,22 +403,33 @@ class Runner:
             snapshot["deferred_targets"] = sorted(targets)
         if in_water(status):
             self._leaving_water.add(dimension)
-            if self.recent and (wet_ore := ore_route(self.recent[-1])):
-                item, target = wet_ore
-                self._wet_ores.setdefault(dimension, {}).setdefault(item, set()).add(target)
+            if self.recent:
+                self._remember_wet_route(self.recent[-1], dimension)
         elif on_dry_ground(status) or status.get("in_vehicle"):
             self._leaving_water.discard(dimension)
+            self._swim_routes.pop(dimension, None)
         if dimension in self._leaving_water:
             snapshot["leaving_water"] = True
+            swim = self._swim_routes.setdefault(dimension, SwimRoute())
+            if swim.observe(status.get("pos"), self.recent):
+                self.record({"type": "swim_cycle", "step": step, "position": status["pos"]})
+            snapshot["swim_route"] = swim.snapshot()
         if wet_ores := self._wet_ores.get(dimension):
             snapshot["wet_ores"] = {item: sorted(points) for item, points in wet_ores.items()}
+        if wet_scouts := self._wet_scouts.get(dimension):
+            snapshot["wet_scouts"] = sorted(wet_scouts)
         if valid_position(status.get("pos")):
             self._surveyed_chunks.setdefault(dimension, set()).add(chunk_at(status["pos"]))
             snapshot["surveyed_chunks"] = sorted(self._surveyed_chunks[dimension])
             if dimension in self._leaving_water and dimension in self._last_dry_pos:
                 snapshot["last_dry_pos"] = self._last_dry_pos[dimension]
             elif on_dry_ground(status):
+                previous_dry = self._last_dry_pos.get(dimension)
+                if previous_dry and self._route_origin({**status, "pos": previous_dry}) != self._route_cell:
+                    self._dry_retreat[dimension] = previous_dry
                 self._last_dry_pos[dimension] = status["pos"]
+                if anchor := self._dry_retreat.get(dimension):
+                    self.world["dry_retreat"] = snapshot["dry_retreat"] = anchor
             cell = tuple(map(floor, status["pos"]))
             parents = self._access_parents.get((status.get("username"), dimension), {})
             if cell in parents:
@@ -531,6 +545,8 @@ class Runner:
         if error.get("details", {}).get("cause") == "hurt":
             return
         dimension = status.get("dimension")
+        if error["code"] == "wet_route":
+            self._remember_wet_route(decision, dimension)
         if error["code"] in TARGET_FAILURES and (target := gathering_target(decision)):
             self._gather_failures[(dimension, target)] += 1
         if (local_route(decision)
@@ -542,6 +558,22 @@ class Runner:
             item, pos = failed
             veins = self._failed_ore_routes.setdefault(dimension, {})
             veins.setdefault(item, set()).add(pos)
+
+    def _remember_wet_route(self, decision, dimension):
+        if wet_ore := ore_route(decision):
+            item, target = wet_ore
+            self._wet_ores.setdefault(dimension, {}).setdefault(item, set()).add(target)
+        args = decision.get("args", {})
+        if args.get("scout"):
+            destination = (args.get("x"), 0, args.get("z"))
+            if valid_position(destination):
+                self._wet_scouts.setdefault(dimension, set()).add(chunk_at(destination))
+        if (target := gathering_target(decision)) and target[0] == "entity":
+            self._gather_failures[(dimension, target)] = GATHER_FAILURE_LIMIT
+        if target and target[0] == "block" and decision.get("action") == "dig":
+            item = decision.get("reason", "").partition(" ")[2]
+            if item in MINED_MATERIALS:
+                self._wet_ores.setdefault(dimension, {}).setdefault(item, set()).add(target[1])
 
     def _observe_navigation(self, status, step):
         cell = self._route_origin(status)
@@ -641,8 +673,9 @@ class Runner:
         self._route_cell = self._cycle_cell = None
         self._surveyed_chunks.clear()
         self._last_dry_pos.clear()
+        self._dry_retreat.clear()
         self._leaving_water.clear()
-        self._wet_ores.clear()
+        self._swim_routes.clear()
         self._access_parents.clear()
         self.consecutive_failures = 0
 

@@ -18,7 +18,7 @@ class BuriedOre(FakeAPI):
         self.items["stone_pickaxe"] = 1
         self.pos = [0.5, 70, 0.5]
         self.terrain = {self.ore: "iron_ore", (1, 67, 0): "stone",
-                        (1, 68, 0): "stone", (1, 69, 0): "stone", (2, 66, 0): "stone"}
+                        (1, 68, 0): "stone", (1, 69, 0): "stone", (2, 66, 0): "stone", (2, 64, 0): "stone"}
         self.writes = []
         self.route_error = route_error
         self.busy_after_error = busy_reads
@@ -74,8 +74,8 @@ class MiningAccessTest(TestCase):
             ("move_to", {"pos": list(api.ore), "range": 1, "timeout": 15000}),
             ("dig", {"pos": [1, 69, 0], "collect": False}),
             ("dig", {"pos": [1, 68, 0], "collect": False}),
-            ("move_to", {"pos": [1, 68, 0], "range": 0.5}),
-            ("move_to", {"pos": [2, 67, 0], "range": 0.5}),
+            ("move_to", {"pos": [1, 68, 0], "range": 0.5, "timeout": 8000}),
+            ("move_to", {"pos": [2, 67, 0], "range": 0.5, "timeout": 8000}),
             ("dig", {"pos": list(api.ore), "collect": True}),
         ]])
         verified = [row["execution"]["verification"] for row in rows if row["type"] == "trace"]
@@ -138,5 +138,41 @@ class MiningAccessTest(TestCase):
                        entities=[{"id": 7, "name": "item", "type": "other", "pos": [2.2, 63.5, 0.5],
                                   "item": "cobblestonex1"}])
         action = CurriculumPlanner(goal_item="cobblestone").decide(obs)
-        self.assertEqual(action["action"], "move_to")
-        self.assertEqual(action["args"], {"entity_id": 7})
+        self.assertEqual(action["reason"], "open_item_access cobblestone")
+        self.assertEqual(action["action"], "get_block")
+        self.assertEqual(action["args"], {"pos": [1, 62, 0]})
+
+    def test_builds_a_catch_floor_before_mining_an_ore_over_a_drop(self):
+        class Ledge(BuriedOre):
+            ore = (1, 63, 0)
+
+            def __init__(self):
+                super().__init__()
+                self.pos = [0.5, 64, 0.5]
+                self.items["dirt"] = 1
+                self.terrain = {self.ore: "iron_ore", (0, 63, 0): "stone"}
+
+            def act(self, name, args):
+                if name == "place":
+                    self.writes.append((name, args))
+                    self.items["dirt"] -= 1
+                    self.terrain[tuple(args["pos"])] = "dirt"
+                    return {"placed": "dirt", "pos": args["pos"]}
+                if self.terrain.get((1, 62, 0)) != "dirt":
+                    raise AssertionError("Ore should be collected over verified support")
+                return super().act(name, args)
+
+        api = Ledge()
+        with tempfile.TemporaryDirectory() as directory:
+            runner = Runner(api, CurriculumPlanner(goal_item="raw_iron"), goal_item="raw_iron",
+                            max_steps=6, sleep=lambda _: None, log_file=Path(directory) / "ledge.jsonl")
+            self.assertEqual(runner.run(), "complete")
+        self.assertEqual([(name, args["pos"]) for name, args in api.writes],
+                         [("place", [1, 62, 0]), ("dig", [1, 63, 0])])
+
+    def test_ore_above_observed_water_is_skipped_for_a_dry_target(self):
+        obs = snapshot([0.5, 64, 0.5], counts={"stone_pickaxe": 1},
+                       blocks=[("iron_ore", [1, 64, 0]), ("water", [1, 63, 0]),
+                               ("iron_ore", [-2, 64, 0])])
+        decision = CurriculumPlanner(goal_item="raw_iron").decide(obs)
+        self.assertEqual(decision["args"]["pos"], [-2, 64, 0])
