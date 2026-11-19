@@ -34,8 +34,11 @@ DIRECT_FOR_MODEL = os.environ.get("MC_AGENT_DIRECT_FOR_MODEL", "1") == "1"
 STATIONS = ["crafting_table", "furnace"]
 # Blocks the strategy is allowed to dig must be *observed*, otherwise the
 # executor cannot ground the coordinates and rejects every dig.
-DIGGABLE = ["stone", "cobblestone", "dirt", "grass_block", "deepslate",
-            "andesite", "diorite", "granite", "gravel", "sand",
+# Terrain filler (dirt, grass, gravel, sand) is deliberately absent: it covers
+# every cell near the surface and crowds stations and ore out of the block
+# limit.  The planner asks A for it on demand instead.
+DIGGABLE = ["stone", "cobblestone", "deepslate",
+            "andesite", "diorite", "granite",
             "coal_ore", "iron_ore", "deepslate_iron_ore"]
 from .skills.survival import FOODS, SurvivalRecovery
 
@@ -325,6 +328,9 @@ class Runner:
     # Blocks that are common enough to fill a shared result limit must not be
     # allowed to hide the ones the plan actually needs.
     SPARSE_FAMILIES = {
+        # Stations are two blocks the model must know about to use them; near a
+        # dirt bank they are pushed out of the block limit entirely.
+        "station": ("crafting_table", "furnace"),
         "log": tuple(LOGS),
         "ore": ("coal_ore", "deepslate_coal_ore", "iron_ore",
                 "deepslate_iron_ore", "copper_ore", "deepslate_copper_ore",
@@ -1069,6 +1075,14 @@ class Runner:
                     execution = self.executor.execute(decision, self.world, deadline=deadline)
             # Start the next decision now, while the result is being handled.
             self._start_prefetch()
+            if execution["status"] != "success" and self._step_queue:
+                # A queued plan is built on the observation before the failed
+                # step; after a failure the world no longer matches it.
+                dropped = len(self._step_queue)
+                self._step_queue = []
+                self.record({"type": "queue_cleared", "step": step,
+                             "dropped": dropped,
+                             "cause": (error or {}).get("code") if isinstance(error, dict) else None})
             self.events_seq = max(self.events_seq, self.world.get("events", {}).get("last_seq", 0))
             result, error = execution["result"], execution["error"]
             if execution["status"] == "success":

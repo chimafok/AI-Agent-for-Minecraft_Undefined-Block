@@ -67,6 +67,15 @@ move_to 和 dig 的坐标必须来自 world.candidates 或 known_positions；自
 MULTI_STEP_NOTE = ("You may answer with {\"steps\": [{action, args}, ...]} to queue up "
                    "to four actions, or with a single {action, args} object as before.\n\n")
 
+# The planner can ask the perception layer (member A) for exactly the evidence
+# it needs instead of accepting whatever the fixed observation happened to
+# include.  The runner executes these probes before the action.
+ON_DEMAND_NOTE = ("观察只含有限的地形方块. 需要别的证据时, 在 JSON 里附带 "
+                  "\"observations\": [{\"endpoint\": \"find_blocks\", \"args\": {\"types\":[...], "
+                  "\"radius\":32, \"limit\":8}}, {\"endpoint\": \"get_block\", \"args\": {\"pos\":[x,y,z]}}], "
+                  "runner 会先让 A 查这些, 再执行动作.\n\n")
+
+
 
 def decode_decision(text):
     """Parse one JSON decision out of the model reply."""
@@ -307,7 +316,7 @@ class OpenAIPlanner:
         """
         hint = strategy_hint(observation)
         return [
-            {"role": "system", "content": SYSTEM + "\n\n" + MULTI_STEP_NOTE + hint},
+            {"role": "system", "content": SYSTEM + "\n\n" + MULTI_STEP_NOTE + ON_DEMAND_NOTE + hint},
             {"role": "user", "content": json.dumps(observation, ensure_ascii=False)},
         ]
 
