@@ -1100,6 +1100,7 @@ def pick_candidate(world, names, max_risk=2, avoid_mobs=True):
     best = None
     fallback = None
     abandoned = world.get("_abandoned") or set()
+    home = _pos(world)
     for target in _candidates(world):
         if target.get("kind") != "block":
             continue
@@ -1108,6 +1109,12 @@ def pick_candidate(world, names, max_risk=2, avoid_mobs=True):
         if abandoned:
             key = (target.get("name"), tuple(target.get("pos") or ()))
             if key in abandoned:
+                continue
+        # A target more than three blocks above needs a tower to reach.  Digging
+        # a step block for every layer, stacking, and doing it again is a loop
+        # that never gets the resource; a lower target is strictly cheaper.
+        if home is not None and isinstance(target.get("pos"), list):
+            if target["pos"][1] - home[1] > MAX_REACH_HEIGHT:
                 continue
         risk = target.get("risk")
         if isinstance(risk, (int, float)) and risk > max_risk:
@@ -1131,6 +1138,9 @@ def pick_candidate(world, names, max_risk=2, avoid_mobs=True):
 # Only stack when the target is far horizontally; nearby vertical targets are
 # reached by walking and digging instead.
 STACK_MIN_GAP = 6
+
+# Anything higher than this needs a tower to reach; a lower target is cheaper.
+MAX_REACH_HEIGHT = 3
 
 
 def _horizontal_gap(a, b):
