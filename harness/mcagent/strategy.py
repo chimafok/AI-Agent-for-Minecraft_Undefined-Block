@@ -1445,8 +1445,9 @@ def pick_step_block(world):
             pos = target.get("pos")
             if not isinstance(pos, list) or len(pos) != 3:
                 continue
-            # Skip the ground it stands on and its immediate footing.
-            if abs(pos[1] - home[1]) <= 1 and _horizontal_gap(home, pos) < 2:
+            # Never dig anything in the column underfoot: the bot stands on
+            # it, and digging four blocks down is the same fall as digging one.
+            if pos[1] <= home[1] and _horizontal_gap(home, pos) < 2:
                 continue
             return target
     return None
