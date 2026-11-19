@@ -916,11 +916,18 @@ class Runner:
             self._resource_hint = [{k: h[k] for k in ("name", "pos", "distance")}
                                    for h in hits[:5]]
 
-    def _take_prefetch(self):
-        """The prefetched decision if it finished, else None."""
+    def _take_prefetch(self, timeout=8.0):
+        """The prefetched decision, waiting briefly for it to finish.
+
+        Model latency (~20s) exceeds action latency (~5s), so dropping an
+        unfinished prefetch meant the loop paid the full round-trip almost every
+        step.  Wait for it instead; the pause is what the prefetch was for.
+        """
         box = self._prefetch
         self._prefetch = None
-        if not isinstance(box, dict) or not box["done"].is_set():
+        if not isinstance(box, dict):
+            return None
+        if not box["done"].wait(timeout):
             return None
         if box.get("error") is not None:
             return None
