@@ -1562,6 +1562,7 @@ def floor_below(world, depth=3):
     return None
 
 
+DANGEROUS_LIQUIDS = {"lava", "flowing_lava", "water", "flowing_water"}
 DIAMOND_Y = 16          # diamonds live below this level
 DIAMOND_PICKAXES = ("iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe")
 
@@ -1598,6 +1599,13 @@ def vertical_dig_decision(world, goal_item=None):
     if below_gap is not None:
         # Tunnel sideways away from the pocket before continuing down.
         return lateral_dig_decision(world)
+    # Never dig into lava or water: the drop below is invisible from above and
+    # killing the run for one ingot is never worth it.
+    for cell in (world or {}).get("below") or []:
+        name = str(cell.get("name") or "")
+        if name in DANGEROUS_LIQUIDS or "lava" in name or "water" in name:
+            # Step aside first; the lateral routine will pick a safer column.
+            return lateral_dig_decision(world)
     # Never dig the block under the feet: one column down, then step into it.
     below = [int(home[0]), int(home[1] - 1), int(home[2])]
     return {"reason": f"dig down toward the diamond layer (y={DIAMOND_Y})",

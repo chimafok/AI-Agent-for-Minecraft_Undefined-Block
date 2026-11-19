@@ -85,6 +85,9 @@ def configure_output():
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
 
 
+_AIR_BLOCKS = ("air", "cave_air", "void_air")
+
+
 _PREFETCH_ENABLED = os.environ.get("MC_AGENT_PREFETCH", "1").strip() in {"1", "true", "yes"}
 
 
@@ -331,6 +334,7 @@ class Runner:
         # strategy then never sees the trees standing 30 blocks away.  Ask for
         # the sparse families separately.
         self._top_up_sparse_blocks(world)
+        self._probe_floor(world)
         # A dropped connection can lose track of what was left in a station:
         # reading nearby containers each observation restores that memory.
         self._scan_containers(world)
@@ -390,6 +394,26 @@ class Runner:
                                "items": items})
         if containers:
             world["containers"] = containers
+
+    LIQUIDS = {"lava", "water", "flowing_lava", "flowing_water"}
+
+    def _probe_floor(self, world):
+        """Read the three cells under the bot so a dig-down cannot drop it into
+        lava or water unseen."""
+        home = (world.get("status") or {}).get("pos")
+        if not isinstance(home, list) or len(home) != 3:
+            return
+        below = []
+        for dy in (1, 2, 3):
+            pos = [int(home[0]), int(home[1]) - dy, int(home[2])]
+            try:
+                got = self._call("get_block", {"pos": pos})
+            except (MinecraftError, TransportError, ValueError):
+                continue
+            name = (got or {}).get("name")
+            below.append({"pos": pos, "name": name})
+        if below:
+            world["below"] = below
 
     def _top_up_sparse_blocks(self, world):
         if not self.block_types:
@@ -1007,7 +1031,7 @@ class Runner:
                     live = _block_at_world(self.world or {}, pos)
                     # Unobserved is as bad as air here: the batch was built from
                     # an older snapshot and the cell may already be gone.
-                    if live is None or live.get("name") in AIR_BLOCKS:
+                    if live is None or live.get("name") in _AIR_BLOCKS:
                         continue
             ready.append(step)
         self._raw_queue = []

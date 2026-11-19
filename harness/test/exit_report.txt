@@ -1,10 +1,10 @@
-why: emergency_stop
-cause: emergency_stop
+why: step_budget
+cause: step_budget
 last_stop_error: None
-step: 17
+step: 9
 health: 20 food: 20
-pos: [-1024.500000241164, 29, 706.5]
-inventory: {"torch": 3, "iron_ingot": 1, "oak_button": 1, "cobblestone": 232, "oak_sapling": 3, "furnace": 1, "andesite": 11, "raw_iron": 2, "oak_log": 2, "granite": 2, "gravel": 1, "iron_pickaxe": 1, "stick": 1, "stone_pickaxe": 1, "crafting_table": 1, "wooden_pickaxe": 1, "leaf_litter": 9, "dirt": 5}
-recent: {"step": 13, "action": "equip", "args": {"item": "iron_pickaxe", "slot": "hand"}, "result": "{\"equipped\":\"iron_pickaxe\"}", "error": null}
-recent: {"step": 14, "action": "dig", "args": {"pos": [-1025, 29, 706], "collect": true}, "result": "{\"dug\":\"stone\",\"gained\":{},\"inventory\":{\"torch\":3,\"iron_ingot\":1,\"oak_button\":1,\"cobblestone\":232,\"oak_sapling\":3,\"furnace\":1,\"andesite\":11,\"raw_iron\":2,\"oak_log\":2,\"granite\":2,\"
-recent: {"step": 15, "action": "dig", "args": {"pos": [-1025, 28, 706], "collect": true}, "result": "{\"dug\":\"stone\",\"gained\":{},\"inventory\":{\"torch\":3,\"iron_ingot\":1,\"oak_button\":1,\"cobblestone\":233,\"oak_sapling\":3,\"furnace\":1,\"andesite\":11,\"raw_iron\":2,\"oak_log\":2,\"granite\":2,\"
+pos: [-1025.5, 90, 729.5]
+inventory: {}
+recent: {"step": 6, "action": "move_to", "args": {"x": -1026, "z": 730, "range": 2}, "result": "{\"pos\":[-1025.5,90,729.5]}", "error": null}
+recent: {"step": 7, "action": "dig", "args": {"pos": [-1026, 88, 730], "collect": true}, "result": "{\"dug\":\"oak_log\",\"gained\":{},\"inventory\":{},\"tool\":\"hand\"}", "error": null}
+recent: {"step": 8, "action": "dig", "args": {"pos": [-1026, 88, 730], "collect": true}, "result": null, "error": {"code": "nothing_to_dig", "message": "nothing_to_dig: block at [-1026,88,730] is air", "details": {"code": "nothing_to_dig", "message": "block at [-1026,88,730] is air", "http_status": 500}}}
