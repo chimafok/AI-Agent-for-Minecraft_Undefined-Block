@@ -1712,8 +1712,13 @@ IRON_KIT_BONUS = 1.6
 
 
 def gear_stage(counts):
-    """0 = pickaxe-less, 1 = stone only, 2 = iron kit, 3 = diamond kit."""
+    """0 = pickaxe-less, 1 = stone only, 2 = iron kit, 3 = diamond, 4 = netherite."""
     counts = counts or {}
+    if any(counts.get(item) for item in ("netherite_pickaxe", "netherite_sword",
+                                         "netherite_axe", "netherite_chestplate",
+                                         "netherite_helmet", "netherite_leggings",
+                                         "netherite_boots")):
+        return 4
     if any(counts.get(item) for item in ("diamond_pickaxe", "diamond_chestplate",
                                          "diamond_sword", "diamond_helmet")):
         return 3
@@ -2366,19 +2371,18 @@ def decide(world, *, goal=None, goal_item=None):
     # Survival mode: no resource goal.  Judge the scene and act on it --
     # engage, retreat, bunker, or hold position.
     if goal_item == "survival":
+        # Judgement order: a fight we can win comes first (with a real weapon
+        # it ends the threat), then survival manoeuvres, then hold.
+        winnable = engagement_target(world)
+        if winnable is not None and winnable.get("id") is not None:
+            return {"reason": f"engage the {winnable['name']}",
+                    "action": "attack", "args": {"entity_id": winnable["id"]}}
         urgent = survival_decision(world)
         if urgent is not None:
             return urgent
         threat = threats(world)
         if threat:
             closest = threat[0]
-            if (closest.get("class") == "melee"
-                    and isinstance(closest.get("dist"), (int, float))
-                    and closest["dist"] <= 4
-                    and closest.get("id") is not None
-                    and gear_stage(_counts(world)) >= 1):
-                return {"reason": f"engage the {closest['name']}",
-                        "action": "attack", "args": {"entity_id": closest["id"]}}
             return {"reason": f"keep distance from the {closest['name']}",
                     "action": "wait", "args": {"seconds": 1}}
         return {"reason": "area clear; hold position",
