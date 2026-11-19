@@ -1473,7 +1473,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="NMO Minecraft Agent reference harness")
     parser.add_argument("--offline-demo", action="store_true", help="No network or credentials")
     parser.add_argument("--goal", default=DEFAULT_GOAL)
-    parser.add_argument("--goal-item", default="crafting_table",
+    # No pinned goal by default: the competition scores achievements and the
+    # model picks what to attempt next.  Pass --goal-item for a directed test.
+    parser.add_argument("--goal-item", default=None,
                         help="Inventory item that determines success; empty disables completion check")
     parser.add_argument("--max-steps", type=int, default=60)
     parser.add_argument("--planning-mode", choices=("hybrid", "llm"), default="llm",
