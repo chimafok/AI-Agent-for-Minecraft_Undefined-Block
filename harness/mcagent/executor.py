@@ -25,8 +25,11 @@ def _free_targets():
     """Allow targets that were not observed (member B override)."""
     return os.environ.get("MC_AGENT_FREE_TARGETS", "0") == "1"
 
+# Actions the server acknowledges: success is the call returning, not a
+# verified world state.  Attack is the common one here.
+_SERVER_ACK_ACTIONS = {"attack", "shoot", "interact", "posture", "drop", "dismount"}
 _SUPPORTED = {"dig", "craft", "move_to", "place", "equip", "use_item",
-              "window/view", "window/act", "pillar"}
+              "window/view", "window/act", "pillar"} | _SERVER_ACK_ACTIONS
 _ADMIN = {"chat", "connect", "disconnect", "stop"}
 # `evidence` is a local grounding proof (a get_block result the planner
 # attached).  It never goes over the wire -- it is stripped just before the
@@ -41,6 +44,8 @@ _ARGUMENTS = {
     "pillar": {"item"},
     "window/view": {"target"},
     "window/act": {"target", "ops"},
+    "attack": {"entity_id"},
+    "posture": {"sneak"},
     "wait": {"seconds"},
 }
 
@@ -484,6 +489,8 @@ class Executor:
                     for entry in self._targets(world) if entry["kind"] == "block")):
                 raise MinecraftError("ungrounded_target", "放置坐标需要相邻的已观察支撑方块")
             spec = {"kind": "block_placed", "item": item, "pos": pos}
+        elif name in _SERVER_ACK_ACTIONS:
+            spec = {"kind": "server_ack", "action": name}
         elif name == "window/act":
             # Smelting: put input and fuel, take the output.  Verification is
             # the inventory delta, which is the honest signal here.
@@ -503,7 +510,7 @@ class Executor:
     def _matches(self, world, context):
         spec, result = context["spec"], context["result"] or {}
         before, after = context["before"], world["inventory"]["counts"]
-        if spec["kind"] == "free":
+        if spec["kind"] in ("free", "server_ack"):
             return True
         if spec["kind"] == "inventory_gain":
             return after.get(spec["item"], 0) - before.get(spec["item"], 0) >= spec["count"]
