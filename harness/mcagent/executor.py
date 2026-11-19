@@ -13,8 +13,7 @@ from .exploration import invalidate_target, rank_targets
 from .perception import normalize_inventory, parse_time, record_observation, utc_now
 from .recovery import sanitize
 from .skills.crafting import prepare_craft
-from .skills.mining import OPEN
-from .skills.navigation import scout_destinations
+from .skills.navigation import OPEN, scout_destinations
 from .skills.swimming import in_water, swim_progress
 from .skills.survival import check_status, prepare_item_action
 from .task_graph import TOOL_FOR_BLOCK, has_tool
@@ -421,7 +420,8 @@ class ActionManager:
             distance = math.dist([pos[i] for i in axes], [target[i] for i in axes])
             if (reach := spec.get("arrive_within")) is not None:
                 if verification is not None:
-                    verification.update(distance=distance, required_distance=reach, actual_pos=pos, target_pos=target)
+                    verification.update(distance=distance, required_distance=reach, actual_pos=pos, target_pos=target,
+                                        start_pos=spec["start_pos"], dimension=context["dimension"])
                 return distance <= reach
             if not spec.get("walk"):
                 return distance <= spec["range"] + 0.1
@@ -570,6 +570,8 @@ class ActionManager:
             check_status(world["status"])
             self._observe(world, "inventory")
             spec, target = self._prepare(world, name, args)
+            if spec["kind"] == "position":
+                spec["start_pos"] = deepcopy(world["status"].get("pos"))
             context = {"decision": deepcopy(decision), "spec": spec,
                        "before": deepcopy(world["inventory"]["counts"]), "target": target,
                        "dimension": world["status"].get("dimension"), "result": None, "uncertain": False}
@@ -594,7 +596,7 @@ class ActionManager:
                 http_status = exc.details.get("http_status", 0)
                 if exc.code == "interrupted" and exc.details.get("cause"):
                     context["interruption"] = self._error(exc)
-                elif exc.code == "timeout" and name == "move_to" and spec["kind"] == "position" and http_status == 200:
+                elif exc.code == "timeout" and name == "move_to" and http_status == 200:
                     # The server returned a pathfinder result. Check that the action slot is idle
                     # and compare the actual position before accepting the route as finished.
                     context["server_move_timeout"] = self._error(exc)

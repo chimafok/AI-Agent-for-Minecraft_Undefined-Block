@@ -24,13 +24,13 @@ from .config import DEFAULT_ENV_FILE, load_env_file
 from .perception import normalize_inventory, observe_world, parse_time, record_observation
 from .exploration import rank_targets
 from .executor import ActionManager
-from .recovery import RecoveryPolicy, sanitize, spatial_attempt
+from .recovery import RecoveryPolicy, local_route, sanitize, spatial_attempt
 from .state import RunnerLease
 from .runtime_planner import PlanningDeadline, decide_before_deadline
 from .skills.crafting import LOGS
 from .skills.memory import SkillMemory
 from .skills.mining import failed_ore_route
-from .skills.navigation import chunk_at
+from .skills.navigation import ACCESS_SKILLS, chunk_at, load_access_parents, local_walk, walk_edge
 from .skills.swimming import in_water, water_cell
 from .skills.workstations import failed_crafting_table
 from .simulation import FakeAPI, StorySimulation
@@ -212,7 +212,7 @@ class Runner:
                  recovery_max_attempts=3, recovery_max_seconds=30,
                  goal_count=1, block_types=None, initial_events_seq=0,
                  keep_connected=False, session_poll_seconds=5, session_wait_seconds=30,
-                 session_access=None, goal_advancements=()):
+                 session_access=None, goal_advancements=(), access_parents=None):
         if (not isinstance(max_steps, int) or isinstance(max_steps, bool) or max_steps < 1
                 or not isinstance(max_seconds, (int, float)) or isinstance(max_seconds, bool)
                 or not 0 < max_seconds < float("inf")
@@ -270,6 +270,7 @@ class Runner:
         self._failed_ore_routes = {}
         self._surveyed_chunks = {}
         self._last_dry_pos = {}
+        self._access_parents = deepcopy(access_parents) if access_parents else {}
 
     def record(self, row):
         if row.get("type") == "stop":
@@ -390,6 +391,10 @@ class Runner:
                 snapshot["last_dry_pos"] = self._last_dry_pos[dimension]
             elif status.get("in_water") is False and status.get("on_ground") is True and not in_water(status):
                 self._last_dry_pos[dimension] = status["pos"]
+            cell = tuple(map(floor, status["pos"]))
+            parents = self._access_parents.get((status.get("username"), dimension), {})
+            if cell in parents:
+                snapshot["access_parent"] = list(parents[cell])
         exhausted = [attempt[1:] for attempt in self._exhausted_targets if attempt[0] == dimension]
         exhausted.extend(self._failed_skill_routes.get(self._route_origin(status), ()))
         if exhausted:
@@ -485,7 +490,7 @@ class Runner:
 
     def _remember_action_failure(self, decision, error, status):
         dimension = status.get("dimension")
-        if (decision["action"] == "move_to" and "arrive_within" in decision["args"]
+        if (local_route(decision)
                 and error["code"] in TARGET_FAILURES and (origin := self._route_origin(status))):
             self._failed_skill_routes.setdefault(origin, set()).add(spatial_attempt(decision))
         if table := failed_crafting_table(decision, error):
@@ -503,7 +508,7 @@ class Runner:
             code = error["code"]
             target = self._target_attempt(decision) if code in TARGET_FAILURES else None
             if target is not None:
-                if "arrive_within" not in decision["args"]:
+                if not local_route(decision):
                     self._exhausted_targets[target] = code
                 plan = {"action": "replan", "reason": "target_attempt_exhausted", "delay": 0}
             elif self.keep_connected and code in REPLANNABLE_ACTION_ERRORS:
@@ -568,6 +573,7 @@ class Runner:
         self._failed_ore_routes.clear()
         self._surveyed_chunks.clear()
         self._last_dry_pos.clear()
+        self._access_parents.clear()
         self.consecutive_failures = 0
 
     def _wait_connected(self, reason, deadline):
@@ -654,6 +660,17 @@ class Runner:
         return decision
 
     def _record_effect(self, decision, execution, step):
+        skill = decision["reason"].partition(" ")[0]
+        if skill in ACCESS_SKILLS or skill == "backtrack":
+            edge = walk_edge(decision, execution, self.world["status"])
+            if edge:
+                key, source, target = edge
+                parents = self._access_parents.setdefault(key, {})
+                if skill in ACCESS_SKILLS and source[1] == target[1] + 1:
+                    parents[target] = source
+                elif skill == "backtrack" and parents.get(source) == target:
+                    down = {"action": "move_to", "args": local_walk(source)}
+                    self._failed_skill_routes.setdefault((key[1], target), set()).add(spatial_attempt(down))
         learn = getattr(self.planner, "record_effect", None)
         if learn is not None:
             try:
@@ -835,7 +852,7 @@ class Runner:
             self.events_seq = max(self.events_seq, self.world.get("events", {}).get("last_seq", 0))
             result, error = execution["result"], execution["error"]
             route_origin = None
-            if name == "move_to" and "arrive_within" in args:
+            if local_route(decision):
                 route_origin = self._route_origin(snapshot["world"]["status"])
             if error and execution["status"] == "failed":
                 self._remember_action_failure(decision, error, snapshot["world"]["status"])
@@ -927,6 +944,8 @@ def main(argv=None):
     parser.add_argument("--session-wait-seconds", type=float, default=30,
                         help="每次会话恢复的时间上限，默认 30 秒；总任务预算耗尽后立即结束")
     parser.add_argument("--log", default=str(DEFAULT_LOG_FILE))
+    parser.add_argument("--route-from", type=Path,
+                        help="Recheck stair routes recorded in an earlier JSONL trace")
     parser.add_argument("--skill-memory", type=Path,
                         help="SQLite skill memory path (live default: .mcagent/skills.sqlite3)")
     opts = parser.parse_args(argv)
@@ -942,6 +961,10 @@ def main(argv=None):
         parser.error("--ready-timeout must be positive")
     if not 0 < opts.session_wait_seconds < float("inf"):
         parser.error("--session-wait-seconds 必须为有限正数")
+    try:
+        access_parents = load_access_parents(opts.route_from) if opts.route_from else None
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        parser.error(f"Cannot read stair routes from {opts.route_from}: {exc}")
     access = lease = deadline = None
     if opts.offline_demo:
         api = FakeAPI() if not opts.goal_advancement and opts.goal_item == "crafting_table" else StorySimulation()
@@ -987,6 +1010,7 @@ def main(argv=None):
                         goal_advancements=opts.goal_advancement, initial_events_seq=initial_seq,
                         max_steps=opts.max_steps, max_seconds=opts.max_seconds,
                         log_file=opts.log, live=opts.live, goal_count=opts.goal_count,
+                        access_parents=access_parents,
                         keep_connected=keep_connected, session_access=access,
                         session_wait_seconds=opts.session_wait_seconds,
                         block_types=LOGS + STATIONS + DIGGABLE if not opts.offline_demo else None)

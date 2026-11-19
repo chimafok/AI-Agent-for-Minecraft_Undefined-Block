@@ -25,6 +25,8 @@ python -B -m mcagent.runner --offline-demo --goal-advancement minecraft:story/mi
 
 直达矿点的移动请求上限为 15 秒。服务端回报寻路超时后，待角色空闲且位置达到验证条件时完成动作，仍未到达则记录路线失败并继续规划。附近同一矿脉共用失败记录。矿脉在近处且高度差不超过 16 格时，`open_ore_access` 会查询侧下方的支撑和头顶空间，用 `dig` 清出阶梯，再用 `move_to` 下一级。各区块独立执行矿石专项搜索，找不到可用落脚点时换矿脉或探索相邻区块。采集时优先拾取实际观察到的目标掉落物。
 
+低处的掉落物使用同一套地形技能 `open_item_access`。每次重新观察掉落物的位置，只有走到拾取范围并确认物品进入背包后才算拾取完成。已走过的阶梯可用于 `backtrack`，退回前会重查落脚点和跳跃空间。使用 `--route-from` 加上上一轮的 JSONL 路径，可在重启后重新检查日志里的已验证阶梯。
+
 `--max-seconds` 覆盖进服、动作和恢复。日志默认写到 `test/trajectory.jsonl`。每步的 `planning.skill`、`decision`、`execution` 与 `error` 用于定位问题。`play-bot.ps1`、`run_llm.py`、`prep_stone.py` 和 `iron_agent.py` 都调用同一个 Runner。
 
 ## 验收

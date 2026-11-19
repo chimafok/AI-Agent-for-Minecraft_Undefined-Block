@@ -6,6 +6,13 @@ import re
 from collections import Counter
 
 
+def local_route(decision):
+    if not decision or decision.get("action") != "move_to":
+        return False
+    args = decision["args"]
+    return ("arrive_within" in args or ("entity_id" in args and decision.get("reason", "").startswith("pick_up ")))
+
+
 def spatial_attempt(decision):
     """Identify a dig or move across retries, independent of its reason."""
     if not decision or decision["action"] not in {"move_to", "dig"}:

@@ -8,10 +8,10 @@ from math import floor
 from . import advancements, task_graph
 from .api import valid_position
 from .exploration import rank_targets
-from .recovery import spatial_attempt
+from .recovery import local_route, spatial_attempt
 from .skills.memory import SkillMemory
-from .skills.mining import ORE_APPROACH_TIMEOUT_MS, ORE_MATERIALS, descent_step, failed_ore_route, in_blocked_vein
-from .skills.navigation import chunk_at, scout_destinations
+from .skills.mining import ORE_APPROACH_TIMEOUT_MS, ORE_MATERIALS, failed_ore_route, in_blocked_vein
+from .skills.navigation import can_descend, chunk_at, descent_step, return_step, scout_destinations
 from .skills.smelting import smelt
 from .skills.swimming import in_water, swim_control
 from .skills.workstations import WORKSTATION_REACH, failed_crafting_table, placement, stations, within_reach
@@ -62,13 +62,14 @@ class SkillLibrary:
         pos = snapshot["status"].get("pos")
         self.feet = tuple(map(floor, pos)) if valid_position(pos) else None
         self.recent = observation.get("recent", [])
+        self.access_parent = observation.get("access_parent")
         self.surveyed_chunks = {tuple(cell) for cell in observation.get("surveyed_chunks", [])}
         self.survey_chunk = chunk_at(pos) if self.feet else None
         self.blocked = {(action, tuple(pos), reach)
                         for action, pos, reach in observation.get("exhausted_targets", [])}
         self.blocked.update(spatial_attempt(row) for row in self.recent
                             if row.get("action") in {"dig", "move_to"}
-                            and ("arrive_within" not in row["args"]
+                            and (not local_route(row)
                                  or tuple(row.get("route_origin") or self.feet or ()) == self.feet)
                             and (row.get("error") or {}).get("code") in ROUTE_FAILURES)
         self.workstations = {name: stations(self.world, name) for name in (TABLE, FURNACE)}
@@ -183,7 +184,7 @@ class SkillLibrary:
     def collect(self, item):
         resource = "log" if any(item == prefix + "_log" for prefix in task_graph.WOOD_PREFIXES) else item
         types = RESOURCES.get(resource, (item,))
-        pickup, reachable, approaches, blocked_ores = [], [], [], []
+        pickup, reachable, approaches, lower_drops, blocked_ores = [], [], [], [], []
         failed = self.failed_ore_routes.get(item, ())
         targets = rank_targets(self.world, [*types, "item"], limit=40)
         if self.feet:
@@ -199,7 +200,12 @@ class SkillLibrary:
                 if label not in (types if resource == "log" else (item,)):
                     continue
                 step = SkillStep("pick_up", label, "move_to", {"entity_id": target["id"]})
-                choices = pickup if target["distance"] <= 6 else approaches
+                if can_descend(self.feet, target["pos"]) and (
+                        target["pos"][1] <= self.feet[1] - 2 or not self.allowed(step)):
+                    lower_drops.append(target["pos"])
+                    choices = approaches
+                else:
+                    choices = pickup if target["distance"] <= 6 else approaches
             elif "dig" not in target:
                 continue
             elif target["distance"] <= RESOURCE_REACH:
@@ -219,7 +225,9 @@ class SkillLibrary:
                 choices.append(step)
         if pickup or reachable:
             return (pickup or reachable)[:6]
-        if blocked_ores and (step := self.open_ore_access(item, blocked_ores)):
+        if lower_drops and (step := self.terrain_route("open_item_access", item, lower_drops)):
+            return [step]
+        if blocked_ores and (step := self.terrain_route("open_ore_access", item, blocked_ores)):
             return [step]
         if approaches:
             return approaches[:6]
@@ -229,9 +237,11 @@ class SkillLibrary:
         for radius in SEARCH_RADII:
             if radius not in attempted:
                 return [SkillStep("survey", item, "find_blocks", {"types": list(types), "radius": radius, "limit": 24})]
+        if self.access_parent and (step := self.terrain_route("backtrack", item, [self.access_parent])):
+            return [step]
         return self.scout(item)
 
-    def open_ore_access(self, item, ores):
+    def terrain_route(self, skill, item, destinations):
         if not self.feet or self.world["status"].get("on_ground") is False:
             return None
         blocks = {tuple(block["pos"]): block for block in rank_targets(
@@ -243,12 +253,13 @@ class SkillLibrary:
         def allowed(action, args):
             if action == "get_block" and tuple(args["pos"]) in failed_probes:
                 return False
-            return self.allowed(SkillStep("open_ore_access", item, action, args))
+            return self.allowed(SkillStep(skill, item, action, args))
 
-        for ore in ores:
-            action = descent_step(self.feet, ore, blocks, self.counts, allowed)
+        step_toward = return_step if skill == "backtrack" else descent_step
+        for destination in destinations:
+            action = step_toward(self.feet, destination, blocks, self.counts, allowed)
             if action:
-                return SkillStep("open_ore_access", item, *action)
+                return SkillStep(skill, item, *action)
         return None
 
     def scout(self, item):

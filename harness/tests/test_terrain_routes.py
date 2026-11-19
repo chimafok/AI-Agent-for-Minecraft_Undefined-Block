@@ -1,0 +1,113 @@
+"""Exercise terrain access for arbitrary drops and returning up a recorded step."""
+import json
+import tempfile
+from math import dist
+from pathlib import Path
+from unittest import TestCase
+
+from mcagent.curriculum import CurriculumPlanner
+from mcagent.runner import FakeAPI, Runner
+from mcagent.skills.navigation import load_access_parents
+
+
+class TerrainGame(FakeAPI):
+    def observe(self, name, args=None):
+        if name == "status":
+            return {**super().observe(name, args), "pos": self.pos, "on_ground": True,
+                    "username": "terrain-test"}
+        if name == "find_blocks":
+            types = (args or {}).get("types", self.terrain.values())
+            return {"blocks": [{"name": block, "pos": list(pos)} for pos, block in self.terrain.items()
+                               if block in types]}
+        if name == "get_block":
+            return {"name": self.terrain.get(tuple(args["pos"]), "air"), "pos": args["pos"]}
+        return super().observe(name, args)
+
+
+class TerrainRouteTest(TestCase):
+    def test_turns_to_stair_access_and_picks_up_a_non_ore_drop(self):
+        class FallenLog(TerrainGame):
+            drop = [2.5, 67, 0.5]
+
+            def __init__(self):
+                super().__init__()
+                self.pos = [0.5, 69, 0.5]
+                self.items["stone_pickaxe"] = 1
+                self.terrain = {(1, 67, 0): "stone", (1, 68, 0): "stone", (1, 69, 0): "stone",
+                                (2, 66, 0): "stone"}
+                self.writes = []
+
+            def observe(self, name, args=None):
+                if name == "get_entities":
+                    return {"entities": [] if self.items["oak_log"] else [
+                        {"id": 7, "name": "item", "type": "other", "item": "oak_logx1", "pos": self.drop}]}
+                return super().observe(name, args)
+
+            def act(self, name, args):
+                self.writes.append((name, args))
+                if name == "dig" and args.get("collect") is False:
+                    return {"dug": self.terrain.pop(tuple(args["pos"])), "gained": {}}
+                if name == "move_to" and "pos" in args:
+                    x, y, z = args["pos"]
+                    self.pos = [x + 0.5, y, z + 0.5]
+                    return {"pos": self.pos}
+                if name == "move_to" and "x" in args:
+                    if dist(self.pos, self.drop) <= 0.5:
+                        self.items["oak_log"] += 1
+                    return {"pos": self.pos}
+                raise AssertionError((name, args))
+
+        api = FallenLog()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "drop.jsonl"
+            outcome = Runner(api, CurriculumPlanner(goal_item="oak_log"), goal_item="oak_log",
+                             max_steps=24, sleep=lambda _: None, log_file=path).run()
+            rows = [json.loads(line) for line in path.read_text("utf-8").splitlines()]
+        traces = [row for row in rows if row["type"] == "trace"]
+        self.assertEqual(outcome, "complete", [(r["decision"], r["error"]) for r in traces])
+        self.assertEqual(api.items["oak_log"], 1)
+        self.assertEqual(traces[0]["planning"]["skill"], "open_item_access")
+        pickups = [r for r in traces if r["planning"]["skill"] == "pick_up"]
+        self.assertEqual([r["execution"]["status"] for r in pickups], ["failed", "success"])
+        self.assertNotEqual(pickups[0]["observation"]["world"]["status"]["pos"],
+                            pickups[1]["observation"]["world"]["status"]["pos"])
+        self.assertTrue(any(r["observation"].get("access_parent") == [0, 69, 0] for r in traces))
+
+    def test_loads_a_prior_stair_for_a_return_and_rechecks_terrain(self):
+        class OldStair(TerrainGame):
+            def __init__(self):
+                super().__init__()
+                self.pos = [1.5, 68, 0.5]
+                self.terrain = {(0, 68, 0): "stone"}
+
+            def act(self, name, args):
+                if name == "move_to" and args.get("pos") == [0, 69, 0]:
+                    self.pos = [0.5, 69, 0.5]
+                    self.terrain[(0, 69, 1)] = "oak_log"
+                    return {"pos": self.pos}
+                if name == "dig" and args.get("pos") == [0, 69, 1]:
+                    self.items["oak_log"] += 1
+                    return {"dug": "oak_log", "gained": {"oak_log": 1}}
+                raise AssertionError((name, args))
+
+        record = {
+            "type": "trace",
+            "decision": {"reason": "open_ore_access raw_iron", "action": "move_to"},
+            "execution": {"status": "success", "verification": {"verified": True, "actual_pos": [1.5, 68, 0.5]}},
+            "observation": {"world": {"status": {"pos": [0.5, 69, 0.5], "dimension": "overworld",
+                                                 "username": "terrain-test"}}},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            old = Path(directory) / "previous.jsonl"
+            path = Path(directory) / "resumed.jsonl"
+            old.write_text(json.dumps(record) + "\n", encoding="utf-8")
+            parents = load_access_parents(old)
+            self.assertEqual(parents, {("terrain-test", "overworld"): {(1, 68, 0): (0, 69, 0)}})
+            outcome = Runner(OldStair(), CurriculumPlanner(goal_item="oak_log"), goal_item="oak_log",
+                             access_parents=parents, max_steps=12, sleep=lambda _: None, log_file=path).run()
+            rows = [json.loads(line) for line in path.read_text("utf-8").splitlines()]
+        self.assertEqual(outcome, "complete")
+        returning = [row for row in rows if (row.get("planning") or {}).get("skill") == "backtrack"]
+        self.assertEqual([row["decision"]["action"] for row in returning],
+                         ["get_block", "get_block", "get_block", "move_to"])
+        self.assertEqual(returning[-1]["decision"]["args"]["pos"], [0, 69, 0])
