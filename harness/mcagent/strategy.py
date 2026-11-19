@@ -557,11 +557,15 @@ def bunker_step(world):
     if sunk >= 3:
         material = shelter_material(counts)
         if material:
+            # The opening is the cell directly above the head, not two above:
+            # capping elsewhere leaves the shaft open and mobs drop in.
             return {"reason": "bunker: cap the shaft and wait out the mob",
                     "action": "place", "args": {"item": material,
-                                                "pos": [pos[0], pos[1] + 2, pos[2]]}}
-        return {"reason": "bunker: shaft deep enough, stay hidden",
-                "action": "posture", "args": {"sneak": True}}
+                                                "pos": [int(pos[0]), int(pos[1] + 1),
+                                                        int(pos[2])]}}
+        # No block to cap with: keep sinking so the mob cannot fall on the bot.
+        return {"reason": "bunker: no cap block, dig one more",
+                "action": "dig", "args": {"pos": below, "collect": True}}
     return {"reason": f"bunker: dig down {sunk + 1}/3",
             "action": "dig", "args": {"pos": below, "collect": True}}
 
@@ -2449,7 +2453,10 @@ def decide(world, *, goal=None, goal_item=None):
         cornered = (health <= CRITICAL_HEALTH and closest is not None
                     and isinstance(closest.get("dist"), (int, float))
                     and closest["dist"] <= 3)
-        if cornered:
+        # Only an *unarmed* cornered bot needs the reflex: with a real weapon
+        # the model can judge the fight, and the old rule kept running away
+        # from mobs the bot could simply kill.
+        if cornered and gear_stage(_counts(world)) < 1:
             urgent = survival_decision(world)
             if urgent is not None:
                 return urgent
