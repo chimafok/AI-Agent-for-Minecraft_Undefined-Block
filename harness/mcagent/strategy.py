@@ -1290,15 +1290,24 @@ def gather_decision(world, target):
                 must_climb = vertical > 1 and (horizontal <= 3.5 or path_failed(world))
                 if must_climb:
                     bag = _counts(world)
-                    stackable = _placeable_blocks(bag)
-                    if stackable >= 1:
+                    material = _stack_material(bag)
+                    if material is not None:
                         if headroom_ok(world):
                             return {"reason": f"stack up toward {block_pos}",
                                     "action": "pillar",
-                                    "args": {"item": _stack_material(_counts(world))}}
+                                    "args": {"item": material}}
                         ceiling = ceiling_dig_decision(world)
                         if ceiling is not None:
                             return ceiling
+                    # Nothing spare in the bag: dig a fresh cheap block rather
+                    # than spending mainline stone or wood.
+                    step = pick_step_block(world)
+                    if step is not None:
+                        return {"reason": (f"dig {step['name']} to stack toward "
+                                           f"{block_pos}"),
+                                "action": "dig",
+                                "args": {"pos": [int(v) for v in step["pos"]],
+                                         "collect": True}}
                     stair = stair_up_decision(world, block_pos)
                     if stair is not None:
                         return stair
@@ -1406,16 +1415,63 @@ def _placeable_blocks(counts):
     return total
 
 
-def _stack_material(counts):
-    # Only known ground blocks are steps: an egg cannot be stood on.  Spare
-    # dirt and stone come first; logs are mainline material and never used.
-    for name in _STACK_PRIORITY:
-        if counts.get(name, 0) > 0:
-            return name
+# Blocks the crafting chain still needs; spending past these hurts more than
+# digging a fresh step block.
+_STACK_RESERVED = {"oak_planks": 8, "birch_planks": 8, "spruce_planks": 8,
+                   "stick": 4}
+
+
+def pick_step_block(world):
+    """A nearby cheap block to dig for a step.
+
+    Never the block underfoot (digging it drops the bot) and never the cell it
+    is standing in.
+    """
+    home = _pos(world)
+    if home is None:
+        return None
     for name in _STACK_DIG_PREFERENCE:
-        if counts.get(name, 0) > 0:
+        for target in _candidates(world):
+            if target.get("kind") != "block" or target.get("name") != name:
+                continue
+            pos = target.get("pos")
+            if not isinstance(pos, list) or len(pos) != 3:
+                continue
+            # Skip the ground it stands on and its immediate footing.
+            if abs(pos[1] - home[1]) <= 1 and _horizontal_gap(home, pos) < 2:
+                continue
+            return target
+    return None
+
+
+# Stone feeds furnaces and tools even though it is not a surplus target.
+_STACK_RESERVED_ALL = {"stone": 8, "cobblestone": 24, "cobbled_deepslate": 8,
+                       "deepslate": 8}
+
+
+def _stack_material(counts):
+    """A step block only if we have more than the mainline needs.
+
+    Dirt is free, so any amount works.  Stone and cobble are only spent above
+    what the furnaces and tools will want.  Logs and planks are never a step.
+    Returns None when everything is still needed -- dig a fresh block instead
+    of eating into the crafting chain.
+    """
+    # Dirt is genuinely worthless; never reserve it.
+    if counts.get("dirt", 0) > 0:
+        return "dirt"
+    candidates = (_STACK_PRIORITY + tuple(_STACK_DIG_PREFERENCE)
+                  + tuple(name for name in counts if name.endswith("_planks")))
+    for name in candidates:
+        have = counts.get(name, 0)
+        if have <= 0:
+            continue
+        need = max(SURPLUS_TARGETS.get(name, 0),
+                   _STACK_RESERVED_ALL.get(name, 0),
+                   _STACK_RESERVED.get(name, 0))
+        if have > need:
             return name
-    return "dirt"   # nothing usable in hand: dig ground
+    return None
 
 
 AIR_BLOCKS = {"air", "cave_air", "void_air"}
