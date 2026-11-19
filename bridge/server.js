@@ -364,9 +364,28 @@ const handlers = {
       const dist = home.distanceTo(entity.position);
       if (dist > radius) continue;
       const hostile = entity.kind === "Hostile mobs";
+      // Item entities carry their stack in the metadata; without it the entity
+      // is just "item" and the planner cannot tell a dropped table from an ore.
+      let itemName = null;
+      if (entity.name === "item") {
+        try {
+          for (const entry of Object.values(entity.metadata || {})) {
+            if (entry && typeof entry === "object") {
+              if (entry.itemId !== undefined) {
+                const reg = b.registry.items[entry.itemId];
+                if (reg) itemName = reg.name;
+              } else if (entry.name) {
+                itemName = entry.name;
+              }
+              if (itemName) break;
+            }
+          }
+        } catch (_) {}
+      }
       entities.push({
         id: entity.id,
         name: entity.name || entity.displayName || "unknown",
+        item: itemName,
         type: hostile ? "hostile" : "passive",
         pos: posArray(entity),
         dist: Math.round(dist * 10) / 10,
