@@ -66,3 +66,6 @@ Desktop.ini
 # local LAN bridge dependencies
 bridge/node_modules/
 bridge/candidates*.json
+
+# Local LAN bridge (not part of the shared code)
+/bridge/
