@@ -122,6 +122,22 @@ function createBot() {
       console.error("[bridge] kicked:", reason);
       pushEvent("kicked", { reason: String(reason) });
     });
+    // A dropped LAN connection must not wedge the harness: reconnect in the
+    // background and let the next status call find a live bot.
+    created.on("end", (reason) => {
+      console.error("[bridge] disconnected:", reason);
+      pushEvent("disconnected", { reason: String(reason) });
+      if (bot === created) bot = null;
+      setTimeout(() => {
+        if (bot) return;
+        createBot().then((fresh) => {
+          bot = fresh;
+          try { bot.pathfinder.setMovements(new Movements(bot)); } catch (_) {}
+          console.error("[bridge] reconnected");
+          pushEvent("reconnected", {});
+        }).catch((err) => console.error("[bridge] reconnect failed:", err.message));
+      }, 3000);
+    });
     created.on("health", () => {
       pushEvent("health", { health: created.health, food: created.food });
     });
@@ -240,8 +256,10 @@ async function collectNearbyDrops(b, budgetMs) {
   while (Date.now() < deadline) {
     const home = b.entity && b.entity.position;
     if (!home) return;
+    // Drops scatter when a block breaks and can land further than arm's reach;
+    // a tight radius leaves them behind and the planner later walks back.
     const drops = Object.values(b.entities).filter(
-      (e) => e && e.name === "item" && e.position && home.distanceTo(e.position) <= 6);
+      (e) => e && e.name === "item" && e.position && home.distanceTo(e.position) <= 10);
     if (!drops.length) return;
     drops.sort((a, c) => home.distanceTo(a.position) - home.distanceTo(c.position));
     const target = drops[0];
@@ -251,7 +269,7 @@ async function collectNearbyDrops(b, budgetMs) {
     } catch (_) {
       return;
     }
-    await new Promise((r) => setTimeout(r, 300));
+    await new Promise((r) => setTimeout(r, 250));
   }
 }
 
@@ -278,6 +296,7 @@ const handlers = {
   async status() {
     const b = requireBot();
     return {
+      light: (() => { try { return b.blockAt(b.entity.position).light; } catch (_) { return null; } })(),
       ready: connected && !busy && b.entity !== null,
       alive: b.health > 0,
       health: b.health,
@@ -314,10 +333,25 @@ const handlers = {
     return { total: blocks.length, blocks };
   },
 
+  async drop(args) {
+    const b = requireBot();
+    const item = b.inventory.items().find((it) => it.name === args.item);
+    if (!item) throw Object.assign(new Error("not carrying " + args.item), { code: "missing_item" });
+    const count = Math.max(1, Math.min(args.count || item.count, item.count));
+    busy = "drop";
+    try {
+      await b.toss(item.type, null, count);
+    } finally { busy = null; }
+    return { dropped: args.item, count, inventory: itemCounts().counts };
+  },
+
   async get_block(args) {
     const b = requireBot();
     const block = b.blockAt(makeVec(args.pos));
-    return { name: blockName(block), pos: args.pos };
+    // Light level lets the planner judge spawn risk: 0 means torches are due.
+    let light = null;
+    try { light = typeof block.light === "number" ? block.light : null; } catch (_) {}
+    return { name: blockName(block), pos: args.pos, light };
   },
 
   async get_entities(args) {
@@ -377,7 +411,7 @@ const handlers = {
       // The hosted API honours collect=true by picking drops up; do the same
       // here so the executor's "inventory gained" postcondition holds.
       if (args.collect !== false) {
-        await collectNearbyDrops(b, 2500);
+        await collectNearbyDrops(b, 4000);
       }
     } finally { busy = null; }
     const after = itemCounts().counts;
@@ -471,9 +505,29 @@ const handlers = {
                         : "no recipe for " + args.item + " (need a crafting table)"),
         { code: table ? "no_recipe" : "need_crafting_table" });
     }
+    // Verify the ingredients before handing the craft to mineflayer: a missing
+    // item otherwise surfaces as a 20s updateSlot timeout that reads like a
+    // transport failure.
+    const recipe = recipes[0];
+    const need = (recipe && recipe.delta) || [];
+    const missing = [];
+    for (const entry of need) {
+      if (!entry || entry.count >= 0) continue;
+      const itemId = entry.id;
+      let have = 0;
+      for (const it of b.inventory.items()) if (it.type === itemId) have += it.count;
+      if (have < -entry.count) {
+        const name = (b.registry.items[itemId] && b.registry.items[itemId].name) || String(itemId);
+        missing.push({ item: name, need: -entry.count, have });
+      }
+    }
+    if (missing.length) {
+      throw Object.assign(new Error("missing ingredients for " + args.item),
+        { code: "missing_ingredients", details: { missing } });
+    }
     busy = "craft";
     try {
-      await b.craft(recipes[0], count, table || null);
+      await b.craft(recipe, count, table || null);
     } finally { busy = null; }
     return { crafted: args.item, gained: count, inventory: itemCounts().counts };
   },

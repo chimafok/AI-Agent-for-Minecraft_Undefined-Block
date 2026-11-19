@@ -1,4 +1,4 @@
-# 跨分支修改说明（MEMBER B 视角）
+﻿# 跨分支修改说明（MEMBER B 视角）
 
 这份文档记录 B 在整合过程中**对 A / C 模块做的修改**，以及这些修改为什么必要。
 上传到 `codex/integrate-b-c` 时同步更新；涉及 A/C 的条目也应该由对应分支维护者确认。
@@ -41,3 +41,14 @@
 - **B 的决策链优先**：`strategy.py`、`runner.py` 的决策/恢复流程以 B 为准。
 - **C 的 runtime 接口**：只做兼容性适配（白名单/常量），不改 C 的验证语义。
 - 冲突解决：6 个文件用 B 版本，适配 2 处（`SESSION_END_OUTCOMES`、木镐前置）。
+
+## 六、需要 A 补的字段（2026-11-19）
+
+status / get_block 目前没有光照等级。B 的本地桥接可以返回 mineflayer 的
+lock.light（已验证：地下 light=0），但伺服器的 A 接口没有这个字段，因此：
+
+- 本地：	orch_decision 用 status.light < 8 判断刷怪风险。
+- 伺服器：仍回退到 y < 56 的深度启发式。
+
+**建议 A 在 status 和 get_block 的返回里补 light（0-15）**，两边就能用同一套
+刷怪判断。

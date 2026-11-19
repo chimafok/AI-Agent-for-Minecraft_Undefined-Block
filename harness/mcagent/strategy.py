@@ -725,6 +725,29 @@ def seal_shaft_decision(world):
                      "pos": [int(home[0]), int(home[1] + 1), int(home[2])]}}
 
 
+# Items with no crafting or survival use: carrying them only fills slots and
+# makes the bag hard to read.
+JUNK_ITEMS = {"oak_button", "birch_button", "spruce_button", "stone_button",
+              "leaf_litter", "wheat_seeds", "beetroot_seeds", "melon_seeds",
+              "pumpkin_seeds", "poisonous_potato", "rotten_flesh", "spider_eye",
+              "fermented_spider_eye", "bone_meal", "string"}
+
+
+def junk_drop_decision(world):
+    """Drop one kind of useless item when the bag is getting full."""
+    counts = _counts(world)
+    inv = (world or {}).get("inventory") or {}
+    empty = inv.get("empty_slots")
+    if isinstance(empty, int) and empty > 12:
+        return None            # plenty of room; carry the junk for now
+    for name in sorted(JUNK_ITEMS):
+        amount = counts.get(name, 0)
+        if amount > 0:
+            return {"reason": f"drop useless {name} x{amount}",
+                    "action": "drop", "args": {"item": name, "count": amount}}
+    return None
+
+
 def torch_decision(world):
     """Place a torch when mining somewhere dark.
 
@@ -740,6 +763,11 @@ def torch_decision(world):
         return None
     # Not underground (or not mining): leave the surface alone.
     if home[1] > 56:
+        return None
+    # A light reading outranks the depth heuristic when the bridge provides one:
+    # light 0 is where mobs spawn regardless of y.
+    light = _status(world).get("light")
+    if isinstance(light, (int, float)) and light >= 8:
         return None
     for block in (world or {}).get("blocks") or []:
         if block.get("name") != "torch":
@@ -2568,9 +2596,19 @@ def decide(world, *, goal=None, goal_item=None):
                     far_target = pos
                     break
         if far_target is not None:
-            reclaim = reclaim_station_decision(world, far_target)
-            if reclaim is not None:
-                return reclaim
+            # Do not pack up a station the current plan still needs: packing it
+            # mid-craft is how a table got dug up and immediately rebuilt.
+            plan_now = tg.plan_next(_counts(world))
+            still_needed = False
+            if plan_now:
+                blocked = plan_now.get("blocked") or []
+                named = plan_now.get("craft") or plan_now.get("needs") or []
+                text = str(blocked) + str(named) + str(plan_now.get("needs_table"))
+                still_needed = "crafting_table" in text or "table" in str(blocked)
+            if not still_needed:
+                reclaim = reclaim_station_decision(world, far_target)
+                if reclaim is not None:
+                    return reclaim
 
     # Being inside a block breaks placement and movement: clear the cell at the
     # body and above the head before doing anything else.
@@ -2587,6 +2625,9 @@ def decide(world, *, goal=None, goal_item=None):
 
     # Keep the mine lit: a torch in reach is worth more than three more metres
     # of tunnel, because unlit corridors spawn mobs behind us.
+    junk = junk_drop_decision(world)
+    if junk is not None:
+        return junk
     seal = seal_shaft_decision(world)
     if seal is not None:
         return seal
