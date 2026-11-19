@@ -682,14 +682,21 @@ class Runner:
     def _drop_action(self, decision, step):
         self._dropped_actions[self._decision_signature(decision)] = step
 
+    # Actions that are safe to retry: placing a block twice just places a
+    # second block, and stacking again simply goes up another step.  Blocking
+    # these is what made "place the crafting table" loop forever.
+    _RETRYABLE_ACTIONS = {"place", "pillar", "move_to", "dig", "wait"}
+
     def _is_dropped_replay(self, decision, step):
+        action = decision.get("action")
+        if action in self._RETRYABLE_ACTIONS:
+            return False
         key = self._decision_signature(decision)
         dropped_at = self._dropped_actions.get(key)
         if dropped_at is None:
             # Fall back to matching the action name alone: the planner may
             # rebuild the args slightly differently between rounds, and a
-            # replayed craft/place is what we must not do.
-            action = decision.get("action")
+            # replayed craft/use_item is what we must not do.
             for dropped_key, when in self._dropped_actions.items():
                 if dropped_key[0] == action and step - when <= 10:
                     return True
