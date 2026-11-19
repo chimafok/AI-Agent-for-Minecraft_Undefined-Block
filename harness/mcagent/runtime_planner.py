@@ -128,7 +128,17 @@ class RuntimePlanner:
                 raise
             self.last_info.update(source="skill_fallback", model_error=sanitize(
                 {"code": type(exc).__name__, "message": str(exc)[:400]}, (self.api_key,)))
-            return self.skill.decide(observation)
+            try:
+                return self.skill.decide(observation)
+            except (RuntimeError, ValueError, KeyError) as skill_exc:
+                # Both the model and the deterministic layer declined this step
+                # (model-judge mode makes the skill abstain by design).  Keep
+                # the loop alive with a short local pause instead of crashing
+                # the session on every model hiccup.
+                self.last_info.update(source="safe_fallback",
+                                      skill_error=str(skill_exc)[:200])
+                return {"reason": "planner unavailable; pause briefly",
+                        "action": "wait", "args": {"seconds": 1}}
         finally:
             self.last_info.update(elapsed_ms=round((self.clock() - started) * 1000, 3),
                                   model_calls=self.model_calls)
