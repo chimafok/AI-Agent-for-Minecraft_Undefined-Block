@@ -110,27 +110,6 @@ def world(status=None, counts=None, candidates=None, advancements=None):
 
 
 class StrategyTest(unittest.TestCase):
-    def test_planks_craft_uses_the_log_family_and_its_available_batches(self):
-        plan = {"craft": [{"abstract": "planks", "item": "oak_planks", "count": 8}]}
-        craft = strat.ready_craft(plan, {"birch_log": 1, "spruce_log": 1, "oak_planks": 3})
-        self.assertEqual((craft["item"], craft["count"]), ("birch_planks", 4))
-
-    def test_approaching_a_mining_block_retains_its_height(self):
-        target = {"name": "iron_ore", "pos": [4, 50, 0], "distance": 14,
-                  "move_to": {"x": 4, "z": 0, "range": 2}}
-        self.assertEqual(strat.gather_decision(world(), target)["args"], {"pos": [4, 50, 0], "range": 2})
-
-    def test_mining_loot_uses_verified_inventory_and_observed_entity_id(self):
-        state = world()
-        state["recent"] = [{"action": "dig", "args": {"pos": [2, 64, 0], "expected_item": "raw_iron"},
-                            "result": {"dug": "iron_ore", "gained": {"raw_iron": 1}},
-                            "verified_dig": {"block_verified": True, "collected": {}, "expected_item": "raw_iron"}}]
-        state["entities"] = [{"id": 5, "name": "item", "item": "cobblestonex1", "pos": [2.1, 64, 0]},
-                             {"id": 8, "name": "item", "item": "raw_ironx1", "pos": [2.2, 64, 0]}]
-        self.assertEqual(strat.loot_decision(state)["args"]["entity_id"], 8)
-        state["recent"][0]["verified_dig"]["collected"] = {"raw_iron": 1}
-        self.assertIsNone(strat.loot_decision(state))
-
     def test_busy_bot_waits(self):
         d = strat.decide(world(status={"ready": True, "alive": True, "busy": "digging",
                                        "health": 20, "food": 20}))

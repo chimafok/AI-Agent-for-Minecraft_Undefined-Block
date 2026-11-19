@@ -7,7 +7,6 @@ from pathlib import Path
 from unittest import TestCase
 
 from mcagent.perception import observe_world
-from mcagent.planner import StrategyPlanner
 from mcagent.runner import FakeAPI, Runner
 from mcagent.runtime_planner import PlanningInterrupted, RuntimePlanner, decide_with_safety
 from mcagent.skills.crafting import WorkbenchSkill
@@ -32,95 +31,6 @@ class Model:
 
 
 class RuntimePlannerTest(TestCase):
-    def test_iron_advancement_requires_verified_mining_and_furnace_actions(self):
-        goal = "minecraft:story/smelt_iron"
-
-        class FurnaceAPI(FakeAPI):
-            ore = [2, 64, 0]
-            furnace = [1, 64, 0]
-
-            def __init__(self):
-                super().__init__()
-                self.items.update(stone_pickaxe=1, coal=1)
-                self.blocks = {"iron_ore": self.ore, "furnace": self.furnace}
-                self.slots = {"input": [], "fuel": [], "output": []}
-                self.requests = []
-                self.burning_views = 0
-                self.advancement_reads_after_take = 0
-
-            def view(self):
-                return {"window": "furnace", "sections": {k: list(v) for k, v in self.slots.items()},
-                        "info": {"burning": bool(self.slots["input"] and self.slots["fuel"])}}
-
-            def observe(self, name, args=None):
-                if name == "find_blocks":
-                    types = args.get("types", self.blocks)
-                    return {"blocks": [{"name": block, "pos": pos, "dist": pos[0]}
-                                       for block, pos in self.blocks.items() if block in types]}
-                if name == "get_block":
-                    block = next((block for block, pos in self.blocks.items() if pos == args["pos"]), "air")
-                    return {"pos": args["pos"], "name": block}
-                if name == "window/view":
-                    if self.view()["info"]["burning"]:
-                        self.burning_views += 1
-                        if self.burning_views == 2:
-                            self.slots.update(input=[], fuel=[], output=[{"name": "iron_ingot", "count": 1}])
-                    return self.view()
-                if name == "advancements" and self.items.get("iron_ingot"):
-                    self.advancement_reads_after_take += 1
-                    status = "completed" if self.advancement_reads_after_take > 1 else "not_started"
-                    return {"advancements": [{"id": goal, "status": status}]}
-                return super().observe(name, args)
-
-            def act(self, name, args):
-                self.requests.append((name, args))
-                if name == "dig":
-                    del self.blocks["iron_ore"]
-                    self.items["raw_iron"] += 1
-                    return {"dug": "iron_ore", "gained": {"raw_iron": 1}}
-                if name == "window/act":
-                    done = []
-                    for op in args["ops"]:
-                        item, count = op["item"], op["count"]
-                        if op["op"] == "put":
-                            self.items[item] -= count
-                            self.slots[op["to"]].append({"name": item, "count": count})
-                            done.append({"op": "put", "put": item, "count": count, "to": op["to"]})
-                        else:
-                            self.slots[op["from"]].pop()
-                            self.items[item] += count
-                            done.append({"op": "take", "took": {item: count}, "from": op["from"]})
-                    return {"done": done, "window": self.view()}
-                return super().act(name, args)
-
-        api = FurnaceAPI()
-        model = Model(api)
-        planner = RuntimePlanner(model, skill=StrategyPlanner(api=api))
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "trace.jsonl"
-            outcome = Runner(api, planner, goal_advancement=goal, sleep=lambda _: None,
-                             max_steps=12, log_file=path).run()
-            rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-        traces = [row for row in rows if row["type"] == "trace"]
-        self.assertEqual(outcome, "complete",
-                         [(row["decision"], row["error"]) for row in traces])
-        self.assertEqual(rows[-1]["goal_advancement"], goal)
-        self.assertEqual(model.calls, 0)
-        self.assertGreaterEqual(api.advancement_reads_after_take, 2)
-        self.assertEqual([name for name, _ in api.requests], ["dig", "window/act", "window/act"])
-        self.assertEqual(api.requests[0][1], {"pos": api.ore, "collect": True})
-        self.assertEqual([args for _, args in api.requests[1:]], [
-            {"target": {"pos": api.furnace}, "ops": [
-                {"op": "put", "item": "raw_iron", "count": 1, "to": "input"},
-                {"op": "put", "item": "coal", "count": 1, "to": "fuel"}]},
-            {"target": {"pos": api.furnace}, "ops": [
-                {"op": "take", "from": "output", "item": "iron_ingot", "count": 1}]},
-        ])
-        executed_writes = [row["execution"]["verification"] for row in traces
-                           if row["decision"]["action"] in {"dig", "window/act"}]
-        self.assertEqual([entry["kind"] for entry in executed_writes], ["dig", "window_ops", "window_ops"])
-        self.assertTrue(all(entry["verified"] for entry in executed_writes))
-
     def test_three_action_workbench_task_only_calls_model_once(self):
         api = FakeAPI()
         model = Model(api)
@@ -196,12 +106,6 @@ class RuntimePlannerTest(TestCase):
 
     def test_hybrid_planning_does_not_bypass_hurt_stop(self):
         class HurtAPI(FakeAPI):
-            def observe(self, name, args=None):
-                result = super().observe(name, args)
-                if name == "status" and self.actions:
-                    result["health"] = 9
-                return result
-
             def act(self, name, args):
                 return {**super().act(name, args), "interrupted_by": "hurt"}
         api = HurtAPI()

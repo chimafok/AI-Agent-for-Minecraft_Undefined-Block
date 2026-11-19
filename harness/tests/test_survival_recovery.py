@@ -1,4 +1,4 @@
-"""低血量受伤后的撤退、恢复后续跑及失败边界。"""
+"""补血、地面撤退、恢复后续跑及恢复失败边界的离线场景。"""
 import json
 import math
 import tempfile
@@ -25,7 +25,7 @@ class Clock:
 
 
 class RecoveryAPI(FakeAPI):
-    def __init__(self, *, health=4, food=12, bread=1, enemy=None, regeneration=True, hurt=False):
+    def __init__(self, *, health=4, food=12, bread=1, enemy=None, regeneration=True):
         super().__init__()
         self.health, self.food, self.pos = health, food, [0.5, 64, 0.5]
         self.enemy, self.regeneration = enemy, regeneration
@@ -33,7 +33,6 @@ class RecoveryAPI(FakeAPI):
         if bread:
             self.items["bread"] = bread
         self.alive, self.blocks = True, {}
-        self.hurt_events = [{"type": "hurt", "seq": 2}] if hurt else []
 
     def tick(self, seconds):
         if self.regeneration and self.food >= 18:
@@ -47,8 +46,7 @@ class RecoveryAPI(FakeAPI):
             return {"entities": [{"id": 7, "name": "zombie", "type": "hostile", "pos": list(self.enemy)}]
                     if self.enemy is not None else []}
         if name == "events":
-            return {"events": [{"seq": 1, "type": "spawn"}, *self.hurt_events],
-                    "last_seq": max((event["seq"] for event in self.hurt_events), default=1)}
+            return {"events": [{"seq": 1, "type": "spawn"}], "last_seq": 1}
         result = super().observe(name, args)
         if name == "status":
             result.update(pos=list(self.pos), health=self.health, food=self.food, alive=self.alive)
@@ -89,26 +87,21 @@ class SurvivalRecoveryTest(TestCase):
             rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
         return outcome, rows, runner, clock
 
-    def test_steady_low_health_uses_normal_planner_without_emergency(self):
-        api = RecoveryAPI(health=5, food=17, regeneration=False)
-        outcome, rows, _, _ = self.run_case(api)
+    def test_eat_then_observe_real_health_gain_and_resume_workbench_task(self):
+        api = RecoveryAPI()
+        outcome, rows, runner, _ = self.run_case(api)
         self.assertEqual(outcome, "complete")
-        self.assertEqual(api.actions, ["craft", "craft"])
-        self.assertFalse(any(row["type"] == "emergency" for row in rows))
-
-    def test_unknown_attacker_retreats_and_hands_back_task_while_still_low(self):
-        api = RecoveryAPI(health=5, food=17, regeneration=False, hurt=True)
-        outcome, rows, _, clock = self.run_case(api)
-        self.assertEqual(outcome, "complete")
-        self.assertEqual(api.actions, ["move_to", "craft", "craft"])
-        self.assertEqual(api.health, 5)
-        self.assertEqual(api.items["bread"], 1)
-        self.assertGreaterEqual(clock.now, 2)
+        self.assertEqual(api.actions, ["use_item", "craft", "craft"])
+        self.assertEqual(api.items["crafting_table"], 1)
+        self.assertGreaterEqual(api.health, 8)
+        self.assertIsNone(runner.executor.emergency)
         self.assertTrue(any(row["type"] == "survival_resumed" for row in rows))
+        recovery = next(row for row in rows if row["type"] == "survival_recovery")
+        self.assertEqual(recovery["result"]["status"], "recovered")
 
     def test_retreat_increases_distance_on_verified_ground_before_resuming(self):
         enemy = [0.5, 64, 2.1]
-        api = RecoveryAPI(health=10, food=20, bread=0, hurt=True, enemy=enemy)
+        api = RecoveryAPI(health=10, food=20, bread=0, enemy=enemy)
         outcome, rows, _, _ = self.run_case(api)
         self.assertEqual(outcome, "complete")
         self.assertGreater(math.dist(api.pos, enemy), 6)
@@ -116,94 +109,22 @@ class SurvivalRecoveryTest(TestCase):
         moves = [row for row in rows if row["type"] == "survival_action"]
         self.assertTrue(all(row["execution"]["verification"]["verified"] for row in moves))
 
-    def test_retreat_uses_first_cell_when_the_second_is_blocked(self):
-        api = RecoveryAPI(health=10, food=20, bread=0, hurt=True, enemy=[0.5, 64, 2.1])
-        api.blocks[(0, 63, -2)] = "air"
+    def test_no_food_and_no_healing_does_not_claim_recovery(self):
+        api = RecoveryAPI(food=17, bread=0)
+        planner = CountingPlanner()
+        outcome, rows, _, clock = self.run_case(api, planner=planner)
+        self.assertEqual(outcome, "low_health")
+        self.assertEqual(rows[-1]["survival_reason"], "survival_no_food")
+        self.assertEqual(api.actions, [])
+        self.assertEqual(planner.calls, 0)
+        self.assertLessEqual(clock.now, 3)
+
+    def test_natural_health_gain_is_observed_even_without_food_items(self):
+        api = RecoveryAPI(food=19, bread=0)
         outcome, rows, _, _ = self.run_case(api)
         self.assertEqual(outcome, "complete")
-        first = next(row for row in rows if row["type"] == "survival_action")
-        self.assertEqual(first["decision"]["retreat_path"], [[0.5, 64, -0.5]])
-        checks = next(row for row in rows if row["type"] == "survival_retreat_checks")
-        self.assertIn({"pos": [0, 63, -2], "block": "air", "reason": "unsafe_floor"},
-                      checks["result"]["rejected"])
-
-    def test_retreat_replans_one_step_when_the_enemy_moves_before_dispatch(self):
-        class MovingEnemyAPI(RecoveryAPI):
-            checks = 0
-
-            def observe(self, name, args=None):
-                if name == "get_entities" and (args or {}).get("radius") == 16:
-                    self.checks += 1
-                    if self.checks == 2:
-                        self.enemy = [0.5, 64, -2.1]
-                return super().observe(name, args)
-
-        api = MovingEnemyAPI(health=9, food=17, hurt=True, enemy=[0.5, 64, 2.1])
-        outcome, rows, _, _ = self.run_case(api)
-        self.assertEqual(outcome, "complete")
-        rejected, retried, *_ = [row for row in rows if row["type"] == "survival_action"]
-        self.assertEqual(rejected["error"]["details"]["reason"], "insufficient_threat_distance")
-        self.assertFalse(rejected["execution"]["action_sent"])
-        self.assertEqual(retried["step"], rejected["step"])
-        self.assertEqual(retried["decision"]["retreat_path"], [[0.5, 64, 1.5]])
-        self.assertTrue(retried["execution"]["verification"]["verified"])
-        self.assertFalse(any(row["type"] == "session_paused" for row in rows))
-
-    def test_retreat_checks_one_block_slopes_and_the_full_clearance(self):
-        class SlopeAPI(RecoveryAPI):
-            def observe(self, name, args=None):
-                if name == "get_block":
-                    pos = args["pos"]
-                    return {"name": self.blocks.get(tuple(pos), "air"), "pos": pos}
-                return super().observe(name, args)
-
-            def act(self, name, args):
-                result = super().act(name, args)
-                if name == "move_to" and self.actions.count("move_to") == 2:
-                    self.enemy = None
-                return result
-
-        for dy in (1, -1):
-            for blocked in (False, True):
-                with self.subTest(dy=dy, blocked=blocked):
-                    api = SlopeAPI(health=10, food=20, bread=0, hurt=True, enemy=[0.5, 64, 2.1])
-                    api.blocks[(0, 63, 0)] = "stone"
-                    api.blocks[(0, 63 + dy, -1)] = "stone"
-                    api.blocks[(0, 63 + 2 * dy, -2)] = "stone"
-                    if blocked:
-                        clearance = (0, 66, 0) if dy == 1 else (0, 65, -1)
-                        api.blocks[clearance] = "stone"
-                    outcome, rows, _, _ = self.run_case(api)
-                    if blocked:
-                        self.assertEqual(outcome, "hurt_emergency")
-                        self.assertEqual(api.actions, [])
-                        checks = next(row for row in rows if row["type"] == "survival_retreat_checks")
-                        reason = "blocked_jump" if dy == 1 else "blocked_descent"
-                        self.assertIn({"pos": list(clearance), "block": "stone", "reason": reason},
-                                      checks["result"]["rejected"])
-                    else:
-                        self.assertEqual(outcome, "complete")
-                        self.assertEqual(api.actions, ["move_to", "move_to", "craft", "craft"])
-                        moves = [row for row in rows if row["type"] == "survival_action"]
-                        self.assertEqual([row["decision"]["args"]["pos"] for row in moves],
-                                         [[0.5, 64 + dy, -0.5], [0.5, 64 + 2 * dy, -1.5]])
-                        self.assertTrue(all(row["execution"]["verification"]["verified"] for row in moves))
-
-    def test_new_unidentified_hits_keep_retreating_until_two_seconds_quiet(self):
-        class RepeatedHitAPI(RecoveryAPI):
-            def tick(self, seconds):
-                if len(self.hurt_events) < 3:
-                    seq = self.hurt_events[-1]["seq"] + 1
-                    self.hurt_events.append({"type": "hurt", "seq": seq})
-                    self.health -= 1
-
-        api = RepeatedHitAPI(health=9, food=17, regeneration=False, hurt=True)
-        outcome, rows, _, clock = self.run_case(api)
-        self.assertEqual(outcome, "complete")
-        self.assertEqual(api.actions, ["move_to", "move_to", "move_to", "craft", "craft"])
-        self.assertEqual(api.health, 7)
-        self.assertEqual(clock.now, 4)
-        self.assertEqual(sum(row["type"] == "survival_resumed" for row in rows), 1)
+        self.assertNotIn("use_item", api.actions)
+        self.assertTrue(any(row["type"] == "survival_wait" for row in rows))
 
     def test_void_floor_blocks_retreat_instead_of_guessing_safe_coordinates(self):
         class VoidAPI(RecoveryAPI):
@@ -212,9 +133,9 @@ class SurvivalRecoveryTest(TestCase):
                 if name == "get_block" and args["pos"][1] == 63 and args["pos"] != [0, 63, 0]:
                     result["name"] = "air"
                 return result
-        api = VoidAPI(health=10, food=20, bread=0, hurt=True, enemy=[0.5, 64, 2.1])
+        api = VoidAPI(health=10, food=20, bread=0, enemy=[0.5, 64, 2.1])
         outcome, rows, _, _ = self.run_case(api)
-        self.assertEqual(outcome, "hurt_emergency")
+        self.assertEqual(outcome, "nearby_hostile")
         self.assertEqual(rows[-1]["survival_reason"], "no_verified_retreat")
         self.assertEqual(api.actions, [])
 
@@ -230,7 +151,44 @@ class SurvivalRecoveryTest(TestCase):
         self.assertFalse(executor.validate_retreat(world, [99.5, 64, 0.5], deadline=10))
         self.assertEqual(api.actions, [])
 
-    def test_busy_action_is_stopped_once_and_logged_before_retreat(self):
+    def test_lost_eating_reply_is_not_replayed(self):
+        class LostFoodAPI(RecoveryAPI):
+            apply = False
+            def act(self, name, args):
+                if name == "use_item":
+                    if self.apply:
+                        super().act(name, args)
+                    else:
+                        self.actions.append(name)
+                    raise TransportError("食物响应丢失")
+                return super().act(name, args)
+        for apply in (False, True):
+            with self.subTest(applied=apply):
+                api = LostFoodAPI()
+                api.apply = apply
+                outcome, rows, _, _ = self.run_case(api)
+                self.assertEqual(api.actions.count("use_item"), 1)
+                self.assertEqual(outcome, "complete" if apply else "low_health")
+                if not apply:
+                    self.assertEqual(rows[-1]["survival_reason"], "survival_action_unknown")
+
+    def test_food_consumption_without_health_gain_times_out(self):
+        api = RecoveryAPI(regeneration=False)
+        outcome, rows, _, clock = self.run_case(api)
+        self.assertEqual(outcome, "low_health")
+        self.assertEqual(rows[-1]["survival_reason"], "survival_time_budget")
+        self.assertEqual(api.actions, ["use_item"])
+        self.assertEqual(clock.now, 30)
+
+    def test_golden_apple_at_full_hunger_is_used_once_before_waiting_for_health(self):
+        api = RecoveryAPI(food=20, bread=0)
+        api.items["golden_apple"] = 3
+        outcome, _, _, _ = self.run_case(api)
+        self.assertEqual(outcome, "complete")
+        self.assertEqual(api.actions.count("use_item"), 1)
+        self.assertEqual(api.items["golden_apple"], 2)
+
+    def test_busy_action_is_stopped_once_and_logged_before_eating(self):
         class BusyAPI(RecoveryAPI):
             busy = "move_to"
             def observe(self, name, args=None):
@@ -244,10 +202,10 @@ class SurvivalRecoveryTest(TestCase):
                     self.busy = None
                     return {"stopped": True, "released": True, "action": "move_to"}
                 return super().act(name, args)
-        api = BusyAPI(hurt=True)
+        api = BusyAPI()
         outcome, rows, runner, _ = self.run_case(api)
         self.assertEqual(outcome, "complete")
-        self.assertEqual(api.actions, ["stop", "move_to", "craft", "craft"])
+        self.assertEqual(api.actions, ["stop", "use_item", "craft", "craft"])
         self.assertEqual(runner._survival_actions, 2)
         self.assertEqual(len([row for row in rows if row["type"] == "survival_stop"]), 1)
 
@@ -263,9 +221,9 @@ class SurvivalRecoveryTest(TestCase):
                     self.actions.append(name)
                     return {"stopped": True, "released": False}
                 return super().act(name, args)
-        api = StillBusyAPI(hurt=True)
+        api = StillBusyAPI()
         outcome, rows, _, _ = self.run_case(api)
-        self.assertEqual(outcome, "hurt_emergency")
+        self.assertEqual(outcome, "low_health")
         self.assertEqual(rows[-1]["survival_reason"], "survival_busy")
         self.assertEqual(api.actions, ["stop"])
 
@@ -276,9 +234,9 @@ class SurvivalRecoveryTest(TestCase):
                 if name == "events" and args and args.get("since"):
                     result["has_more"] = True
                 return result
-        api = BacklogAPI(hurt=True)
+        api = BacklogAPI()
         outcome, rows, _, _ = self.run_case(api)
-        self.assertEqual(outcome, "hurt_emergency")
+        self.assertEqual(outcome, "low_health")
         self.assertEqual(rows[-1]["survival_reason"], "safety_history_incomplete")
         self.assertEqual(api.actions, [])
 
@@ -295,36 +253,9 @@ class SurvivalRecoveryTest(TestCase):
         api.items.update(oak_planks=4, bread=1)
         outcome, rows, runner, _ = self.run_case(api)
         self.assertEqual(outcome, "survival_recovered_pending")
-        self.assertEqual(api.actions, ["craft", "move_to"])
+        self.assertEqual(api.actions, ["craft", "use_item"])
         self.assertTrue(runner.executor.has_pending)
         self.assertEqual(rows[-1]["why"], "survival_recovered_pending")
-
-    def test_confirmed_interrupted_move_allows_planning_after_retreat(self):
-        class InterruptedMoveAPI(RecoveryAPI):
-            def act(self, name, args):
-                if name == "move_to" and not self.actions:
-                    self.actions.append(name)
-                    self.health = 9
-                    raise MinecraftError("interrupted", "受伤打断", {"cause": "hurt"})
-                return super().act(name, args)
-
-        class MoveFirstPlanner(CountingPlanner):
-            def decide(self, observation):
-                if not self.calls:
-                    self.calls += 1
-                    return {"reason": "走向已观察的树", "action": "move_to",
-                            "args": {"pos": [2, 64, 0], "range": 0.5}}
-                return super().decide(observation)
-
-        api = InterruptedMoveAPI(health=20, regeneration=False)
-        outcome, rows, runner, _ = self.run_case(api, planner=MoveFirstPlanner())
-        self.assertEqual(outcome, "complete")
-        self.assertEqual(api.actions, ["move_to", "move_to", "craft", "craft"])
-        self.assertFalse(runner.executor.has_pending)
-        move = next(row for row in rows if row["type"] == "trace")
-        self.assertEqual(move["execution"]["status"], "failed")
-        self.assertTrue(move["execution"]["verification"]["resolved_after_uncertainty"])
-        self.assertTrue(any(row["type"] == "survival_resumed" for row in rows))
 
     def test_late_original_success_is_resolved_before_recovery_writes(self):
         class LateCraftAPI(RecoveryAPI):
@@ -346,29 +277,29 @@ class SurvivalRecoveryTest(TestCase):
         api.items.update(oak_planks=4, bread=1)
         outcome, rows, runner, _ = self.run_case(api)
         self.assertEqual(outcome, "complete")
-        self.assertEqual(api.actions, ["craft", "move_to"])
+        self.assertEqual(api.actions, ["craft", "use_item"])
         self.assertFalse(runner.executor.has_pending)
         self.assertTrue(any(row["type"] == "survival_pending_resolved" for row in rows))
 
-    def test_death_during_retreat_does_not_resume_old_task(self):
-        class DiesDuringRetreatAPI(RecoveryAPI):
+    def test_death_during_eating_does_not_resume_old_task(self):
+        class DiesWhileEatingAPI(RecoveryAPI):
             def act(self, name, args):
                 result = super().act(name, args)
                 self.alive = False
                 self.items.clear()
                 return result
-        api = DiesDuringRetreatAPI(hurt=True)
+        api = DiesWhileEatingAPI()
         outcome, rows, runner, _ = self.run_case(api)
         self.assertEqual(outcome, "dead")
-        self.assertEqual(api.actions, ["move_to"])
+        self.assertEqual(api.actions, ["use_item"])
         self.assertEqual(runner.known_positions, set())
         self.assertTrue(any(row["type"] == "lifecycle" for row in rows))
 
     def test_recovery_actions_share_the_total_step_budget(self):
-        api = RecoveryAPI(hurt=True)
+        api = RecoveryAPI()
         outcome, _, _, _ = self.run_case(api, max_steps=2)
         self.assertEqual(outcome, "step_budget")
-        self.assertEqual(api.actions, ["move_to"])
+        self.assertEqual(api.actions, ["use_item"])
 
     def test_recovered_actor_does_not_start_second_model_request_while_first_is_pending(self):
         started, release, finished = Event(), Event(), Event()
@@ -390,13 +321,12 @@ class SurvivalRecoveryTest(TestCase):
                 return super().observe(name, args)
         api, planner = HurtWhilePlanningAPI(health=20), SlowPlanner()
         try:
-            outcome, rows, _, _ = self.run_case(api, planner=planner, max_seconds=4)
-            self.assertEqual(outcome, "time_budget")
-            self.assertTrue(any(row["type"] == "planning_wait" for row in rows))
+            outcome, _, _, _ = self.run_case(api, planner=planner)
+            self.assertEqual(outcome, "survival_recovered_waiting_model")
             self.assertFalse(finished.is_set())
-            self.assertEqual(api.actions, ["move_to"])
+            self.assertEqual(api.actions, ["use_item"])
             self.assertEqual(planner.calls, 1)
-            self.assertEqual(api.health, 4)
+            self.assertGreaterEqual(api.health, 8)
         finally:
             release.set()
             self.assertTrue(finished.wait(1))

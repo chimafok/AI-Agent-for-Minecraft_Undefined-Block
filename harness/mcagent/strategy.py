@@ -1916,8 +1916,11 @@ def current_stage(world, goal_item=None):
             return "wood"
         # Tools first: nothing else can be mined bare-handed.
         if not any(counts.get(tool) for tool in
-                   ("stone_pickaxe", "iron_pickaxe", "diamond_pickaxe")):
-            return "tools"
+                   ("wooden_pickaxe", "stone_pickaxe", "iron_pickaxe", "diamond_pickaxe")):
+            return "tools"   # no pickaxe at all: stone cannot be mined
+        if (not any(counts.get(tool) for tool in
+                    ("stone_pickaxe", "iron_pickaxe", "diamond_pickaxe"))):
+            return "tools"   # upgrade to stone next
         if tool_material(counts) == "iron" and not counts.get("iron_pickaxe"):
             return "tools"
         # Then supplies, so the mine trip is not interrupted for wood.
@@ -1963,6 +1966,9 @@ def stage_decision(world, stage, goal_item=None):
     if stage == "tools":
         material = tool_material(counts)
         want = _GEAR_TARGETS.get(material, ("stone_pickaxe",))[0]
+        # Can't skip the wooden tier: stone needs a wooden pickaxe first.
+        if not counts.get("wooden_pickaxe") and material != "wooden":
+            want = "wooden_pickaxe"
         if not counts.get(want):
             craft = ready_craft({"craft": [{"abstract": want, "item": want,
                                             "count": 1, "kind": "craft"}]},

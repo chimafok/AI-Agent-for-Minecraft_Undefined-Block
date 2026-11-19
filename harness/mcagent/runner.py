@@ -41,6 +41,8 @@ from .skills.survival import FOODS, SurvivalRecovery
 
 DEFAULT_GOAL = "从空背包开始，通过采集木头，合成并获得 crafting_table；保持存活。"
 DEFAULT_LOG_FILE = Path(__file__).resolve().parents[2] / "test" / "trajectory.jsonl"
+# Outcomes that mean the session is over rather than paused.
+SESSION_END_OUTCOMES = {"complete", "time_budget", "step_budget", "emergency_stop"}
 OBSERVE_RADIUS = 48
 OBSERVE_BLOCK_LIMIT = 80
 # Craft/window requests on the live server routinely take several seconds and

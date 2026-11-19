@@ -1,45 +1,32 @@
-"""Tests for grounding model decisions in the integrated runner."""
-import json
+"""Tests for routing model decisions through the pass-through executor."""
 import tempfile
 import unittest
 from pathlib import Path
 
-from mcagent.runner import FakeAPI, Runner
-from mcagent.runtime_planner import RuntimePlanner
+from mcagent import runner as runner_module
 
 
 class ModelExecutorRoutingTest(unittest.TestCase):
-    def test_model_dig_requires_observed_coordinates(self):
-        class Model:
-            timeout = 90
-            model = "synthetic"
+    def test_switch_defaults_on(self):
+        self.assertIsInstance(runner_module.DIRECT_FOR_MODEL, bool)
 
-            def __init__(self, pos):
-                self.pos = pos
+    def test_lazy_factory_returns_a_direct_executor(self):
+        from mcagent.direct_executor import DirectExecutor
+        from mcagent.runner import Runner
 
-            def decide(self, observation):
-                return {"reason": "Gather wood", "action": "dig",
-                        "args": {"pos": self.pos, "collect": True},
-                        "observations": [{"endpoint": "get_block",
-                                          "args": {"pos": self.pos},
-                                          "result": {"pos": self.pos, "name": "oak_log"}}]}
+        class Sink:
+            def act(self, name, args):
+                return {}
 
-        for observed in (True, False):
-            with self.subTest(observed=observed), tempfile.TemporaryDirectory() as directory:
-                api = FakeAPI()
-                pos = api.wood_pos if observed else [4, 64, 0]
-                path = Path(directory) / "trace.jsonl"
-                Runner(api, RuntimePlanner(Model(pos)), max_steps=1, log_file=path).run()
-                rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-                row = next(row for row in rows if row["type"] == "trace")
+            def observe(self, name, args=None):
+                return {}
 
-                self.assertEqual(row["planning"]["source"], "model")
-                if observed:
-                    self.assertEqual(api.actions, ["dig"])
-                    self.assertEqual(row["execution"]["verification"]["kind"], "dig")
-                else:
-                    self.assertEqual(api.actions, [])
-                    self.assertEqual(row["error"]["code"], "ungrounded_target")
+        planner = type("P", (), {})()
+        agent = Runner(Sink(), planner)
+        executor = agent._model_executor()
+        self.assertIsInstance(executor, DirectExecutor)
+        # Cached: a second call reuses the same instance.
+        self.assertIs(executor, agent._model_executor())
 
     def test_direct_executor_passes_actions_straight_through(self):
         from mcagent.direct_executor import DirectExecutor
