@@ -1123,6 +1123,17 @@ def pick_candidate(world, names, max_risk=2, avoid_mobs=True):
     return fallback
 
 
+# Only stack when the target is far horizontally; nearby vertical targets are
+# reached by walking and digging instead.
+STACK_MIN_GAP = 6
+
+
+def _horizontal_gap(a, b):
+    if not (isinstance(a, list) and isinstance(b, list)):
+        return 0
+    return math.hypot(a[0] - b[0], a[2] - b[2])
+
+
 def stair_up_decision(world, goal_pos):
     """Dig a one-block step toward a target above us.
 
@@ -1246,13 +1257,23 @@ def gather_decision(world, target):
         if "pos" not in args and all(k in args for k in ("x", "y", "z")):
             args["pos"] = [args.pop("x"), args.pop("y"), args.pop("z")]
         if "pos" in args or all(k in args for k in ("x", "z")):
+            # If we are already close enough to dig, dig: repeatedly walking to
+            # a spot we stand beside is a livelock.
+            home_now = _pos(world)
+            target_pos = target.get("pos") or []
+            if (home_now is not None and isinstance(target_pos, list)
+                    and len(target_pos) == 3 and dig):
+                gap_now = _distance(home_now, target_pos)
+                if isinstance(gap_now, (int, float)) and gap_now <= DIG_REACH:
+                    return {"reason": f"dig nearby {name} at {target_pos}",
+                            "action": "dig", "args": dict(dig)}
             # The climb check uses the BLOCK's real height, not the move
             # target's y: the walk target sits at the bot's own level, so
             # comparing against it would never notice a canopy seven blocks up.
             block_pos = target.get("pos") or []
             home = _pos(world)
             if (home is not None and isinstance(block_pos, list) and len(block_pos) == 3
-                    and block_pos[1] > home[1] + 1):
+                    and block_pos[1] > home[1] + 1 and path_failed(world)):
                 stair = stair_up_decision(world, block_pos)
                 if stair is not None:
                     return stair
@@ -1632,11 +1653,12 @@ def completed_stations(world):
     """
     counts = _counts(world)
     done = set()
-    if any(counts.get(tool) for tool in ("stone_pickaxe", "iron_pickaxe",
-                                          "diamond_pickaxe")):
-        done |= {"crafting_table", "wooden_pickaxe"}
-    elif counts.get("wooden_pickaxe"):
-        done.add("crafting_table")
+    # Tools imply the *capability*, not the station: a pickaxe survived a
+    # cleared inventory while the table it was made on was gone.  Only an
+    # observed station counts as built; otherwise the plan keeps trying to
+    # craft at a table that is not there.
+    if counts.get("stone_pickaxe"):
+        done.add("wooden_pickaxe")
     if station_available(world, "crafting_table", max_distance=64):
         done.add("crafting_table")
     if station_available(world, "furnace", max_distance=64):
@@ -2019,24 +2041,31 @@ def decide(world, *, goal=None, goal_item=None):
     # refuses.  The response is the same -- dig toward where we were going.
     if path_failed(world):
         if not is_trapped(world):
-            # A single failed move is not a trap: give the pathfinder another
-            # go after a fresh observation.
-            return {"reason": "path failed once; re-observe and retry",
-                    "action": "wait", "args": {"seconds": 1}}
+            # A failed move means the straight line is blocked.  Do not idle:
+            # fall through so the task layer can stack up or dig toward the
+            # target instead of retrying the same path.
+            world = dict(world)
+            world["_path_blocked"] = True
         goal = last_move_target(world) or _pos(world)
         tunnel = approach_dig(world, goal)
         if tunnel is not None:
             tunnel["reason"] = "[trapped] " + tunnel["reason"]
             return tunnel
-        if path_ahead_open(world, goal):
-            return {"reason": "trapped but the way ahead is open; re-observe",
-                    "action": "wait", "args": {"seconds": 1}}
+        # Never idle here: if we cannot walk to the goal, break toward it or
+        # pick a different heading.  Waiting just burns the budget in place.
         escape = unstick_decision(world)
         if escape is not None:
             escape["reason"] = "[trapped] " + escape["reason"]
             return escape
-        return {"reason": "trapped but nothing safe to break; re-observe",
-                "action": "wait", "args": {"seconds": 1}}
+        wander = wander_decision(world)
+        if wander is not None:
+            wander["reason"] = "[trapped] " + wander["reason"]
+            return wander
+        return {"reason": "trapped: turn and move elsewhere",
+                "action": "move_to",
+                "args": {"pos": [int(v + (3 if i == 0 else 2)) for i, v in
+                                 enumerate(_pos(world) or [0, 64, 0])],
+                         "range": 1}}
 
     # A station behind us is worth more in the bag than in the ground: rebuild
     # cost is small, but walking back from a new mine is not.  Trigger when the
@@ -2169,10 +2198,13 @@ def _decide_for(world, objective):
         wanted = set()
         for abstract, names in GATHER_BLOCKS.items():
             wanted.update(names)
+        # Stacking is for targets that are both high AND far.  A tree two
+        # blocks to the side is a two-step walk plus a dig, not a tower.
         above = [c for c in _candidates(world)
                  if c.get("name") in wanted
                  and isinstance(c.get("pos"), list)
-                 and c["pos"][1] > home[1] + 2]
+                 and c["pos"][1] > home[1] + 2
+                 and _horizontal_gap(home, c["pos"]) > STACK_MIN_GAP] if path_failed(world) else []
         if above:
             stackable = sum(amount for name, amount in counts.items()
                             if name in ("cobblestone", "cobbled_deepslate", "dirt")
