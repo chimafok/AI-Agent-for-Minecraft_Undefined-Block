@@ -1289,9 +1289,7 @@ def gather_decision(world, target):
                 must_climb = vertical > 1 and (horizontal <= 3.5 or path_failed(world))
                 if must_climb:
                     bag = _counts(world)
-                    stackable = sum(amount for mat, amount in bag.items()
-                                    if mat in ("cobblestone", "cobbled_deepslate", "dirt")
-                                    or mat.endswith("_planks"))
+                    stackable = _placeable_blocks(bag)
                     if stackable >= 2:
                         return {"reason": f"stack up toward {block_pos}",
                                 "action": "pillar",
@@ -1369,14 +1367,43 @@ def counts_of(world):
     return ((world or {}).get("inventory") or {}).get("counts") or {}
 
 
+# Anything placeable will do as a step: dirt is as good as cobble, and burning
+# a log is cheaper than walking back to the mine for stone.
+_STACK_PRIORITY = ("dirt", "gravel", "sand", "cobblestone", "cobbled_deepslate",
+                   "andesite", "diorite", "granite", "netherrack")
+_STACK_NEVER = {"oak_sapling", "birch_sapling", "spruce_sapling", "wheat_seeds"}
+
+
+def _placeable_blocks(counts):
+    """Count blocks that can be placed, excluding tools, food and seeds."""
+    total = 0
+    for name, amount in counts.items():
+        if amount <= 0:
+            continue
+        if name in _STACK_NEVER:
+            continue
+        if name.endswith(("_pickaxe", "_axe", "_shovel", "_sword", "_hoe")):
+            continue
+        if name in {"stick", "coal", "charcoal", "raw_iron", "raw_gold"}:
+            continue
+        if name in _STACK_PRIORITY or name.endswith(("_planks", "_log", "_wood")):
+            total += amount
+        elif name in {"cobblestone", "cobbled_deepslate", "dirt", "gravel", "sand"}:
+            total += amount
+    return total
+
+
 def _stack_material(counts):
-    for name in ("cobblestone", "cobbled_deepslate", "dirt"):
+    for name in _STACK_PRIORITY:
         if counts.get(name, 0) > 0:
             return name
     for name, amount in counts.items():
-        if name.endswith("_planks") and amount > 0:
+        if amount > 0 and name.endswith(("_planks", "_log", "_wood")) and name not in _STACK_NEVER:
             return name
-    return "cobblestone"
+    for name, amount in counts.items():
+        if amount > 0 and name not in _STACK_NEVER and name not in {"stick", "coal", "charcoal"}:
+            return name
+    return "dirt"
 
 
 def _pillar_ok(world):
@@ -2290,9 +2317,7 @@ def _decide_for(world, objective):
                  and c["pos"][1] > home[1] + 2
                  and _horizontal_gap(home, c["pos"]) > STACK_MIN_GAP] if path_failed(world) else []
         if above:
-            stackable = sum(amount for name, amount in counts.items()
-                            if name in ("cobblestone", "cobbled_deepslate", "dirt")
-                            or name.endswith("_planks"))
+            stackable = _placeable_blocks(counts)
             if stackable >= 2:
                 return {"reason": f"stack up toward {above[0]['pos']}",
                         "action": "pillar",

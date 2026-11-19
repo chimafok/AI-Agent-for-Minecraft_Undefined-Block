@@ -25,7 +25,8 @@ def _free_targets():
     """Allow targets that were not observed (member B override)."""
     return os.environ.get("MC_AGENT_FREE_TARGETS", "0") == "1"
 
-_SUPPORTED = {"dig", "craft", "move_to", "place", "equip", "use_item", "window/view", "pillar"}
+_SUPPORTED = {"dig", "craft", "move_to", "place", "equip", "use_item",
+              "window/view", "window/act", "pillar"}
 _ADMIN = {"chat", "connect", "disconnect", "stop"}
 # `evidence` is a local grounding proof (a get_block result the planner
 # attached).  It never goes over the wire -- it is stripped just before the
@@ -39,6 +40,7 @@ _ARGUMENTS = {
     "use_item": {"item"},
     "pillar": {"item"},
     "window/view": {"target"},
+    "window/act": {"target", "ops"},
     "wait": {"seconds"},
 }
 
@@ -482,6 +484,16 @@ class Executor:
                     for entry in self._targets(world) if entry["kind"] == "block")):
                 raise MinecraftError("ungrounded_target", "放置坐标需要相邻的已观察支撑方块")
             spec = {"kind": "block_placed", "item": item, "pos": pos}
+        elif name == "window/act":
+            # Smelting: put input and fuel, take the output.  Verification is
+            # the inventory delta, which is the honest signal here.
+            ops = args.get("ops")
+            if not isinstance(ops, list) or not ops:
+                raise ValueError("window/act 需要有效的窗口操作")
+            if any(not isinstance(op, dict) or op.get("op") not in ("put", "take", "select", "text")
+                   for op in ops):
+                raise ValueError("window/act 操作不合法")
+            spec = {"kind": "window_ops", "ops": ops}
         elif name in {"use_item", "equip"}:
             spec = prepare_item_action(name, args, inventory)
         else:
@@ -520,6 +532,20 @@ class Executor:
                 return False
             block = self._observe(world, "get_block", {"pos": list(pos)})
             return block.get("name") == spec["item"] and after.get(spec["item"], 0) < before.get(spec["item"], 0)
+        if spec["kind"] == "window_ops":
+            # Smelting takes a while; success is the output appearing in the
+            # bag, not the window call returning.
+            for op in spec.get("ops") or []:
+                if op.get("op") != "take" or not op.get("item"):
+                    continue
+                item = op["item"]
+                if after.get(item, 0) > before.get(item, 0):
+                    return True
+                if item.endswith("_ingot"):
+                    # raw input consumed and output pending still counts as
+                    # progress; the furnace window reports the rest.
+                    pass
+            return False
         if spec["kind"] == "food_consumed":
             return after.get(spec["item"], 0) < before.get(spec["item"], 0)
         if spec["kind"] == "equipped":
