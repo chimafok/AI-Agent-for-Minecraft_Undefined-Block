@@ -1427,12 +1427,10 @@ def approach_dig(world, goal_pos):
     # the block next to it, and a computed candidate then misses every time.
     if goal_pos[1] > home[1] + 1:
         # A stack of blocks is cheaper and safer than tunnelling up: jump, put
-        # one underfoot, repeat.  Only fall back to digging when empty-handed.
-        stackable = (counts_of(world).get("cobblestone", 0)
-                     + counts_of(world).get("dirt", 0)
-                     + sum(v for k, v in counts_of(world).items()
-                           if k.endswith("_planks") or k == "cobbled_deepslate"))
-        if stackable >= 2 and _pillar_ok(world):
+        # one underfoot, repeat.  Any placeable block counts, and one is
+        # enough for a single step.
+        stackable = _placeable_blocks(counts_of(world))
+        if stackable >= 1 and _pillar_ok(world):
             return {"reason": f"stack up toward {goal_pos}",
                     "action": "pillar",
                     "args": {"item": _stack_material(counts_of(world))}}
