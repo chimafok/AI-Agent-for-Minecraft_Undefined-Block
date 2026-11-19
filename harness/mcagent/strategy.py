@@ -501,9 +501,10 @@ def food_decision(world):
                     "action": "move_to", "args": {"pos": [round(v) for v in pos],
                                                   "range": 2}}
 
-    return {"reason": "critical health: no food in sight, search for crops or animals",
-            "action": "find_blocks", "args": {"types": list(FOOD_BLOCKS),
-                                              "radius": SEARCH_RADIUS, "limit": 8}}
+    # No food in sight.  Searching forever starves the bot on its feet; hand the
+    # decision back to the caller: keep working when it is safe, move away when
+    # a mob is near.
+    return None
 
 
 def shelter_material(counts):
