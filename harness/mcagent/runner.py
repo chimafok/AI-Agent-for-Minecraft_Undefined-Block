@@ -442,7 +442,33 @@ class Runner:
         finally:
             self._running = False
 
+    def _write_exit_report(self, why, cause):
+        """Readable summary of why the session ended (also for the monitor)."""
+        try:
+            import json as _json
+            import pathlib
+            status = (self.world or {}).get("status") or {}
+            counts = (self.world or {}).get("inventory", {}).get("counts") or {}
+            lines = [
+                f"why: {why}",
+                f"cause: {cause}",
+                f"last_stop_error: {self._last_stop_error}",
+                f"step: {self._next_step}",
+                f"health: {status.get('health')} food: {status.get('food')}",
+                f"pos: {status.get('pos')}",
+                f"inventory: {_json.dumps(counts, ensure_ascii=False)[:400]}",
+            ]
+            for row in list(self.recent or [])[-3:]:
+                lines.append("recent: " + _json.dumps(row, ensure_ascii=False,
+                                                       default=str)[:300])
+            path = pathlib.Path("test") / "exit_report.txt"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("\n".join(lines), encoding="utf-8")
+        except Exception:
+            pass
+
     def _end_session(self, why, cause):
+        self._write_exit_report(why, cause)
         self.record({"type": "stop", "scope": "session", "why": why, "cause": cause,
                      "pending_action": self.executor.has_pending})
         return why
