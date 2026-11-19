@@ -700,6 +700,31 @@ def chat_decision(world):
 TORCH_LIGHT_RADIUS = 8
 
 
+def seal_shaft_decision(world):
+    """Cap the shaft above the bot while mining underground.
+
+    A vertical shaft is a mob elevator: anything on the surface walks to the
+    hole and drops onto the miner.  With a spare block and an open column above,
+    place a cap one cell over the head.
+    """
+    home = _pos(world)
+    if home is None or home[1] > 56:
+        return None
+    above = _block_at(world, [float(home[0]), float(home[1] + 1), float(home[2])])
+    if above is not None and above.get("name") not in AIR_BLOCKS:
+        return None            # head is already covered
+    over = _block_at(world, [float(home[0]), float(home[1] + 2), float(home[2])])
+    if over is None or over.get("name") not in AIR_BLOCKS:
+        return None            # nothing open to seal
+    material = _stack_material(_counts(world))
+    if material is None:
+        return None
+    return {"reason": "seal the shaft above so mobs cannot drop in",
+            "action": "place",
+            "args": {"item": material,
+                     "pos": [int(home[0]), int(home[1] + 1), int(home[2])]}}
+
+
 def torch_decision(world):
     """Place a torch when mining somewhere dark.
 
@@ -2562,6 +2587,9 @@ def decide(world, *, goal=None, goal_item=None):
 
     # Keep the mine lit: a torch in reach is worth more than three more metres
     # of tunnel, because unlit corridors spawn mobs behind us.
+    seal = seal_shaft_decision(world)
+    if seal is not None:
+        return seal
     torch = torch_decision(world)
     if torch is not None:
         return torch
