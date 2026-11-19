@@ -88,13 +88,15 @@ def configure_output():
 _PREFETCH_ENABLED = os.environ.get("MC_AGENT_PREFETCH", "1").strip() in {"1", "true", "yes"}
 
 
-def _planner_world(world):
+def _planner_world(world, goal_item=None):
     """Copy of the world for the planner, with the evidence ledger renamed."""
     snapshot = deepcopy({key: value for key, value in world.items()
                          if key != "observations"})
     ledger = world.get("observations") or {}
     if ledger:
         snapshot["ledger"] = deepcopy(ledger)
+    if goal_item:
+        snapshot["goal_item"] = goal_item
     return snapshot
 
 
@@ -321,7 +323,7 @@ class Runner:
             # The strategy needs the raw ledger to ground its own candidates,
             # but member A's contract says the planner snapshot has no
             # "observations" key -- so carry it under another name inside world.
-            "world": _planner_world(world),
+            "world": _planner_world(world, self.goal_item),
             "recent": self.recent[-20:], "known_positions": [list(p) for p in sorted(self.known_positions)[-30:]],
         }
 
@@ -767,7 +769,7 @@ class Runner:
         if self._prefetch is not None:
             return
         try:
-            snapshot = _planner_world(self.world or {})
+            snapshot = _planner_world(self.world or {}, self.goal_item)
         except (TypeError, ValueError):
             return
         try:

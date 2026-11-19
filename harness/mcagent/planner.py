@@ -137,12 +137,50 @@ def decode_decision(text):
     return out
 
 
+_GOAL_CHAINS = {
+    "diamond": (("钻镐", "diamond_pickaxe"), ("铁镐", "iron_pickaxe"),
+                ("铁锭", "iron_ingot"), ("熔炉", "furnace"),
+                ("石镐", "stone_pickaxe"), ("木镐", "wooden_pickaxe")),
+    "diamond_pickaxe": (("钻镐", "diamond_pickaxe"), ("铁镐", "iron_pickaxe"),
+                        ("铁锭", "iron_ingot"), ("石镐", "stone_pickaxe"),
+                        ("木镐", "wooden_pickaxe")),
+    "iron_ingot": (("铁锭", "iron_ingot"), ("熔炉", "furnace"),
+                   ("石镐", "stone_pickaxe"), ("木镐", "wooden_pickaxe")),
+}
+
+
+def _goal_item_of(observation):
+    world = (observation or {}).get("world") or {}
+    return world.get("goal_item") or (observation or {}).get("goal_item")
+
+
+def _goal_chain(counts, goal_item):
+    """Human-readable 'closest missing step' toward the goal item."""
+    chain = _GOAL_CHAINS.get(goal_item)
+    if not chain:
+        return ""
+    missing = [label for label, name in chain if not counts.get(name)]
+    if not missing:
+        return f"已具备通向 {goal_item} 的全部前置"
+    return " → ".join(reversed(missing[:4])) + f" → {goal_item}"
+
+
 def strategy_hint(observation):
     """Compact, human-readable strategy block appended to the model input."""
     world = (observation or {}).get("world") or {}
     counts = (world.get("inventory") or {}).get("counts") or {}
     info = strategy.describe(world)
     lines = ["# 本轮策略提示（本地确定性计算，非模型推测）"]
+    goal = str((observation or {}).get("goal") or "").split("。")[0][:120]
+    if goal:
+        lines.append(f"- 当前目标：{goal}")
+    # What the goal chain still needs, so the model works toward the objective
+    # instead of whatever milestone the generic planner suggests.
+    goal_item = (observation or {}).get("goal_item") or _goal_item_of(observation)
+    if goal_item:
+        chain = _goal_chain(counts, goal_item)
+        if chain:
+            lines.append(f"- 目标缺口：{chain}")
     lines.append(f"- 危险等级：{info['danger']}（0 安全，2 应停止任务，3 立即脱离）")
     if info.get("threats"):
         lines.append("- 附近敌对目标（按距离）：")
