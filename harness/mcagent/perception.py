@@ -230,15 +230,15 @@ def observe_world(client, *, since=0, block_types=None, radius=24, limit=20,
             result = client.observe(endpoint, args or None)
             if not isinstance(result, dict):
                 raise TransportError(f'{endpoint}: result is not an object')
-            return endpoint, args, result, None
+            return endpoint, args, result, utc_now(), None
         except (MinecraftError, TransportError) as exc:
-            return endpoint, args, None, exc
+            return endpoint, args, None, None, exc
 
     # The six endpoints are independent HTTP calls and the server handles them
     # concurrently: serial reads cost ~8s per step, parallel reads ~1.6s.
     with ThreadPoolExecutor(max_workers=max(2, len(queries))) as pool:
         fetched = list(pool.map(fetch, queries))
-    for endpoint, args, result, exc in fetched:
+    for endpoint, args, result, stamp, exc in fetched:
         if exc is not None:
             if endpoint in {'status', 'inventory'}:
                 raise exc
@@ -247,7 +247,7 @@ def observe_world(client, *, since=0, block_types=None, radius=24, limit=20,
                                 'details': deepcopy(getattr(exc, 'details', {}))}
             continue
         responses[endpoint] = result
-        evidence.append((endpoint, args, deepcopy(result), utc_now(), None))
+        evidence.append((endpoint, args, deepcopy(result), stamp, None))
     world = normalize_world(responses, since=since)
     world.update(observations={}, blocks=[], entities=[], errors=errors)
     for endpoint, args, result, stamp, request in evidence:

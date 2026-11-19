@@ -415,7 +415,7 @@ SMELTING = {
 }
 
 
-def plan_for_advancement(advancement_id, counts=None, plans=None):
+def plan_for_advancement(advancement_id, counts=None, plans=None, *, stations_placed=None):
     """Material plan for one advancement, or None when it is out of reach.
 
     Returns ``{"goal": adv_id, "ready": True}`` when the requirement is already
@@ -433,28 +433,7 @@ def plan_for_advancement(advancement_id, counts=None, plans=None):
                 "craft": [], "gather": {}, "stations": [], "blocked": []}
     # Plan the first outstanding requirement; the rest follow in later rounds.
     item, need = missing[0]
-    if item in SMELTING:
-        recipe = SMELTING[item]
-        plan = {"goal": advancement_id, "craft": [], "gather": {}, "stations": [],
-                "blocked": [], "smelt": item}
-        for ingredient, amount in recipe["inputs"].items():
-            if ingredient == "fuel":
-                if count_of(counts, "coal") <= 0 and count_of(counts, "fuel") <= 0:
-                    plan["gather"]["coal"] = 1
-                    plan["blocked"].append("coal_ore")
-                continue
-            sub = plan_materials(ingredient, amount, counts)
-            plan["gather"].update(sub["gather"])
-            plan["craft"].extend(sub["craft"])
-            plan["blocked"].extend(sub["blocked"])
-        if spec.get("furnace"):
-            if count_of(counts, "furnace") <= 0:
-                sub = plan_materials("furnace", 1, counts)
-                plan["craft"].extend(sub["craft"])
-                plan["gather"].update(sub["gather"])
-                plan["blocked"].extend(sub["blocked"])
-        return plan
-    plan = plan_materials(item, need, counts)
+    plan = plan_materials(item, need, counts, stations_placed=stations_placed)
     plan["goal"] = advancement_id
     plan["requirement"] = item
     return plan

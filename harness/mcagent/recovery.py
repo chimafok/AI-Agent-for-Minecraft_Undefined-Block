@@ -43,8 +43,8 @@ class RecoveryPolicy:
         key = self.key(error, decision)
         self.attempts[key] += 1
         self.started.setdefault(key, now)
-        if code in {"dead", "death_detected", "respawn_detected", "hurt_emergency", "low_health",
-                    "nearby_hostile", "safety_history_incomplete", "invalid_token", "http_401", "http_403", "wrong_server"}:
+        if code in {"dead", "death_detected", "respawn_detected", "hurt_emergency", "safety_history_incomplete",
+                    "invalid_token", "http_401", "http_403", "wrong_server"}:
             return {"action": "stop", "reason": code, "delay": 0}
         if not retry_until_deadline and (self.attempts[key] >= self.max_attempts
                                          or now - self.started[key] >= self.max_seconds):

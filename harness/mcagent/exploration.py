@@ -73,7 +73,8 @@ def invalidate_target(world, target, reason='execution_failed'):
 
 
 def rank_targets(world, target_types=None, *, radius=64, limit=20,
-                 max_age_seconds=30, now=None, priorities=None, risk_weight=10):
+                 max_age_seconds=30, now=None, priorities=None, risk_weight=10,
+                 include_open_cells=False):
     """Score = 3D distance + risk_weight * observed danger - task priority.
 
     Danger uses fresh API-reported hostiles/lava/fire only. It is not a proof of
@@ -112,7 +113,9 @@ def rank_targets(world, target_types=None, *, radius=64, limit=20,
     candidates = []
     for kind, record in fresh:
         name, pos = record.get('name'), record['pos']
-        if not isinstance(name, str) or not name or name in {'air', 'cave_air', 'void_air'}:
+        if not isinstance(name, str) or not name or name == 'void_air':
+            continue
+        if name in {'air', 'cave_air'} and not include_open_cells:
             continue
         if wanted is not None and name not in wanted and record.get('type') not in wanted:
             continue
@@ -130,7 +133,8 @@ def rank_targets(world, target_types=None, *, radius=64, limit=20,
         else:
             target['move_to'] = ({'entity_id': record['id'], 'range': 2} if kind == 'entity'
                                  else {'x': pos[0], 'z': pos[2], 'range': 2})
-        if kind == 'block' and record.get('diggable') is not False and name not in {'lava', 'water', 'fire', 'soul_fire'}:
+        if (kind == 'block' and record.get('diggable') is not False
+                and name not in {'air', 'cave_air', 'lava', 'water', 'fire', 'soul_fire'}):
             target['dig'] = {'pos': deepcopy(pos), 'collect': True}
         candidates.append(target)
     candidates.sort(key=lambda t: (t['score'], t['distance'], t['name'], tuple(t['pos'])))

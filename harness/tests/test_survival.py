@@ -39,24 +39,29 @@ class SurvivalMonitorTest(TestCase):
         result = monitor.inspect(self.world([{"seq": 5, "type": "spawn"}]))
         self.assertEqual(result["code"], "respawn_detected")
 
-    def test_hurt_event_and_health_drop_independently_trigger_emergency(self):
+    def test_hurt_event_and_health_drop_trigger_emergency_at_ten_or_below(self):
         monitor = SurvivalMonitor()
-        result = monitor.inspect(self.world([{"seq": 2, "type": "hurt", "damage": 2.5}], health=17.5))
+        self.assertIsNone(monitor.inspect(self.world([{"seq": 2, "type": "hurt", "damage": 2.5}], health=17.5)))
+        result = monitor.inspect(self.world([{"seq": 3, "type": "hurt", "damage": 8.5}], health=9))
         self.assertEqual(result["code"], "hurt_emergency")
         monitor = SurvivalMonitor()
         monitor.inspect(self.world(health=20))
-        self.assertEqual(monitor.inspect(self.world(health=19))["code"], "hurt_emergency")
+        self.assertIsNone(monitor.inspect(self.world(health=10.01)))
+        self.assertEqual(monitor.inspect(self.world(health=9.99))["code"], "hurt_emergency")
+        at_threshold = SurvivalMonitor()
+        at_threshold.inspect(self.world(health=20))
+        self.assertEqual(at_threshold.inspect(self.world(health=10))["code"], "hurt_emergency")
 
     def test_regeneration_is_not_damage_and_emergency_does_not_auto_clear(self):
         monitor = SurvivalMonitor()
         self.assertIsNone(monitor.inspect(self.world(health=17)))
         self.assertIsNone(monitor.inspect(self.world(health=20)))
-        monitor.inspect(self.world(health=15))
+        monitor.inspect(self.world(health=9))
         self.assertEqual(monitor.inspect(self.world(health=20))["code"], "hurt_emergency")
 
     def test_partial_success_hurt_hint_is_an_emergency_without_visible_health_drop(self):
         monitor = SurvivalMonitor()
-        result = monitor.inspect(self.world(), interruption={"dug": "oak_log", "interrupted_by": "hurt"})
+        result = monitor.inspect(self.world(health=9), interruption={"dug": "oak_log", "interrupted_by": "hurt"})
         self.assertEqual(result["code"], "hurt_emergency")
 
     def test_explicit_dead_error_overrides_apparently_alive_snapshot(self):
@@ -64,28 +69,30 @@ class SurvivalMonitorTest(TestCase):
         self.assertEqual(result["code"], "dead")
         self.assertTrue(result["life_changed"])
 
-    def test_low_health_and_incomplete_event_history_fail_closed(self):
-        self.assertEqual(SurvivalMonitor().inspect(self.world(health=5.8))["code"], "low_health")
+    def test_stationary_low_health_allows_planning_but_event_backlog_blocks_it(self):
+        monitor = SurvivalMonitor()
+        self.assertIsNone(monitor.inspect(self.world(health=5.8)))
+        self.assertIsNone(monitor.inspect(self.world(health=5.8)))
         world = self.world()
         world["events"]["has_more"] = True
         self.assertEqual(SurvivalMonitor().inspect(world)["code"], "safety_history_incomplete")
 
-    def test_hostile_near_player_is_detected_even_when_target_is_far_from_hostile(self):
+    def test_nearby_hostile_guides_retreat_without_triggering_emergency(self):
         class ThreatAPI(FakeAPI):
             def observe(self, name, args=None):
                 if name == "get_entities":
                     return {"entities": [{"id": 8, "name": "zombie", "type": "hostile", "pos": [0, 64, 1.6]}]}
                 return super().observe(name, args)
         world = observe_world(ThreatAPI())
-        result = SurvivalMonitor().inspect(world)
-        self.assertEqual(result["code"], "nearby_hostile")
-        self.assertAlmostEqual(result["details"]["distance"], 1.6)
+        monitor = SurvivalMonitor()
+        self.assertIsNone(monitor.inspect(world))
+        self.assertEqual(monitor.retreat_hazards(world), [[0, 64, 1.6]])
         stale = deepcopy(world)
         for entity in stale["entities"]:
             identity = entity["source"]["observation_id"]
             entity["source"]["observed_at"] = "2000-01-01T00:00:00+00:00"
             stale["observations"][identity]["observed_at"] = entity["source"]["observed_at"]
-        self.assertIsNone(SurvivalMonitor().inspect(stale))
+        self.assertEqual(monitor.retreat_hazards(stale), [])
 
     def test_event_window_deduplicates_without_rewinding_cursor(self):
         result = normalize_event_window({"events": [{"seq": 3}, {"seq": 4}, {"seq": 4}], "last_seq": 4}, 3)

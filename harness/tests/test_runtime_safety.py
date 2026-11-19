@@ -111,7 +111,16 @@ class RuntimeSafetyTest(TestCase):
 
     def test_partial_success_keeps_inventory_evidence_but_stops_before_goal_completion(self):
         class HurtDigAPI(FakeAPI):
+            health = 20
+
+            def observe(self, name, args=None):
+                result = super().observe(name, args)
+                if name == "status":
+                    result["health"] = self.health
+                return result
+
             def act(self, name, args):
+                self.health = 9
                 return {**super().act(name, args), "interrupted_by": "hurt"}
         api = HurtDigAPI()
         planner = Planner("dig", {"pos": api.wood_pos, "collect": True})
@@ -127,6 +136,12 @@ class RuntimeSafetyTest(TestCase):
 
     def test_hurt_interruption_stops_after_first_verification_instead_of_repeating_checks(self):
         class HurtAPI(FakeAPI):
+            def observe(self, name, args=None):
+                result = super().observe(name, args)
+                if name == "status" and self.actions:
+                    result["health"] = 8.3
+                return result
+
             def act(self, name, args):
                 self.actions.append(name)
                 raise MinecraftError("interrupted", "受到伤害", {"cause": "hurt", "health": 8.3})
@@ -143,7 +158,7 @@ class RuntimeSafetyTest(TestCase):
                                               runner.world)["emergency"]["code"], "hurt_emergency")
         self.assertEqual(api.actions, ["craft"])
 
-    def test_nearby_hostile_appearing_during_planning_blocks_action(self):
+    def test_nearby_hostile_without_damage_does_not_interrupt_planning(self):
         class ThreatAPI(FakeAPI):
             enemy = False
             def observe(self, name, args=None):
@@ -155,10 +170,10 @@ class RuntimeSafetyTest(TestCase):
         api.items["oak_planks"] = 4
         planner = Planner(before_decision=lambda: setattr(api, "enemy", True))
         outcome, _, _ = self.run_case(api, planner)
-        self.assertEqual(outcome, "nearby_hostile")
-        self.assertEqual(api.actions, [])
+        self.assertEqual(outcome, "complete")
+        self.assertEqual(api.actions, ["craft"])
 
-    def test_pending_action_does_not_delay_death_or_low_health_handling(self):
+    def test_pending_action_does_not_delay_death_or_low_health_after_damage(self):
         for cause in ("death", "low_health"):
             class ChangedAPI(FakeAPI):
                 changed = False
@@ -192,7 +207,10 @@ class RuntimeSafetyTest(TestCase):
             def observe(self, name, args=None):
                 if name == "events":
                     return {"events": [{"seq": 1, "type": "spawn"}, {"seq": 2, "type": "hurt", "damage": 10.3}], "last_seq": 2}
-                return super().observe(name, args)
+                result = super().observe(name, args)
+                if name == "status":
+                    result["health"] = 9.7
+                return result
         api, planner = HurtHistoryAPI(), Planner()
         outcome, _, _ = self.run_case(api, planner)
         self.assertEqual(outcome, "hurt_emergency")
@@ -250,7 +268,7 @@ class RuntimeSafetyTest(TestCase):
         self.assertEqual(api.actions, [])
 
     def test_emergencies_interrupt_slow_planner_before_it_returns(self):
-        for condition in ("hurt", "respawn", "hostile"):
+        for condition in ("hurt", "respawn"):
             started, release, finished = Event(), Event(), Event()
             class SlowPlanner:
                 calls = 0
@@ -264,8 +282,6 @@ class RuntimeSafetyTest(TestCase):
                         finished.set()
             class DuringPlanningAPI(FakeAPI):
                 def observe(self, name, args=None):
-                    if name == "get_entities" and started.is_set() and condition == "hostile":
-                        return {"entities": [{"id": 9, "name": "zombie", "type": "hostile", "pos": [0, 64, 1.6]}]}
                     if name == "events":
                         if started.is_set() and condition == "respawn":
                             self.items.clear()
@@ -273,14 +289,14 @@ class RuntimeSafetyTest(TestCase):
                         return {"events": [{"seq": 1, "type": "spawn"}], "last_seq": 1}
                     result = super().observe(name, args)
                     if name == "status" and started.is_set() and condition == "hurt":
-                        result["health"] = 17.5
+                        result["health"] = 9.5
                     return result
             with self.subTest(condition=condition):
                 api, planner = DuringPlanningAPI(), SlowPlanner()
                 api.items["oak_planks"] = 4
                 try:
                     outcome, rows, _ = self.run_case(api, planner)
-                    expected = {"hurt": "hurt_emergency", "respawn": "death_detected", "hostile": "nearby_hostile"}
+                    expected = {"hurt": "hurt_emergency", "respawn": "death_detected"}
                     self.assertEqual(outcome, expected[condition])
                     self.assertFalse(finished.is_set())
                     self.assertEqual(api.actions, [])

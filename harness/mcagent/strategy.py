@@ -1650,7 +1650,7 @@ def unstick_decision(world):
     return None
 
 
-def decide(world, *, goal=None, goal_item=None):
+def decide(world, *, goal=None, goal_item=None, goal_count=1, goal_advancement=None):
     """Deterministic decision for a routine step, or None to defer to the LLM.
 
     Order: non-negotiable survival, then the best-value advancement, then the
@@ -1737,6 +1737,16 @@ def decide(world, *, goal=None, goal_item=None):
     if greeting is not None:
         return greeting
 
+    if goal_advancement:
+        if goal_advancement in adv.completed_from_world(world):
+            return None
+        plan = tg.plan_for_advancement(goal_advancement, _counts(world),
+                                       stations_placed=completed_stations(world))
+        if plan is None:
+            return None
+        points = (adv.get(goal_advancement) or {}).get("points", 0)
+        return _decide_for(world, {"id": goal_advancement, "points": points, "plan": plan})
+
     # Known-good next steps run first; anything unusual falls through to the
     # full plan derivation below.
     quick = quick_actions.quick_action(world, goal_item=goal_item)
@@ -1745,11 +1755,11 @@ def decide(world, *, goal=None, goal_item=None):
 
     # A pinned goal item overrides the value ranking: follow exactly that chain
     # and ignore tempting achievements off to the side.
-    if goal_item is not None:
+    if goal_item:
         counts = _counts(world)
-        if counts.get(goal_item):
+        if counts.get(goal_item, 0) >= goal_count:
             return None  # already crafted; nothing left to drive
-        plan = tg.plan_materials(goal_item, 1, counts,
+        plan = tg.plan_materials(goal_item, goal_count, counts,
                                  wood=tg.wood_prefix(counts),
                                  stations_placed=completed_stations(world))
         if plan is not None:
@@ -1785,6 +1795,74 @@ def decide(world, *, goal=None, goal_item=None):
         skip.add(objective["id"])
     return {"reason": "every candidate objective is stuck; pause and re-observe",
             "action": "wait", "args": {"seconds": 2}}
+
+
+def _last_furnace_view(world, pos):
+    for entry in reversed(world.get("recent") or []):
+        if entry.get("action") not in {"window/view", "window/act"} or entry.get("error"):
+            continue
+        if ((entry.get("args") or {}).get("target") or {}).get("pos") != pos:
+            continue
+        result = entry.get("result")
+        if isinstance(result, str):
+            try:
+                result = json.loads(result)
+            except ValueError:
+                return None
+        if isinstance(result, dict):
+            return result.get("window") if entry["action"] == "window/act" else result
+    return None
+
+
+def _smelt_decision(world, product, counts, prefix):
+    recipe = tg.RECIPES[product]["inputs"]
+    raw = next(item for item in recipe if item != "coal")
+    can_load = counts.get(raw, 0) >= recipe[raw] and counts.get("coal", 0) >= recipe["coal"]
+    furnace = pick_candidate(world, ("furnace",), max_risk=3, avoid_mobs=False)
+    if furnace is None:
+        if counts.get("furnace") and can_load:
+            return {"reason": f"{prefix}place the furnace to smelt {product}",
+                    "action": "place", "args": {"item": "furnace"}}
+        return None
+
+    pos = furnace["pos"]
+    target = {"pos": pos}
+    window = _last_furnace_view(world, pos)
+    if _distance(_pos(world), pos) > REACH:
+        if window or can_load:
+            return {"reason": f"{prefix}return to the furnace",
+                    "action": "move_to", "args": {"pos": pos, "range": 2}}
+        return None
+    inspect = {"reason": f"{prefix}check furnace slots for {product}",
+               "action": "window/view", "args": {"target": target}}
+    if not window:
+        return inspect
+    sections = window.get("sections") or {}
+    inputs, fuel = sections.get("input") or [], sections.get("fuel") or []
+    burning = bool((window.get("info") or {}).get("burning"))
+    has_input = any(item.get("name") == raw for item in inputs)
+    if any(item.get("name") == product for item in sections.get("output") or []):
+        ops = [{"op": "take", "from": "output", "item": product, "count": 1}]
+    elif burning and has_input:
+        recent = world.get("recent") or []
+        if recent and recent[-1].get("action") == "window/view":
+            return {"reason": f"{prefix}wait for the furnace",
+                    "action": "wait", "args": {"seconds": 1}}
+        return inspect
+    else:
+        needs_fuel = not fuel and not burning
+        if ((inputs and not has_input) or (not has_input and not counts.get(raw))
+                or (needs_fuel and not counts.get("coal"))):
+            return None
+        ops = []
+        if not has_input:
+            ops.append({"op": "put", "item": raw, "count": recipe[raw], "to": "input"})
+        if needs_fuel:
+            ops.append({"op": "put", "item": "coal", "count": recipe["coal"], "to": "fuel"})
+        if not ops:
+            return inspect
+    return {"reason": f"{prefix}smelt {product}",
+            "action": "window/act", "args": {"target": target, "ops": ops}}
 
 
 def _decide_for(world, objective):
@@ -1848,37 +1926,14 @@ def _decide_for(world, objective):
         return {"reason": f"{prefix}place {station} before crafting",
                 "action": "place", "args": {"item": station}}
 
+    for entry in plan.get("craft", []):
+        if entry.get("kind") == "smelt":
+            smelt = _smelt_decision(world, entry["abstract"], counts, prefix)
+            if smelt is not None:
+                return smelt
+
     craft = ready_craft(plan, counts, world)
-    if craft:
-        if craft.get("kind") == "smelt":
-            # Smelting runs through the furnace window, not a craft call.
-            furnace = pick_candidate(world, ("furnace",), max_risk=3, avoid_mobs=False)
-            if furnace is None:
-                return {"reason": f"{prefix}need a furnace in reach to smelt {craft['item']}",
-                        "action": "find_blocks",
-                        "args": {"types": ["furnace"], "radius": SEARCH_RADIUS, "limit": 4}}
-            # Use true 3D distance: the candidate list ranks by a cheap
-            # Chebyshev metric, which understates gaps across floors.
-            home = _pos(world)
-            furnace_pos = furnace.get("pos")
-            if home is not None and isinstance(furnace_pos, list):
-                gap = _distance(home, furnace_pos)
-            else:
-                gap = furnace.get("distance")
-            if isinstance(gap, (int, float)) and gap > REACH:
-                # The furnace was left behind while we mined; walk back to it,
-                # the window can only be opened from arm's length.
-                return {"reason": f"{prefix}walk back to the furnace to smelt {craft['item']}",
-                        "action": "move_to",
-                        "args": {"pos": [round(v) for v in furnace["pos"]], "range": 2}}
-            recipe = tg.RECIPES.get(craft["abstract"]) or {}
-            ingredients = [{"op": "put", "from": "inventory", "item": name, "count": amount}
-                           for name, amount in (recipe.get("inputs") or {}).items()]
-            return {"reason": f"{prefix}smelt {craft['item']} in the furnace",
-                    "action": "window/act",
-                    "args": {"target": {"pos": [round(v) for v in furnace["pos"]]},
-                             "ops": ingredients + [{"op": "take", "from": "output",
-                                                    "item": craft["item"], "count": 1}]}}
+    if craft and craft.get("kind") != "smelt":
         return {"reason": f"{prefix}craft {craft['item']} for {plan['goal']}",
                 "action": "craft",
                 "args": {"item": craft["item"], "count": craft.get("count", 1)}}
@@ -1907,6 +1962,8 @@ def _decide_for(world, objective):
             decision = gather_decision(world, target)
             if decision:
                 decision["reason"] = prefix + decision["reason"]
+                if decision["action"] == "dig" and abstract in {"raw_iron", "raw_gold", "diamond", "coal"}:
+                    decision["args"]["expected_item"] = concrete
                 return decision
         radius, limit = search_radius(world, names)
         if radius is None:

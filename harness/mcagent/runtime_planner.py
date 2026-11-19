@@ -54,7 +54,7 @@ def decide_with_safety(planner, observation, *, deadline, clock, check_safety, p
 
 
 class RuntimePlanner:
-    """首次模型决策后交给确定性技能；模型超时可回退到同一技能。"""
+    """优先使用确定性技能，技能无法决策时才请求模型。"""
 
     def __init__(self, planner, *, skill=None, model_timeout=None, clock=time.monotonic):
         if model_timeout is not None and (not _number(model_timeout) or model_timeout <= 0):

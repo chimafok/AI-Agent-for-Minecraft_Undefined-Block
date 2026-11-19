@@ -98,19 +98,16 @@ wheat 当种子、bucket 当鱼竿。
 
 ### 4.1 坐标必须可校验
 
-B 可以自己计算坐标（脚下、头顶、朝目标方向），但**发出去之前必须用 `get_block` 现场验证**，并把证据附在决策里：
+B 的策略可以计算坐标，例如脚下、头顶和前方。执行前，`StrategyPlanner` 读取 `get_block` 并记录观察时间和维度。
 
 ```python
-{"action": "dig",
- "args": {"pos": [x, y, z],
-          "evidence": {"endpoint": "get_block", "name": "stone", "pos": [x, y, z]}}}
+{"action": "dig", "args": {"pos": [x, y, z]},
+ "observations": [{"endpoint": "get_block", "args": {"pos": [x, y, z]},
+                   "result": {"name": "stone", "pos": [x, y, z]},
+                   "observed_at": "...", "dimension": "overworld"}]}
 ```
 
-C 的执行层接受两种目标：
-- `world.blocks` 里观察到的方块
-- 带 `get_block` 证据的计算坐标
-
-**两边都保持"决策有据可查"**。
+Runner 将策略的额外观察写入观察账本，C 的执行器从同一账本核验目标。挖掘时证据若已过期，执行器重查该坐标。
 
 ### 4.2 距离一律用真实 3D
 
@@ -208,7 +205,7 @@ observation = {
 {"reason": "为什么这么做",
  "action": "dig | move_to | craft | place | window/act | attack | use_item | wait",
  "args": {...},
- "evidence": {...}}  # 可选，计算坐标时必带
+ "observations": [...]}  # 策略的额外观察，Runner 写入账本
 ```
 
 C 负责校验、执行、验证结果。

@@ -21,9 +21,7 @@ class FakeAPI:
 
 class EmergencySignalTest(unittest.TestCase):
     def _runner(self, api):
-        agent = runner_module.Runner.__new__(runner_module.Runner)
-        agent.api = api
-        return agent
+        return runner_module.Runner(api, runner_module.ScriptedPlanner())
 
     def test_no_signal_returns_none(self):
         agent = self._runner(FakeAPI(signal=None))
