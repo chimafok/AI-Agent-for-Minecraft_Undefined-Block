@@ -61,6 +61,13 @@ move_to 和 dig 的坐标必须来自 world.candidates 或 known_positions；自
 禁用 markdown 代码块。"""
 
 
+# The planner may answer with a short plan instead of one action: executing a
+# few steps while the model thinks about the next batch is the whole point of
+# the pipeline.  Format: {"steps": [{"action": ..., "args": {...}}, ...]}.
+MULTI_STEP_NOTE = ("You may answer with {\"steps\": [{action, args}, ...]} to queue up "
+                   "to four actions, or with a single {action, args} object as before.\n\n")
+
+
 def decode_decision(text):
     """Parse one JSON decision out of the model reply."""
     text = text.strip()
@@ -95,6 +102,17 @@ def decode_decision(text):
         raise ValueError("model did not return JSON")
     if not isinstance(doc, dict):
         raise ValueError("model response must be an object")
+    if isinstance(doc.get("steps"), list) and doc["steps"]:
+        steps = []
+        for entry in doc["steps"][:4]:
+            if not isinstance(entry, dict) or not isinstance(entry.get("action"), str):
+                continue
+            steps.append({"reason": str(entry.get("reason", ""))[:200],
+                          "action": entry["action"],
+                          "args": entry.get("args") or {}})
+        if steps:
+            return {"reason": str(doc.get("reason", ""))[:200] or "queued plan",
+                    "action": "batch", "args": {"steps": steps}}
     action, args = doc.get("action"), doc.get("args", {})
     if not isinstance(action, str):
         raise ValueError("missing action")
@@ -289,7 +307,7 @@ class OpenAIPlanner:
         """
         hint = strategy_hint(observation)
         return [
-            {"role": "system", "content": SYSTEM + "\n\n" + hint},
+            {"role": "system", "content": SYSTEM + "\n\n" + MULTI_STEP_NOTE + hint},
             {"role": "user", "content": json.dumps(observation, ensure_ascii=False)},
         ]
 

@@ -396,7 +396,9 @@ const handlers = {
     busy = "move_to";
     // A target the pathfinder cannot reach otherwise parks the whole agent
     // forever: cap every walk and report it as a failed move.
-    const budgetMs = Math.min(Math.max((args.timeout || 20) * 1000, 2000), 45000);
+    // Fail fast: a walk that cannot finish still blocks the whole loop while it
+    // times out, and the harness recovers faster from a quick failure.
+    const budgetMs = Math.min(Math.max((args.timeout || 8) * 1000, 2000), 45000);
     let timer = null;
     const expired = new Promise((_, reject) => {
       timer = setTimeout(() => reject(Object.assign(

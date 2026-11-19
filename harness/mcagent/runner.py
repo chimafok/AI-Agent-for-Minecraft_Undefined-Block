@@ -206,6 +206,8 @@ class Runner:
         # model for the next decision.  The next step consumes it instead of
         # paying the model round-trip again.
         self._prefetch = None
+        # Steps queued by a multi-step plan, executed without another model call.
+        self._step_queue = []
         self.keep_connected, self.session_poll_seconds = keep_connected, session_poll_seconds
         self.session_wait_seconds = session_wait_seconds
         self._next_step = 1
@@ -933,8 +935,12 @@ class Runner:
                     show_progress("planning", step=step)
                 if hasattr(self.planner, "set_deadline"):
                     self.planner.set_deadline(deadline)
-                prefetched = self._take_prefetch()
-                if prefetched is not None:
+                if self._step_queue:
+                    decision = self._step_queue.pop(0)
+                    self.record({"type": "queued_step", "step": step,
+                                 "action": decision.get("action"),
+                                 "left": len(self._step_queue)})
+                elif (prefetched := self._take_prefetch()) is not None:
                     self.record({"type": "prefetch_used", "step": step,
                                  "action": prefetched.get("action")})
                     decision = prefetched
@@ -956,6 +962,13 @@ class Runner:
                     decision = decide_with_safety(self.planner, snapshot, deadline=deadline,
                                                   clock=self.clock, check_safety=self._poll_planning_safety)
                 decision = decode_decision(json.dumps(decision, ensure_ascii=False))
+                if decision.get("action") == "batch":
+                    steps = list((decision.get("args") or {}).get("steps") or [])
+                    if steps:
+                        self._step_queue = steps[1:]
+                        decision = steps[0]
+                        self.record({"type": "batch_queued", "step": step,
+                                     "count": len(self._step_queue) + 1})
                 if self._detect_loop(decision):
                     self._loop_pending = True
                     self.record({"type": "loop_detected", "step": step,
