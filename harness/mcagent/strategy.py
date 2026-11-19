@@ -1274,6 +1274,12 @@ def gather_decision(world, target):
         needed = tg.TOOL_FOR_BLOCK.get(name)
         if needed and not tg.has_tool(_counts(world), needed):
             return None
+        # Member C reported nothing_to_dig repeatedly: the observation can be
+        # older than the block.  If the cell is now air, do not dig it again --
+        # re-observe instead.
+        live = _block_at(world, target.get("pos"))
+        if live is not None and live.get("name") in AIR_BLOCKS:
+            return None
         return {"reason": f"dig nearby {name} at {target.get('pos')}",
                 "action": "dig", "args": dict(dig)}
     # The way there is blocked: break the block in the direction of the target
@@ -1295,6 +1301,9 @@ def gather_decision(world, target):
                     and len(target_pos) == 3 and dig):
                 gap_now = _distance(home_now, target_pos)
                 if isinstance(gap_now, (int, float)) and gap_now <= DIG_REACH:
+                    live = _block_at(world, target_pos)
+                    if live is not None and live.get("name") in AIR_BLOCKS:
+                        return None
                     return {"reason": f"dig nearby {name} at {target_pos}",
                             "action": "dig", "args": dict(dig)}
             # The climb check uses the BLOCK's real height, not the move
