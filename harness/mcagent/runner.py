@@ -317,6 +317,9 @@ class Runner:
         # strategy then never sees the trees standing 30 blocks away.  Ask for
         # the sparse families separately.
         self._top_up_sparse_blocks(world)
+        # A dropped connection can lose track of what was left in a station:
+        # reading nearby containers each observation restores that memory.
+        self._scan_containers(world)
         world["candidates"] = rank_targets(world)
         # 原始观察账本留给执行器验证，模型继续接收约定的精简结构。
         self.world = world
@@ -346,6 +349,33 @@ class Runner:
                 "deepslate_redstone_ore", "diamond_ore",
                 "deepslate_diamond_ore", "lapis_ore", "deepslate_lapis_ore"),
     }
+
+    def _scan_containers(self, world):
+        """Read the contents of nearby furnaces/chests into world["containers"]."""
+        home = (world.get("status") or {}).get("pos")
+        if not isinstance(home, list) or len(home) != 3:
+            return
+        try:
+            found = self._call("find_blocks", {"types": ["furnace", "chest"],
+                                               "radius": 8, "limit": 4})
+        except (MinecraftError, TransportError, ValueError):
+            return
+        containers = []
+        for block in (found or {}).get("blocks") or []:
+            pos = block.get("pos")
+            if not isinstance(pos, list):
+                continue
+            try:
+                view = self._call("window/view", {"target": {"pos": pos}})
+            except (MinecraftError, TransportError, ValueError):
+                continue
+            items = (view or {}).get("items") or []
+            if not items:
+                continue
+            containers.append({"name": block.get("name"), "pos": pos,
+                               "items": items})
+        if containers:
+            world["containers"] = containers
 
     def _top_up_sparse_blocks(self, world):
         if not self.block_types:

@@ -636,6 +636,35 @@ const handlers = {
     return { equipped: args.item };
   },
 
+  async "window/view"(args) {
+    const b = requireBot();
+    const target = args.target || {};
+    const pos = target.pos || args.pos;
+    if (!pos) throw Object.assign(new Error("window/view needs a target pos"),
+                                   { code: "invalid_target" });
+    const block = b.blockAt(makeVec(pos));
+    if (!block || block.name === "air") {
+      throw Object.assign(new Error("no container at " + JSON.stringify(pos)),
+                         { code: "no_station" });
+    }
+    let win = null;
+    try {
+      win = await b.openBlock(block);
+    } catch (err) {
+      throw Object.assign(new Error("cannot open " + block.name + ": " + err.message),
+                         { code: "no_station" });
+    }
+    const items = [];
+    try {
+      for (const it of win.containerItems()) {
+        items.push({ name: it.name, count: it.count, slot: it.slot });
+      }
+    } finally {
+      try { win.close(); } catch (_) {}
+    }
+    return { container: block.name, pos, items };
+  },
+
   async "window/act"(args) {
     const b = requireBot();
     const target = args.target || {};

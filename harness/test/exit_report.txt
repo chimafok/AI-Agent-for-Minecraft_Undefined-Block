@@ -1,0 +1,10 @@
+why: emergency_stop
+cause: emergency_stop
+last_stop_error: None
+step: 6
+health: 20 food: 20
+pos: [-1012.5099735007494, 65, 707.5]
+inventory: {"oak_planks": 2, "wooden_pickaxe": 1, "cobblestone": 66, "crafting_table": 1, "stone_pickaxe": 1, "oak_sapling": 3, "oak_button": 1, "leaf_litter": 9, "dirt": 11}
+recent: {"step": 2, "action": "dig", "args": {"pos": [-1013, 66, 706], "collect": true}, "result": "{\"dug\":\"stone\",\"gained\":{\"cobblestone\":3},\"inventory\":{\"oak_planks\":2,\"wooden_pickaxe\":1,\"cobblestone\":66,\"crafting_table\":1,\"stone_pickaxe\":1,\"oak_sapling\":3,\"oak_button\":1,\"leaf_lit
+recent: {"step": 3, "action": "dig", "args": {"pos": [-1013, 65, 707], "collect": true}, "result": "{\"dug\":\"stone\",\"gained\":{},\"inventory\":{\"oak_planks\":2,\"wooden_pickaxe\":1,\"cobblestone\":66,\"crafting_table\":1,\"stone_pickaxe\":1,\"oak_sapling\":3,\"oak_button\":1,\"leaf_litter\":9,\"dirt\":
+recent: {"step": 4, "action": "dig", "args": {"pos": [-1012, 66, 706], "collect": true}, "result": "{\"dug\":\"stone\",\"gained\":{},\"inventory\":{\"oak_planks\":2,\"wooden_pickaxe\":1,\"cobblestone\":67,\"crafting_table\":1,\"stone_pickaxe\":1,\"oak_sapling\":3,\"oak_button\":1,\"leaf_litter\":9,\"dirt\":
