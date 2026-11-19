@@ -64,7 +64,33 @@ REACH = 4.5          # how far an arm reaches
 # slowly excavates the terrain while the packet says "postcondition failed".
 DIG_REACH = 2.5
 
-# ---- threat model -------------------------------------------------------
+# ---- activity zone ------------------------------------------------------
+# The player can pin the bot to an area: MC_AGENT_ZONE="cx,cy,cz,r".  Targets
+# outside it are never chosen, so the bot cannot wander off the test ground.
+import os as _os
+
+_ZONE = []
+for _part in (_os.environ.get("MC_AGENT_ZONE") or "").split(","):
+    _part = _part.strip()
+    if not _part:
+        continue
+    try:
+        _ZONE.append(float(_part))
+    except ValueError:
+        _ZONE = []
+        break
+
+
+def in_zone(pos):
+    """True when pos is inside the configured activity zone (or no zone is set)."""
+    if len(_ZONE) != 4 or not isinstance(pos, list) or len(pos) != 3:
+        return True
+    cx, cy, cz, radius = _ZONE
+    return (math.hypot(pos[0] - cx, pos[2] - cz) <= radius
+            and abs(pos[1] - cy) <= 24)
+
+
+# ---- threat model -------------------------------------------------------# ---- threat model -------------------------------------------------------
 # Mobs in this API arrive as entities with ``type`` and a concrete ``name``.
 # A single "hostile" flag is not enough: a creeper, a skeleton and a zombie
 # each need a different answer.
@@ -2337,6 +2363,26 @@ def decide(world, *, goal=None, goal_item=None):
     call, it is dropped and the next-best objective takes over.
     """
     status = _status(world)
+    # Survival mode: no resource goal.  Judge the scene and act on it --
+    # engage, retreat, bunker, or hold position.
+    if goal_item == "survival":
+        urgent = survival_decision(world)
+        if urgent is not None:
+            return urgent
+        threat = threats(world)
+        if threat:
+            closest = threat[0]
+            if (closest.get("class") == "melee"
+                    and isinstance(closest.get("dist"), (int, float))
+                    and closest["dist"] <= 4
+                    and closest.get("id") is not None
+                    and gear_stage(_counts(world)) >= 1):
+                return {"reason": f"engage the {closest['name']}",
+                        "action": "attack", "args": {"entity_id": closest["id"]}}
+            return {"reason": f"keep distance from the {closest['name']}",
+                    "action": "wait", "args": {"seconds": 1}}
+        return {"reason": "area clear; hold position",
+                "action": "wait", "args": {"seconds": 2}}
     if status.get("ready") is False:
         return {"reason": "bot is not ready; wait locally", "action": "wait",
                 "args": {"seconds": 2}}
