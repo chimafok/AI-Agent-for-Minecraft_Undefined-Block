@@ -10,6 +10,7 @@ from .api import valid_position
 from .exploration import rank_targets
 from .recovery import spatial_attempt
 from .skills.memory import SkillMemory
+from .skills.mining import ORE_MATERIALS, descent_step, failed_ore_route, in_blocked_vein
 from .skills.navigation import chunk_at, scout_destinations
 from .skills.smelting import smelt
 from .skills.workstations import WORKSTATION_REACH, failed_crafting_table, placement, stations, within_reach
@@ -45,7 +46,7 @@ SEARCH_RADII = (24, 48, 64)
 RESOURCE_REACH = 3
 ROUTE_FAILURES = {"path_not_found", "stalled", "postcondition_failed", "out_of_reach",
                   "out_of_range", "no_such_entity", "nothing_to_dig", "dig_unconfirmed",
-                  "invalid_target", "interrupted", "target_attempt_exhausted"}
+                  "undiggable", "protected_region", "invalid_target", "interrupted", "target_attempt_exhausted"}
 PLACEMENT_FAILURES = {"no_support", "occupied", "blocked_by_self", "place_failed", "ungrounded_target"}
 CRAFT_FAILURES = {"missing_ingredients", "no_recipe"}
 
@@ -71,7 +72,12 @@ class SkillLibrary:
                             and (row.get("error") or {}).get("code") in ROUTE_FAILURES)
         self.workstations = {name: stations(self.world, name) for name in (TABLE, FURNACE)}
         self.failed_tables = {tuple(pos) for pos in observation.get("failed_workstations", [])}
+        self.failed_ore_routes = {item: {tuple(pos) for pos in positions}
+                                  for item, positions in observation.get("failed_ore_routes", {}).items()}
         for row in self.recent:
+            if failed := failed_ore_route(row, row.get("error") or {}):
+                item, pos = failed
+                self.failed_ore_routes.setdefault(item, set()).add(pos)
             if row.get("action") == "craft":
                 pos = failed_crafting_table(row, row.get("error") or {})
                 if pos:
@@ -176,7 +182,8 @@ class SkillLibrary:
     def collect(self, item):
         resource = "log" if any(item == prefix + "_log" for prefix in task_graph.WOOD_PREFIXES) else item
         types = RESOURCES.get(resource, (item,))
-        choices = []
+        pickup, reachable, approaches, blocked_ores = [], [], [], []
+        failed = self.failed_ore_routes.get(item, ())
         targets = rank_targets(self.world, [*types, "item"], limit=40)
         if self.feet:
             x, y, z = self.feet
@@ -191,18 +198,30 @@ class SkillLibrary:
                 if label not in (types if resource == "log" else (item,)):
                     continue
                 step = SkillStep("pick_up", label, "move_to", {"entity_id": target["id"]})
+                choices = pickup if target["distance"] <= 6 else approaches
             elif "dig" not in target:
                 continue
             elif target["distance"] <= RESOURCE_REACH:
                 expected = target["name"] if resource == "log" else item
                 step = SkillStep("collect", expected, "dig", {**target["dig"], "expected_item": expected})
+                choices = reachable
+            elif item in ORE_MATERIALS and in_blocked_vein(target["pos"], failed):
+                blocked_ores.append(target["pos"])
+                continue
             else:
                 step = SkillStep("approach_resource", item, "move_to",
                                  {"pos": target["pos"], "range": 1, "arrive_within": RESOURCE_REACH})
+                choices = approaches
             if self.allowed(step):
                 choices.append(step)
-        if choices:
-            return choices[:6]
+        if pickup or reachable:
+            return (pickup or reachable)[:6]
+        if blocked_ores and (step := self.open_ore_access(item, blocked_ores)):
+            return [step]
+        if approaches:
+            return approaches[:6]
+        if failed and (scouting := self.scout(item)):
+            return scouting
         attempted = {row["args"].get("radius") for row in self.recent if row.get("action") == "find_blocks"
                      and row["args"].get("types") == list(types)
                      and tuple(row.get("survey_chunk") or self.survey_chunk or ()) == (self.survey_chunk or ())}
@@ -210,6 +229,26 @@ class SkillLibrary:
             if radius not in attempted:
                 return [SkillStep("survey", item, "find_blocks", {"types": list(types), "radius": radius, "limit": 24})]
         return self.scout(item)
+
+    def open_ore_access(self, item, ores):
+        if not self.feet or self.world["status"].get("on_ground") is False:
+            return None
+        blocks = {tuple(block["pos"]): block for block in rank_targets(
+            self.world, radius=4, include_open_cells=True, limit=256) if block["kind"] == "block"}
+        failed_probes = {tuple(row["args"]["pos"]) for row in self.recent
+                         if row.get("action") == "get_block" and row.get("error")
+                         and valid_position(row.get("args", {}).get("pos"), block=True)}
+
+        def allowed(action, args):
+            if action == "get_block" and tuple(args["pos"]) in failed_probes:
+                return False
+            return self.allowed(SkillStep("open_ore_access", item, action, args))
+
+        for ore in ores:
+            action = descent_step(self.feet, ore, blocks, self.counts, allowed)
+            if action:
+                return SkillStep("open_ore_access", item, *action)
+        return None
 
     def scout(self, item):
         pos = self.world["status"].get("pos")

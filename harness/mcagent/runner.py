@@ -29,6 +29,7 @@ from .state import RunnerLease
 from .runtime_planner import PlanningDeadline, decide_before_deadline
 from .skills.crafting import LOGS
 from .skills.memory import SkillMemory
+from .skills.mining import failed_ore_route
 from .skills.navigation import chunk_at
 from .skills.workstations import failed_crafting_table
 from .simulation import FakeAPI, StorySimulation
@@ -265,6 +266,7 @@ class Runner:
         self._exhausted_targets = {}
         self._failed_skill_routes = {}
         self._failed_crafting_tables = {}
+        self._failed_ore_routes = {}
         self._surveyed_chunks = {}
 
     def record(self, row):
@@ -388,6 +390,8 @@ class Runner:
             snapshot["exhausted_targets"] = exhausted
         if tables := self._failed_crafting_tables.get(dimension):
             snapshot["failed_workstations"] = sorted(tables)
+        if veins := self._failed_ore_routes.get(dimension):
+            snapshot["failed_ore_routes"] = {item: sorted(ores) for item, ores in veins.items()}
         return snapshot
 
     def _update_advancements(self, world):
@@ -543,6 +547,7 @@ class Runner:
         self._exhausted_targets.clear()
         self._failed_skill_routes.clear()
         self._failed_crafting_tables.clear()
+        self._failed_ore_routes.clear()
         self._surveyed_chunks.clear()
         self.consecutive_failures = 0
 
@@ -807,11 +812,15 @@ class Runner:
             if name == "move_to" and "arrive_within" in args:
                 route_origin = self._route_origin(snapshot["world"]["status"])
             if error and execution["status"] == "failed":
+                dimension = snapshot["world"]["status"].get("dimension")
                 if route_origin and error["code"] in TARGET_FAILURES:
                     self._failed_skill_routes.setdefault(route_origin, set()).add(spatial_attempt(decision))
                 if table := failed_crafting_table(decision, error):
-                    dimension = snapshot["world"]["status"].get("dimension")
                     self._failed_crafting_tables.setdefault(dimension, set()).add(table)
+                if failed := failed_ore_route(decision, error):
+                    item, pos = failed
+                    veins = self._failed_ore_routes.setdefault(dimension, {})
+                    veins.setdefault(item, set()).add(pos)
             if execution["status"] == "success":
                 self.consecutive_failures = 0
                 self.recovery.resolved(decision)

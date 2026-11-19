@@ -13,6 +13,7 @@ from .exploration import invalidate_target, rank_targets
 from .perception import normalize_inventory, parse_time, record_observation, utc_now
 from .recovery import sanitize
 from .skills.crafting import prepare_craft
+from .skills.mining import OPEN
 from .skills.navigation import scout_destinations
 from .skills.survival import check_status, prepare_item_action
 from .task_graph import TOOL_FOR_BLOCK, has_tool
@@ -282,9 +283,11 @@ class ActionManager:
             expected_item = args.pop("expected_item", None)
             if expected_item is not None and (not isinstance(expected_item, str) or not expected_item.strip()):
                 raise ValueError("expected_item 必须为非空物品名称")
+            if args.get("collect") is False:
+                if expected_item is not None:
+                    raise ValueError("collect=false 不接受 expected_item")
+                return {"kind": "block_cleared", "pos": target["pos"], "block": target["name"]}, target
             spec = {"kind": "dig", "block": target["name"], "expected_item": expected_item}
-            if args.get("collect", True) is not True:
-                raise MinecraftError("unsupported_skill", "当前采集技能要求 collect=true 并验证背包")
             if inventory.get("empty_slots") == 0:
                 raise MinecraftError("inventory_full", "采集前需要预留背包空间")
         elif name == "move_to" and target.get("pickup_item"):
@@ -364,6 +367,11 @@ class ActionManager:
     def _matches(self, world, context, verification=None):
         spec, result = context["spec"], context["result"] or {}
         before, after = context["before"], world["inventory"]["counts"]
+        if spec["kind"] == "block_cleared":
+            if context["result"] is None:
+                block = self._observe(world, "get_block", {"pos": spec["pos"]})
+                return block.get("pos") == spec["pos"] and block.get("name") in OPEN
+            return result.get("dug") == spec["block"]
         if spec["kind"] == "dig":
             dug = result.get("dug")
             block_verified = dug == spec["block"]
@@ -381,6 +389,10 @@ class ActionManager:
                         confirmed = min(reported, after.get(item, 0) - before.get(item, 0))
                         if confirmed > 0:
                             collected[item] = confirmed
+            if block_verified and expected and expected not in collected:
+                delta = after.get(expected, 0) - before.get(expected, 0)
+                if delta > 0:
+                    collected[expected] = delta
             if verification is not None:
                 verification.update(dug=dug, block_verified=block_verified, collected=collected,
                                     expected_item=expected)
@@ -399,7 +411,7 @@ class ActionManager:
             distance = math.dist([pos[i] for i in axes], [target[i] for i in axes])
             if (reach := spec.get("arrive_within")) is not None:
                 if verification is not None:
-                    verification.update(distance=distance, required_distance=reach)
+                    verification.update(distance=distance, required_distance=reach, actual_pos=pos, target_pos=target)
                 return distance <= reach
             if not spec.get("walk"):
                 return distance <= spec["range"] + 0.1
@@ -476,6 +488,15 @@ class ActionManager:
         error = {"code": "uncertain_action" if unknown else "postcondition_failed",
                  "message": "动作结果尚未确认" if unknown else "重新观察未满足动作后置条件",
                  "details": verification.get("error", {})}
+        if not unknown and "required_distance" in verification:
+            distance, required = verification["distance"], verification["required_distance"]
+            error["message"] = f"重新观察后移动未到位：距目标 {distance:.2f} 格，要求最多 {required:g} 格"
+            error["details"] = {key: verification[key]
+                                for key in ("distance", "required_distance", "actual_pos", "target_pos")}
+        elif not unknown and verification.get("block_verified"):
+            item = verification.get("expected_item")
+            error["message"] = f"方块已挖掉，未确认 {item or '掉落物'} 进入背包"
+            error["details"] = {"block_verified": True, "expected_item": item}
         return self._outcome("unknown" if unknown else "failed", result=context["result"],
                              error=error, verification=verification)
 

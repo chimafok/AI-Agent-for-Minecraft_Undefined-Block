@@ -90,6 +90,8 @@ class AdvancementChainTest(TestCase):
         first = next(row for row in rows if row["type"] == "trace")
         self.assertEqual(first["error"]["code"], "postcondition_failed")
         self.assertGreater(first["execution"]["verification"]["distance"], 3)
+        self.assertEqual(first["error"]["details"]["required_distance"], 3)
+        self.assertEqual(first["error"]["details"]["actual_pos"], [0, 64, 0.9])
         self.assertEqual(api.walks, [*api.blocked_trees, api.wood_pos])
         self.assertEqual(api.actions, ["dig"])
         self.assertEqual(api.items["oak_log"], 1)

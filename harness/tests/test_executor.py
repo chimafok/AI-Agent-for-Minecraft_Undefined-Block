@@ -237,7 +237,9 @@ class ExecutorTest(TestCase):
         self.assertEqual(executor.execute(request, world)["error"]["code"], "missing_tool")
         self.assertEqual(api.actions, [])
         api.items["wooden_pickaxe"] = 1
-        self.assertEqual(executor.execute(request, world)["error"]["code"], "postcondition_failed")
+        failure = executor.execute(request, world)["error"]
+        self.assertEqual(failure["code"], "postcondition_failed")
+        self.assertTrue(failure["details"]["block_verified"])
         self.assertEqual(api.actions, ["dig"])
 
     def test_grass_block_requires_verified_dirt_gain(self):
