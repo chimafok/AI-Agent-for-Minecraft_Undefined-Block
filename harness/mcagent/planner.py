@@ -193,6 +193,13 @@ def strategy_hint(observation):
         chain = _goal_chain(counts, goal_item)
         if chain:
             lines.append(f"- 目标缺口：{chain}")
+    # Depth guidance: a diamond goal is unreachable without descending.
+    if goal_item in ("diamond", "diamond_pickaxe"):
+        pos = (world.get("status") or {}).get("pos")
+        if isinstance(pos, list) and len(pos) == 3 and pos[1] > 16:
+            lines.append(f"- 当前 y={int(pos[1])}，钻石矿在 y<16：这一阶段的核心任务是"
+                         f"**垂直往下挖**（dig 正下方 y-1），不要横向挖石头、不要挖铁矿")
+            lines.append("- 往下挖时若下方是岩浆/水/洞穴，换一格继续；遇到怪先横向挖开绕过去")
     lines.append(f"- 危险等级：{info['danger']}（0 安全，2 应停止任务，3 立即脱离）")
     if info.get("threats"):
         lines.append("- 附近敌对目标（按距离）：")
