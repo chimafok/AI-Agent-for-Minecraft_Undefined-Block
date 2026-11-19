@@ -1200,11 +1200,13 @@ STATION_REACH = 8          # how close a station must be to reclaim it
 STATION_ABANDON = 18       # the goal is this far away -> the station is stranded
 
 # Materials that are cheap to gather now and painful to fetch mid-mission.
+# Surplus is what the next two steps need, not a shopping list.  Large targets
+# made model-driven runs grind for a number instead of advancing the ladder;
+# each entry is deliberately the minimum plus a small buffer.
 SURPLUS_TARGETS = {
-    "log": 6,              # a table, a pickaxe and sticks; 8 made the bot
-                           # chop trees while standing in a mine
-    "cobblestone": 24,     # furnaces, tools, spares
-    "coal": 8,             # smelting fuel and torches
+    "log": 6,              # a table, a pickaxe and sticks
+    "cobblestone": 12,     # a furnace, a stone tool and spares
+    "coal": 4,             # fuel for one smelt run and a couple of torches
 }
 
 
