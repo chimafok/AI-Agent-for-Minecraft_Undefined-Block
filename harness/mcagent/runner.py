@@ -687,7 +687,11 @@ class Runner:
     TARGET_PATIENCE = 10
 
     def _track_target(self, decision, step):
-        """Abandon a target that keeps consuming steps without finishing."""
+        """Abandon a target only after it stalls without any progress.
+
+        Digging is many steps but each one advances the bag, so progress resets
+        the counter; only a target that repeats with nothing gained is dropped.
+        """
         if not decision or decision.get("action") in {"wait"}:
             return
         args = decision.get("args") or {}
@@ -695,9 +699,15 @@ class Runner:
         key = (decision.get("action"), tuple(pos) if isinstance(pos, list) else None)
         if key[1] is None:
             return
-        self._target_attempts[key] = self._target_attempts.get(key, 0) + 1
-        if self._target_attempts[key] >= self.TARGET_PATIENCE:
-            self._abandoned_targets.add((decision.get("action"), key[1]))
+        bag_now = sum((self.world or {}).get("inventory", {}).get("counts", {}).values())
+        gained = bag_now > getattr(self, "_bag_mark", bag_now)
+        if not gained:
+            self._target_attempts[key] = self._target_attempts.get(key, 0) + 1
+        else:
+            self._target_attempts.pop(key, None)
+        self._bag_mark = bag_now
+        if self._target_attempts.get(key, 0) >= self.TARGET_PATIENCE:
+            self._abandoned_targets.add((key[0], key[1]))
             self._target_attempts.pop(key, None)
             self.world["_abandoned"] = self._abandoned_targets
             self.record({"type": "target_abandoned", "step": step,
