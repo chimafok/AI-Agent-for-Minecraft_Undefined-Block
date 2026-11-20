@@ -340,10 +340,13 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
         # Ore sits far below the surface: go down first, then search.
         layer = ORE_Y.get(nxt)
         if layer is not None and isinstance(pos, list) and pos[1] > layer + 6:
-            out.append(Candidate("descend", {"target_y": layer + 2,
-                                             "max_steps": 10},
-                                 83.0, f"descend toward y={layer}", "route"))
-            return out
+            stuck = (board is not None
+                     and board.failure("descend", [int(v) for v in pos]))
+            if not stuck:
+                out.append(Candidate("descend", {"target_y": layer + 2,
+                                                 "max_steps": 10},
+                                     83.0, f"descend toward y={layer}", "route"))
+                return out
         wanted = set(BLOCKS_FOR[nxt])
         if board is not None:
             for block in board.drops()[:2]:

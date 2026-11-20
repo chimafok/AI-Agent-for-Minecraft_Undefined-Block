@@ -302,6 +302,13 @@ class Engine:
                                args=(action,))
         timer.daemon = True
         timer.start()
+        # The 30s cache is only for generating candidates.  Right before an
+        # action we pay one read so the executor and the tool checks never act
+        # on a stale bag.
+        try:
+            self.resources.get(force=True)
+        except Exception:  # noqa: BLE001
+            pass
         try:
             outcome = self.runner.execute(action, args or {})
             if action == "find_blocks" and outcome.get("status") == "success":
@@ -359,6 +366,11 @@ class Engine:
         if action == "bunker":
             self._bunker_failures += 1
             self._bunker_disabled_until = self.clock() + 60.0
+        if action == "descend":
+            home = (self.board.read_latest().data.get("status") or {}).get("pos") \
+                if self.board.read_latest() else None
+            self.board.remember_failure("descend", home or (0, 0, 0),
+                                        (error or {}).get("code") or "failed")
         plan = self.failures.handle(action, error, self.board)
         self.record({"type": "failure", "step": self.step, "action": action,
                      "error": error, "plan": plan})
