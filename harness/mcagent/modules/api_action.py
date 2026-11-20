@@ -197,19 +197,6 @@ class ActionRunner:
         pos = args.get("pos")
         if not isinstance(pos, list) or len(pos) != 3:
             return _failed("bad_args", "dig needs a position")
-        # Distance first: a stale cached coordinate hundreds of blocks away
-        # reads as not_loaded forever and the loop never moves on.
-        try:
-            status = self.api.observe("status", None) or {}
-            here = status.get("pos")
-        except (MinecraftError, TransportError, ValueError):
-            here = None
-        if isinstance(here, list) and len(here) == 3:
-            dist = ((pos[0] - here[0]) ** 2 + (pos[1] - here[1]) ** 2
-                    + (pos[2] - here[2]) ** 2) ** 0.5
-            if dist > 32:
-                return _failed("too_far",
-                               f"target {pos} is {dist:.0f} blocks away")
         block = self._safe_probe(pos)
         name = str(block.get("name") or "")
         if not name or name == "unknown":
@@ -429,6 +416,24 @@ class ActionRunner:
         if refusal is not None:
             return refusal
         if action == "dig":
+            pos = args.get("pos")
+            dist = None
+            if isinstance(pos, list) and len(pos) == 3:
+                try:
+                    status = self.api.observe("status", None) or {}
+                    here = status.get("pos")
+                except (MinecraftError, TransportError, ValueError):
+                    here = None
+                if isinstance(here, list) and len(here) == 3:
+                    dist = ((pos[0] - here[0]) ** 2
+                            + (pos[1] - here[1]) ** 2
+                            + (pos[2] - here[2]) ** 2) ** 0.5
+            if dist is not None and dist > 8:
+                # The target is real but far: walk there instead of reporting
+                # too_far (that only made the planner re-pick the same tree).
+                walked = self._call("move_to", {"pos": pos, "range": 2})
+                if walked.get("status") != "success":
+                    return walked
             out = self._call(action, args)
             # The drop does not teleport into the bag: walking onto the block
             # it came from is what actually collects it.

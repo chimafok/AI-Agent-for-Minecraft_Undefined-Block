@@ -117,13 +117,19 @@ class Blackboard:
             self.cache["failed_targets"][(kind, tuple(pos))] = (code, time.monotonic())
 
     def failure(self, kind: str, pos) -> str | None:
-        """A failure younger than 60s; failures expire so mobs can move away."""
+        """A failure younger than its TTL.
+
+        Empty lookups keep their 60s backoff, but "find_blocks returned
+        nothing" needs a longer rest than a single bad dig or the loop re-asks
+        every tick.
+        """
         with self._lock:
             entry = self.cache["failed_targets"].get((kind, tuple(pos)))
             if entry is None:
                 return None
             code, when = entry
-            if time.monotonic() - when > 60:
+            ttl = 120 if code == "empty" else 60
+            if time.monotonic() - when > ttl:
                 self.cache["failed_targets"].pop((kind, tuple(pos)), None)
                 return None
             return code

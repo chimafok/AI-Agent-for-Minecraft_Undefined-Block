@@ -17,7 +17,7 @@ from ..api import MinecraftError, TransportError
 RETARGET_CODES = {
     # A chunk we are not standing in never loads by retrying: forget the
     # coordinate and pick a target in reach.
-    "not_loaded", "too_far",
+    "not_loaded", "too_far", "path_not_found",
     # The pickaxe/axe snapped: the tool chain will simply craft a new one, so
     # retarget instead of retrying the same dig with a missing tool.
     "tool_broke", "tool_broken", "no_tool", "tool_required",
