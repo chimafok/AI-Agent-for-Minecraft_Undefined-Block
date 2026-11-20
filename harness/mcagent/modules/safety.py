@@ -83,7 +83,6 @@ def evaluate(snapshot, *, api=None, check_sight: bool = False) -> Threat:
                               "took damage but no mob in sight")
         return Threat()
 
-    best = None
     best_score = -1.0
     for mob in hostiles:
         name = str(mob.get("name") or "unknown")
