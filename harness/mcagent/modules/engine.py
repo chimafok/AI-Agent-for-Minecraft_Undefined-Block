@@ -52,6 +52,7 @@ class Engine:
         self.model = None
         self.safety_monitor = None
         self.ore_scanner = None
+        self.world = None
         self._model_pending = False
         self._last_failure = None
         self.resources = state_mod.ResourceCache(api)
@@ -79,6 +80,16 @@ class Engine:
             except Exception:  # noqa: BLE001
                 self.safety_monitor = None
         started = self.clock()
+        if self.world is None:
+            try:
+                pos = (self.board.read_latest().data.get("status") or {}).get("pos") \
+                    if self.board.read_latest() else None
+                if isinstance(pos, list) and len(pos) == 3:
+                    self.world = probe.WorldModel(self.api, radius=8).start(pos)
+                    self.record({"type": "world_model", "why": "started",
+                                 "center": pos})
+            except Exception:  # noqa: BLE001
+                self.world = None
         while True:
             self.step += 1
             if self.step > self.max_steps:
@@ -360,7 +371,8 @@ class Engine:
         if self.ore_scanner is None:
             try:
                 self.ore_scanner = probe.OreScanner(
-                    self.api, pos, targets, radius=6, board=self.board).start()
+                    self.api, pos, targets, radius=8, board=self.board,
+                    model=self.world).start()
             except Exception:  # noqa: BLE001 - scanner is an optimisation
                 self.ore_scanner = None
             return
@@ -460,6 +472,20 @@ class Engine:
             timer.cancel()
             if action in self._inv_changing_actions:
                 self._inv_dirty = True
+            if self.world is not None:
+                cell = (args or {}).get("pos")
+                if isinstance(cell, list) and len(cell) == 3:
+                    try:
+                        if action == "dig" and outcome.get("status") == "success":
+                            self.world.update(cell, "air", source="action")
+                        elif action == "place" and outcome.get("status") == "success":
+                            item = str((args or {}).get("item") or "block")
+                            self.world.update(cell, item, source="action")
+                        elif action == "dig":
+                            # failed dig: the cell may still be what we think
+                            pass
+                    except Exception:  # noqa: BLE001
+                        pass
             self.lock.release(kind)
 
     def _watchdog(self, action: str) -> None:

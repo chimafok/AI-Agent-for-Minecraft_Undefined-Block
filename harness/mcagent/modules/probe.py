@@ -26,6 +26,141 @@ SOLID_FLOORS = {
 AIR = {"air", "cave_air", "void_air"}
 
 
+class WorldModel:
+    """Cached view of the blocks around the bot.
+
+    Why it exists: the bot has to know where a specific block is (a log, an
+    ore, a crafting table spot) without paying a full get_block sweep each time.
+    The model is filled by
+
+    1. a background sweep every ``interval`` seconds that re-reads the cube and
+       only rewrites cells whose block actually changed (覆盖式, no data churn),
+    2. on-demand ``scan_until`` searches: walk the cube from near to far and
+       stop at the first cell that matches the wanted types (the "probe until
+       found" behaviour a human gets from looking),
+    3. action deltas: after a dig/place the engine updates the single cell
+       directly.  Action data is newer than scan data, so a sweep must never
+       overwrite a cell that was touched by an action after it was scanned.
+    """
+
+    def __init__(self, api, *, interval: float = 30.0, radius: int = 8,
+                 clock=None):
+        import time as _time
+        self.api = api
+        self.interval = interval
+        self.radius = radius
+        self.clock = clock or _time.monotonic
+        self._lock = threading.Lock()
+        # cell -> {"name": str, "at": float, "source": "scan"|"action"}
+        self.cells: dict[tuple, dict] = {}
+        self._last_sweep = -1e9
+        self._stop = threading.Event()
+        self._thread = None
+
+    # ---- reading ---------------------------------------------------------
+
+    def get(self, cell) -> str | None:
+        with self._lock:
+            entry = self.cells.get(tuple(int(v) for v in cell))
+            return entry.get("name") if entry else None
+
+    def age(self, cell) -> float | None:
+        with self._lock:
+            entry = self.cells.get(tuple(int(v) for v in cell))
+            return None if entry is None else self.clock() - entry["at"]
+
+    def find(self, types, *, origin=None, max_dist: float | None = None):
+        """Nearest cached cell whose block is in ``types``."""
+        wanted = set(types)
+        best = None
+        with self._lock:
+            for cell, entry in self.cells.items():
+                if entry.get("name") not in wanted:
+                    continue
+                if origin is None:
+                    dist = 0.0
+                else:
+                    dist = ((cell[0] - origin[0]) ** 2
+                            + (cell[1] - origin[1]) ** 2
+                            + (cell[2] - origin[2]) ** 2) ** 0.5
+                if max_dist is not None and dist > max_dist:
+                    continue
+                if best is None or dist < best[0]:
+                    best = (dist, cell, entry.get("name"))
+        if best is None:
+            return None
+        return {"name": best[2], "pos": list(best[1]), "dist": round(best[0], 1)}
+
+    # ---- writing ---------------------------------------------------------
+
+    def update(self, cell, name: str, *, source: str = "action",
+               at: float | None = None) -> None:
+        """Record one cell.  An action always wins over an older scan."""
+        key = tuple(int(v) for v in cell)
+        now = at if at is not None else self.clock()
+        with self._lock:
+            entry = self.cells.get(key)
+            if entry is not None and source == "scan" and entry.get("source") == "action"                     and entry.get("at", 0) > now:
+                return           # stale scan must not clobber a newer action
+            if entry is not None and source == "scan" and entry.get("name") == name:
+                entry["at"] = now    # unchanged: keep it, just refresh the stamp
+                return
+            self.cells[key] = {"name": name, "at": now, "source": source}
+
+    def forget(self, cell) -> None:
+        with self._lock:
+            self.cells.pop(tuple(int(v) for v in cell), None)
+
+    # ---- sweeps ----------------------------------------------------------
+
+    def sweep_once(self, center, *, radius: int | None = None,
+                   batch: int = 240) -> dict:
+        """One 覆盖式 pass: re-read the cube, rewrite only changed cells."""
+        r = self.radius if radius is None else radius
+        cx, cy, cz = (int(v) for v in center)
+        checked = changed = 0
+        cells = []
+        for dx in range(-r, r + 1):
+            for dy in range(-r, r + 1):
+                for dz in range(-r, r + 1):
+                    cells.append((cx + dx, cy + dy, cz + dz))
+        for start in range(0, len(cells), batch):
+            for cell in cells[start:start + batch]:
+                if self._stop.is_set():
+                    return {"checked": checked, "changed": changed,
+                            "stopped": True}
+                try:
+                    block = self.api.observe("get_block", {"pos": list(cell)})
+                except (MinecraftError, TransportError, ValueError):
+                    continue
+                checked += 1
+                name = str((block or {}).get("name") or "unknown")
+                before = self.get(cell)
+                self.update(cell, name, source="scan")
+                if before != name:
+                    changed += 1
+        self._last_sweep = self.clock()
+        return {"checked": checked, "changed": changed, "stopped": False}
+
+    def start(self, center) -> "WorldModel":
+        if self._thread is not None:
+            return self
+        def loop():
+            while not self._stop.is_set():
+                try:
+                    self.sweep_once(center)
+                except Exception:  # noqa: BLE001 - a sweeper must never die
+                    pass
+                self._stop.wait(self.interval)
+        self._thread = threading.Thread(target=loop, name="world-model",
+                                        daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._stop.set()
+
+
 class OreScanner:
     """Background get_block sweep with a "no repeats" cache.
 
