@@ -10,6 +10,7 @@ the competition does not allow the agent to go offline.
 from __future__ import annotations
 
 import time
+import threading
 import traceback
 
 from ..api import MinecraftError, TransportError
@@ -22,7 +23,8 @@ from .blackboard import Blackboard
 class Engine:
     def __init__(self, api, planner=None, *, goal_item: str | None = None,
                  goal_count: int = 1, max_steps: int = 10000,
-                 max_seconds: float = 8 * 3600, sleep=time.sleep,
+                 max_seconds: float = 8 * 3600, max_action_seconds: float = 45.0,
+                 sleep=time.sleep,
                  clock=time.monotonic, record=None, pretty: bool = False):
         self.api = api
         self.board = Blackboard()
@@ -33,6 +35,7 @@ class Engine:
         self.goal_count = goal_count
         self.max_steps = max_steps
         self.max_seconds = max_seconds
+        self.max_action_seconds = max_action_seconds
         self.sleep = sleep
         self.clock = clock
         self.record = record or (lambda row: None)
@@ -234,6 +237,10 @@ class Engine:
             self.record({"type": "lock_timeout", "step": self.step,
                          "action": action})
             return
+        timer = threading.Timer(self.max_action_seconds, self._watchdog,
+                               args=(action,))
+        timer.daemon = True
+        timer.start()
         try:
             outcome = self.runner.execute(action, args or {})
             if action == "find_blocks" and outcome.get("status") == "success":
@@ -267,7 +274,22 @@ class Engine:
                        error=(f"{error.get('code')}: {error.get('message')}"
                               if error else None))
         finally:
+            timer.cancel()
             self.lock.release(kind)
+
+    def _watchdog(self, action: str) -> None:
+        """Interrupt an action that has been running far too long.
+
+        Waiting is the one thing the competition cannot afford: if a dig or a
+        window call stalls, stop it so the loop keeps going instead of sitting
+        on the same action for minutes.
+        """
+        try:
+            self.api.act("stop", {})
+        except Exception:  # noqa: BLE001 - the stop itself may time out
+            pass
+        self.record({"type": "watchdog", "step": self.step, "action": action,
+                     "why": f"action ran longer than {self.max_action_seconds}s"})
 
     def _handle_failure(self, action: str, error: dict) -> None:
         if action == "bunker":
