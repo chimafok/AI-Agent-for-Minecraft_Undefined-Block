@@ -280,15 +280,9 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
             if isinstance(pos, (list, tuple)) and len(pos) == 3:
                 table_pos = list(pos)
                 break
-        if table_pos is not None:
-            layout = MANUAL_GRID_NAMES.get(nxt)
-            if layout is not None:
-                out.append(Candidate("craft_manual",
-                                     {"item": nxt, "table_pos": table_pos},
-                                     92.0, f"route: manual craft {nxt}",
-                                     "route"))
-                return out
         # Intermediate items first: planks, then sticks, then the craft itself.
+        # The manual-craft shortcut MUST come after these checks, otherwise it
+        # fires every tick with two planks in the bag and never collects more.
         planks_need = PLANKS_NEED.get(nxt, 0)
         if planks_need and material_count(counts, "planks") < planks_need:
             pname = planks_name(counts)
@@ -303,8 +297,14 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
                                      90.0, "route: craft sticks", "route"))
                 return out
         if affordable(counts, nxt):
-            out.append(Candidate("craft", {"item": nxt, "count": 1}, 88.0,
-                                 f"route: craft {nxt}", "route"))
+            if table_pos is not None and nxt in MANUAL_GRID_NAMES:
+                out.append(Candidate("craft_manual",
+                                     {"item": nxt, "table_pos": table_pos},
+                                     92.0, f"route: manual craft {nxt}",
+                                     "route"))
+            else:
+                out.append(Candidate("craft", {"item": nxt, "count": 1}, 88.0,
+                                     f"route: craft {nxt}", "route"))
         else:
             # Pay for the craft first: collect whichever material is missing.
             need = RECIPES.get(nxt) or {}

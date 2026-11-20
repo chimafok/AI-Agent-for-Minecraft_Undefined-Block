@@ -154,7 +154,9 @@ class ActionRunner:
                 return material
             return None
 
-        ops = [{"op": "take", "from": "output"}]
+        # Load the grid FIRST; taking from an empty output slot fails the whole
+        # act call before a single item is placed.
+        ops = []
         for material, slots in layout.items():
             name = concrete(material)
             if name is None or counts.get(name, 0) < len(slots):
@@ -163,6 +165,7 @@ class ActionRunner:
             for slot in slots:
                 ops.append({"op": "put", "item": name, "count": 1,
                             "to": "grid", "slot": slot})
+        ops.append({"op": "take", "from": "output"})
         out = self._call("window/act", {"target": {"pos": table}, "ops": ops})
         if out.get("status") != "success":
             return out
