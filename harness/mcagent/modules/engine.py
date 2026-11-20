@@ -174,14 +174,15 @@ class Engine:
 
         # In water the walk controller only bobs in place; swim to the shore
         # before doing anything else.
-        if (status_block.get("in_water") or status_block.get("swimming")
-                or status_block.get("oxygen") is not None
-                and isinstance(status_block.get("oxygen"), (int, float))
-                and status_block.get("oxygen") < 300):
+        swim_status = world.get("status") or {}
+        oxygen = swim_status.get("oxygen")
+        in_water = (swim_status.get("in_water") or swim_status.get("swimming")
+                    or (isinstance(oxygen, (int, float)) and oxygen < 300))
+        if in_water:
             step = None
             try:
                 from . import navigation
-                step = navigation.swim_out(self.api, status_block)
+                step = navigation.swim_out(self.api, swim_status)
             except (MinecraftError, TransportError, ValueError):
                 step = None
             if step:
