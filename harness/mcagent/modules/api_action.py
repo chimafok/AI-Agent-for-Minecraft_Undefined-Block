@@ -49,6 +49,10 @@ class ActionRunner:
         return rebuilt
 
     def _tool_ok(self, args) -> dict | None:
+        """Backwards-compatible alias for the dig pre-check."""
+        return self._check_dig(args)
+
+    def _tool_ok_legacy(self, args) -> dict | None:
         """Make sure the right pickaxe is in hand before a dig.
 
         Bare hands on stone produce no drop at all, so this checks the bag for
@@ -151,12 +155,221 @@ class ActionRunner:
                                "furnace output is still empty")
         return out
 
+    def _precheck(self, action: str, args: dict) -> dict | None:
+        """Universal pre-flight: validate the parameters of ANY action.
+
+        This is the 3.10 module from the design, not a dig-only guard.  Every
+        action is checked against the live world before a request is sent, so
+        the loop never burns a step on something that cannot possibly work
+        (digging air, placing into a wall, crafting without a table...).
+        Returns None when the action may proceed, else a failure dict.
+        """
+        handlers = {
+            "dig": self._check_dig,
+            "place": self._check_place,
+            "craft": self._check_craft,
+            "craft_manual": self._check_craft_manual,
+            "smelt": self._check_smelt,
+            "attack": self._check_attack,
+            "interact": self._check_interact,
+            "equip": self._check_item,
+            "use_item": self._check_item,
+            "move_to": self._check_move,
+            "tunnel": self._check_tunnel,
+            "descend": self._check_descend,
+        }
+        handler = handlers.get(action)
+        if handler is None:
+            return None
+        try:
+            return handler(args)
+        except (MinecraftError, TransportError, ValueError):
+            return None          # a broken check must never block the action
+
+    # ---- per-action checks -------------------------------------------------
+
+    def _check_dig(self, args: dict) -> dict | None:
+        pos = args.get("pos")
+        if not isinstance(pos, list) or len(pos) != 3:
+            return _failed("bad_args", "dig needs a position")
+        block = self._safe_probe(pos)
+        name = str(block.get("name") or "")
+        if not name or name == "unknown":
+            return None
+        if name in ("air", "cave_air", "void_air"):
+            return _failed("nothing_to_dig", f"air at {pos}")
+        if name in self._LIQUIDS:
+            return _failed("bad_target", f"{name} is a liquid")
+        counts = self._live_counts()
+        from . import resource
+        need = resource.required_tool(name)
+        if need and not resource.can_mine(name, counts):
+            return _failed("wrong_tool", f"digging {name} needs {need}",
+                           {"needed": need})
+        lava = None
+        try:
+            from . import probe
+            lava = probe.lava_nearby(self.api, radius=5)
+        except (MinecraftError, TransportError, ValueError):
+            lava = None
+        if lava and (lava.get("dist") or 99) <= 3:
+            return _failed("lava_nearby",
+                           f"lava {lava.get('dist')} blocks away")
+        return None
+
+    def _check_place(self, args: dict) -> dict | None:
+        item = args.get("item")
+        if not item:
+            return _failed("bad_args", "place needs an item")
+        counts = self._live_counts()
+        if int(counts.get(str(item), 0) or 0) <= 0:
+            return _failed("missing_ingredients", f"no {item} to place")
+        pos = args.get("pos")
+        if pos is not None:
+            if not isinstance(pos, list) or len(pos) != 3:
+                return _failed("bad_args", "place position must be [x, y, z]")
+            here = self._safe_probe(pos)
+            here_name = str(here.get("name") or "")
+            if here_name and here_name not in ("air", "cave_air", "void_air",
+                                               "short_grass", "grass", "fern"):
+                return _failed("occupied", f"{here_name} already at {pos}")
+            below = self._safe_probe([pos[0], pos[1] - 1, pos[2]])
+            below_name = str(below.get("name") or "")
+            if below_name in ("air", "cave_air", "void_air", "unknown", ""):
+                return _failed("no_support", f"nothing under {pos}")
+        return None
+
+    def _check_craft(self, args: dict) -> dict | None:
+        item = str(args.get("item") or "")
+        if not item:
+            return _failed("bad_args", "craft needs an item")
+        counts = self._live_counts()
+        from . import resource
+        need = resource.RECIPES.get(item)
+        if need and not resource.affordable(counts, item):
+            return _failed("missing_ingredients",
+                           f"cannot pay for {item}: {need}; bag="
+                           f"{ {k: v for k, v in counts.items() if v} }")
+        if item not in ("crafting_table", "stick") and not need:
+            pass                 # unknown recipe: let the server decide
+        return None
+
+    def _check_craft_manual(self, args: dict) -> dict | None:
+        item = str(args.get("item") or "")
+        layout = self.MANUAL_GRID.get(item)
+        if not layout:
+            return _failed("no_recipe", f"no manual grid for {item}")
+        counts = self._live_counts()
+        for material, slots in layout.items():
+            if material == "planks":
+                have = sum(int(counts.get(n, 0) or 0) for n in self._PLANKS)
+            else:
+                have = int(counts.get(material, 0) or 0)
+            if have < len(slots):
+                return _failed("missing_ingredients",
+                               f"need {len(slots)} {material} for {item}")
+        table = args.get("table_pos")
+        if isinstance(table, list) and len(table) == 3:
+            probe = self._safe_probe(table)
+            if str(probe.get("name") or "") != "crafting_table":
+                return _failed("need_crafting_table",
+                               f"no crafting table at {table}")
+        return None
+
+    def _check_smelt(self, args: dict) -> dict | None:
+        item = str(args.get("item") or "raw_iron")
+        counts = self._live_counts()
+        if int(counts.get(item, 0) or 0) <= 0:
+            return _failed("missing_ingredients", f"no {item} to smelt")
+        if not any(int(counts.get(f, 0) or 0) > 0 for f in self._FUELS):
+            return _failed("no_fuel", "nothing to burn")
+        if int(counts.get("furnace", 0) or 0) <= 0:
+            try:
+                found = self.api.observe("find_blocks",
+                                         {"types": ["furnace"], "radius": 16,
+                                          "limit": 1}) or {}
+                if not (found.get("blocks") or []):
+                    return _failed("no_furnace", "no furnace within reach")
+            except (MinecraftError, TransportError, ValueError):
+                return None
+        return None
+
+    def _check_attack(self, args: dict) -> dict | None:
+        target = args.get("entity_id") or args.get("id")
+        if not target:
+            return _failed("bad_args", "attack needs an entity_id")
+        try:
+            result = self.api.observe("get_entities", {"radius": 32}) or {}
+        except (MinecraftError, TransportError, ValueError):
+            return None
+        ids = {e.get("id") for e in (result.get("entities") or [])
+               if isinstance(e, dict)}
+        if target not in ids:
+            return _failed("no_target", f"entity {target} is not around")
+        return None
+
+    def _check_interact(self, args: dict) -> dict | None:
+        pos = args.get("pos")
+        entity = args.get("entity_id")
+        if entity:
+            return self._check_attack({"entity_id": entity})
+        if not pos:
+            return _failed("bad_args", "interact needs pos or entity_id")
+        if not isinstance(pos, list) or len(pos) != 3:
+            return _failed("bad_args", "interact position must be [x, y, z]")
+        block = self._safe_probe(pos)
+        name = str(block.get("name") or "")
+        if name in ("air", "cave_air", "void_air"):
+            return _failed("nothing_there", f"air at {pos}")
+        return None
+
+    def _check_item(self, args: dict) -> dict | None:
+        item = args.get("item")
+        if not item:
+            return _failed("bad_args", "item is required")
+        counts = self._live_counts()
+        if int(counts.get(str(item), 0) or 0) <= 0:
+            return _failed("missing_ingredients", f"no {item} in the bag")
+        return None
+
+    def _check_move(self, args: dict) -> dict | None:
+        pos = args.get("pos")
+        if pos is None:
+            target = args.get("target")
+            if isinstance(target, dict):
+                pos = [target.get(k) for k in ("x", "y", "z")]
+        if pos is None:
+            return None          # move_to may also accept a block name/entity
+        if not isinstance(pos, (list, tuple)) or len(pos) != 3:
+            return _failed("bad_args", "move_to position must be [x, y, z]")
+        return None
+
+    def _check_tunnel(self, args: dict) -> dict | None:
+        length = args.get("length", 4)
+        if not isinstance(length, int) or length < 1:
+            return _failed("bad_args", "tunnel length must be a positive int")
+        counts = self._live_counts()
+        from . import resource
+        if not resource.can_mine("stone", counts):
+            return _failed("wrong_tool", "tunnelling needs a pickaxe")
+        return None
+
+    def _check_descend(self, args: dict) -> dict | None:
+        target_y = args.get("target_y", 0)
+        if not isinstance(target_y, int):
+            return _failed("bad_args", "descend needs an integer target_y")
+        counts = self._live_counts()
+        from . import resource
+        if not resource.can_mine("stone", counts):
+            return _failed("wrong_tool", "descending needs a pickaxe")
+        return None
+
     def execute(self, action: str, args: dict) -> dict:
         """Run one action and return {status, result, error}."""
+        refusal = self._precheck(action, args)
+        if refusal is not None:
+            return refusal
         if action == "dig":
-            refusal = self._tool_ok(args)
-            if refusal is not None:
-                return refusal
             out = self._call(action, args)
             # The drop does not teleport into the bag: walking onto the block
             # it came from is what actually collects it.
