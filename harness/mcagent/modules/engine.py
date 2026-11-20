@@ -577,6 +577,10 @@ class Engine:
                 blocks = (outcome.get("result") or {}).get("blocks") or []
                 if blocks:
                     self.board.remember_drops(blocks)
+                    self.record({"type": "scan_result", "step": self.step,
+                                 "count": len(blocks),
+                                 "sample": blocks[:2],
+                                 "drops": len(self.board.drops())})
                 else:
                     # An empty find_blocks must not be retried every tick: note
                     # the failure so the planner switches strategy (explore)
