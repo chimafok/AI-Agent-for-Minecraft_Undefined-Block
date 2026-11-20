@@ -99,6 +99,43 @@ def supply_candidates(snapshot) -> list[Candidate]:
     return out
 
 
+# What tool has to be in hand before a block can be broken at all.
+# Wrong tier does not just break slowly: the drop is lost and the block cannot
+# be broken (hardness * 5 with the wrong tool still leaves stone untouched when
+# the required tier is missing).
+REQUIRED_TOOL = {
+    "stone": "wooden_pickaxe", "cobblestone": "wooden_pickaxe",
+    "iron_ore": "stone_pickaxe", "deepslate_iron_ore": "stone_pickaxe",
+    "copper_ore": "stone_pickaxe", "deepslate_copper_ore": "stone_pickaxe",
+    "coal_ore": "wooden_pickaxe", "deepslate_coal_ore": "wooden_pickaxe",
+    "gold_ore": "iron_pickaxe", "deepslate_gold_ore": "iron_pickaxe",
+    "redstone_ore": "iron_pickaxe", "deepslate_redstone_ore": "iron_pickaxe",
+    "diamond_ore": "iron_pickaxe", "deepslate_diamond_ore": "iron_pickaxe",
+    "emerald_ore": "iron_pickaxe",
+    "lapis_ore": "stone_pickaxe", "deepslate_lapis_ore": "stone_pickaxe",
+    "obsidian": "diamond_pickaxe", "ancient_debris": "diamond_pickaxe",
+}
+_TOOL_TIERS = ("wooden_pickaxe", "stone_pickaxe", "iron_pickaxe",
+               "diamond_pickaxe", "netherite_pickaxe")
+
+
+def required_tool(block: str):
+    """Tool tier required to break ``block``, or None when bare hands work."""
+    return REQUIRED_TOOL.get(str(block))
+
+
+def can_mine(block: str, counts: dict) -> bool:
+    """True when the bag holds a pickaxe good enough for ``block``."""
+    need = required_tool(block)
+    if not need:
+        return True
+    try:
+        floor = _TOOL_TIERS.index(need)
+    except ValueError:
+        return True
+    return any(counts.get(t) for t in _TOOL_TIERS[floor:])
+
+
 def tool_candidates(snapshot) -> list[Candidate]:
     """Upgrade the pickaxe to the best tier the bag allows."""
     counts = (snapshot.data.get("inventory") or {}).get("counts") or {}

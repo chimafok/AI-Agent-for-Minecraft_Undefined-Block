@@ -27,8 +27,34 @@ class ActionRunner:
 
     # ---- public ----------------------------------------------------------
 
+    def _tool_ok(self, args) -> dict | None:
+        """Refuse a dig when the held pickaxe cannot break the target block."""
+        if args.get("force"):
+            return None
+        pos = args.get("pos")
+        if not pos:
+            return None
+        try:
+            counts = ((self.api.observe("inventory") or {}).get("counts") or {})
+            block = self.api.observe("get_block", {"pos": pos})
+        except Exception:
+            return None
+        name = str((block or {}).get("name") or "")
+        if not name:
+            return None
+        from . import resource
+        if resource.can_mine(name, counts):
+            return None
+        need = resource.required_tool(name)
+        return {"status": "failed", "error": {"code": "wrong_tool",
+                "message": f"digging {name} needs {need}", "needed": need}}
+
     def execute(self, action: str, args: dict) -> dict:
         """Run one action and return {status, result, error}."""
+        if action == "dig":
+            refusal = self._tool_ok(args)
+            if refusal is not None:
+                return refusal
         if action == "bunker":
             return self._bunker(args)
         if action == "attack" and isinstance(args.get("then"), dict):
