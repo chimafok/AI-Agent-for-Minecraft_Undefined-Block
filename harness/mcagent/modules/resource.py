@@ -181,6 +181,7 @@ def candidates(snapshot, board=None) -> list[Candidate]:
     items = []
     items.extend(supply_candidates(snapshot))
     items.extend(tool_candidates(snapshot))
+    items.extend(cached_gather_candidates(snapshot))
     items.extend(gather_candidates(snapshot))
     items.sort(key=lambda c: c.priority, reverse=True)
     return items
