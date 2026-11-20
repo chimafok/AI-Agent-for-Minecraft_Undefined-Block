@@ -232,6 +232,9 @@ class Engine:
         self._inv_dirty = False
         counts = (snap.data.get("inventory") or {}).get("counts") or {}
 
+        # Hand the cached world to the modules that can use it (gathering picks
+        # a nearby log from it instead of issuing a fresh find_blocks).
+        snap.world_model = self.world
         task = thinking.plan(snap, goal_item=self.goal_item)
         self._watch_ore_scanner(snap, task)
         candidates = resource.candidates(snap, board=self.board, task=task)
