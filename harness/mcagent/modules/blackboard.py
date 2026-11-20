@@ -161,6 +161,20 @@ class Blackboard:
         with self._lock:
             return list(self.cache["known_drops"])
 
+    def reset_for_new_position(self) -> None:
+        """Drop every cache that only made sense around the old position.
+
+        After a big move (death, long walk) the scan cells, remembered drops
+        and station list describe another part of the world; keeping them is
+        what made the loop dig at coordinates 300 blocks behind it.
+        """
+        with self._lock:
+            self.cache["scanned"].clear()
+            self.cache["failed_targets"].clear()
+            self.cache["known_drops"] = []
+            self.cache["known_stations"] = {}
+            self.cache["loop_history"] = []
+
     def set_urgent(self, threat) -> None:
         """Safety thread flags an immediate threat; the loop preempts on it."""
         with self._lock:

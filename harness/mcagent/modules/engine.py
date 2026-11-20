@@ -55,6 +55,7 @@ class Engine:
         self.world = None
         self._model_pending = False
         self._last_failure = None
+        self._last_pos = None
         self.resources = state_mod.ResourceCache(api)
         # Any of these change the bag, so the next decision must not trust the
         # cached counts (a stale cache made the agent craft planks it already
@@ -126,6 +127,7 @@ class Engine:
         snap = state_mod.tick(self.api, self.board, since=self.events_seq,
                               step=self.step, resources=self.resources,
                               force_inventory=self._inv_dirty)
+        self._maybe_reset_for_move(snap)
         world = snap.data
         self.events_seq = max(self.events_seq,
                               (world.get("events") or {}).get("last_seq", 0))
@@ -350,6 +352,49 @@ class Engine:
                      "radius": 48, "limit": 8})
         return ("find_blocks", {"types": ["stone", "dirt"], "radius": 32,
                                 "limit": 8})
+
+    # ---- position hygiene ------------------------------------------------
+
+    def _maybe_reset_for_move(self, snap) -> None:
+        """A big position change invalidates every cached coordinate.
+
+        Death respawns, teleports and long walks all move the bot hundreds of
+        blocks; without this reset the planner kept digging at coordinates that
+        were now unloaded (not_loaded) or simply wrong.
+        """
+        pos = (snap.data.get("status") or {}).get("pos")
+        if not isinstance(pos, list) or len(pos) != 3:
+            return
+        here = (float(pos[0]), float(pos[1]), float(pos[2]))
+        last = self._last_pos
+        self._last_pos = here
+        if last is None:
+            return
+        dist = ((here[0] - last[0]) ** 2 + (here[1] - last[1]) ** 2
+                + (here[2] - last[2]) ** 2) ** 0.5
+        if dist < 32:
+            return
+        self.board.reset_for_new_position()
+        if self.world is not None:
+            try:
+                self.world.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            self.world = None
+        if self.ore_scanner is not None:
+            try:
+                self.ore_scanner.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            self.ore_scanner = None
+        # Start a fresh sweep from the new spot on the next tick.
+        try:
+            self.world = probe.WorldModel(self.api, radius=8).start(pos)
+        except Exception:  # noqa: BLE001
+            self.world = None
+        self.record({"type": "position_reset", "step": self.step,
+                     "moved": round(dist, 1), "pos": [int(v) for v in pos]})
+        self._show("A", 观察=f"位置大幅变动 {dist:.0f} 格，缓存已清空并重新扫描")
 
     # ---- ore scanner -----------------------------------------------------
 
