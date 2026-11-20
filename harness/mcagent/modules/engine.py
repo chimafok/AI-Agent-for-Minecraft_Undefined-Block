@@ -343,7 +343,16 @@ class Engine:
                 return ("find_blocks",
                         {"types": list(resource.BLOCKS_FOR["log"]),
                          "radius": 48, "limit": 8})
-            if not name or resource.can_mine(name, counts):
+            if not name:
+                return ("dig", {"pos": under, "collect": True})
+            if name in ("air", "cave_air", "void_air"):
+                # Standing on a slab/ledge: the cell below is air, so digging
+                # it is a guaranteed nothing_to_dig loop.  Look for solid
+                # ground nearby instead.
+                return ("find_blocks",
+                        {"types": ["stone", "dirt", "grass_block",
+                                   "cobblestone"], "radius": 16, "limit": 6})
+            if resource.can_mine(name, counts):
                 return ("dig", {"pos": under, "collect": True})
             # Cannot dig the ground: the fallback used to issue that dig anyway
             # and the loop lived on wrong_tool.  Gather wood for a pickaxe.
