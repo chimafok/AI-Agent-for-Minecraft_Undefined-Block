@@ -161,10 +161,15 @@ def gather_candidates(snapshot) -> list[Candidate]:
     out = []
     logs = sum(counts.get(name, 0) for name in GATHER_BLOCKS["log"])
     if logs < SURPLUS_TARGETS.get("log", 6):
-        out.append(Candidate("find_blocks",
-                             {"types": list(GATHER_BLOCKS["log"]),
-                              "radius": 48, "limit": 8},
-                             60.0, "wood below target", "gather"))
+        # Back off after an empty result instead of re-querying every tick.
+        board = getattr(snapshot, "board", None)
+        empty = (board is not None
+                 and board.failure("find_blocks", (0, 0, 0)) == "empty")
+        if not empty:
+            out.append(Candidate("find_blocks",
+                                 {"types": list(GATHER_BLOCKS["log"]),
+                                  "radius": 48, "limit": 8},
+                                 60.0, "wood below target", "gather"))
     return out
 
 
