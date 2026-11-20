@@ -244,9 +244,11 @@ class Engine:
                          "action": action, "args": args,
                          "status": outcome.get("status"),
                          "error": outcome.get("error")})
+            error = outcome.get("error") or {}
             self._show("行动", 动作=action, 参数=args,
                        结果=outcome.get("status"),
-                       错误=(outcome.get("error") or {}).get("code"))
+                       错误=(f"{error.get('code')}: {error.get('message')}"
+                             if error else None))
         finally:
             self.lock.release(kind)
 

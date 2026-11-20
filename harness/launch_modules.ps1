@@ -54,7 +54,12 @@ if (Test-Path $keyFile) {
 }
 
 # 4) Open a dedicated console window for the agent
+$stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+$runLog = Join-Path $testDir "logs\agent_$stamp.log"
+New-Item -ItemType Directory -Force -Path (Split-Path $runLog) | Out-Null
+
 $inner = @"
+`$Host.UI.RawUI.WindowTitle = "MC Agent  |  goal=$Goal  |  steps=$Steps"
 `$env:MC_AGENT_API_URL = "$ApiUrl"
 `$env:MC_AGENT_USERNAME = "$User"
 `$env:MC_AGENT_PASSWORD = "$Pass"
@@ -64,10 +69,18 @@ $inner = @"
 `$env:PYTHONIOENCODING = "utf-8"
 `$env:PYTHONUNBUFFERED = "1"
 Set-Location "$harness"
-Write-Host "=== module agent: goal=$Goal steps=$Steps seconds=$Seconds ===" -ForegroundColor Cyan
-python -B -u -m mcagent.runner --planning-mode modules --goal-item $Goal --max-steps $Steps --max-seconds $Seconds --pretty
 Write-Host ""
-Write-Host "=== agent exited; window stays open ===" -ForegroundColor Yellow
+Write-Host "==============================================" -ForegroundColor Cyan
+Write-Host "  MC agent (new modules)  goal=$Goal" -ForegroundColor Cyan
+Write-Host "  api=$ApiUrl" -ForegroundColor Cyan
+Write-Host "  model=deepseek-flash   steps=$Steps   budget=${Seconds}s" -ForegroundColor Cyan
+Write-Host "  log=$runLog" -ForegroundColor DarkGray
+Write-Host "==============================================" -ForegroundColor Cyan
+Write-Host ""
+python -B -u -m mcagent.runner --planning-mode modules --goal-item $Goal --max-steps $Steps --max-seconds $Seconds --pretty --log "$runLog"
+Write-Host ""
+Write-Host "=== agent exited (window stays open) ===" -ForegroundColor Yellow
+Write-Host "log: $runLog" -ForegroundColor DarkGray
 "@
 
 $innerFile = Join-Path $testDir "run_modules_inner.ps1"
