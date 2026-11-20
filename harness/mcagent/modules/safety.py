@@ -77,10 +77,10 @@ def _count_factor(count: int) -> float:
     if count <= 1:
         return 1.0
     if count <= 3:
-        return 1.3
+        return 1.5
     if count <= 6:
-        return 1.6
-    return 2.0
+        return 1.8
+    return 2.2
 
 
 def evaluate(snapshot, *, api=None, check_sight: bool = False) -> Threat:
