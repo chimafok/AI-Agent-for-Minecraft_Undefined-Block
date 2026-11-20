@@ -92,6 +92,16 @@ class ActionRunner:
             refusal = self._tool_ok(args)
             if refusal is not None:
                 return refusal
+            out = self._call(action, args)
+            # The drop does not teleport into the bag: walking onto the block
+            # it came from is what actually collects it.
+            if (out.get("status") == "success"
+                    and (out.get("result") or {}).get("gained")
+                    and args.get("collect") is not False):
+                pos = args.get("pos")
+                if isinstance(pos, list) and len(pos) == 3:
+                    self._call("move_to", {"pos": pos, "range": 0})
+            return out
         if action == "bunker":
             return self._bunker(args)
         if action == "smelt":
