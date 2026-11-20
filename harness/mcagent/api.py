@@ -16,7 +16,10 @@ QUERY_POST = {"find_blocks", "get_block", "get_entities", "advancements", "windo
 # a failed action and falls back to digging.
 ACTIONS = {"move_to", "dig", "place", "interact", "use_item", "attack", "pillar",
            "shoot", "craft", "window/act", "equip", "posture",
-           "dismount", "drop", "chat", "stop", "connect", "disconnect"}
+           "dismount", "drop", "chat", "stop", "connect", "disconnect",
+           # /control and /look are part of the official API too: control is the
+           # low-level key driver used for fine combat and escaping.
+           "control", "look"}
 ALLOWED = OBSERVE | QUERY_POST | ACTIONS | {"wait"}
 
 class MinecraftError(RuntimeError):
