@@ -23,7 +23,7 @@ class Engine:
     def __init__(self, api, planner=None, *, goal_item: str | None = None,
                  goal_count: int = 1, max_steps: int = 10000,
                  max_seconds: float = 8 * 3600, sleep=time.sleep,
-                 clock=time.monotonic, record=None):
+                 clock=time.monotonic, record=None, pretty: bool = False):
         self.api = api
         self.board = Blackboard()
         self.lock = ActionLock()
@@ -36,6 +36,7 @@ class Engine:
         self.sleep = sleep
         self.clock = clock
         self.record = record or (lambda row: None)
+        self.pretty = pretty
         self.step = 0
         self.events_seq = 0
         self.model = None
@@ -57,6 +58,12 @@ class Engine:
                 self.record({"type": "stop", "why": "time_budget",
                              "step": self.step})
                 return "time_budget"
+            stop = self._stop_signal()
+            if stop is not None:
+                self.record({"type": "stop", "why": "emergency_stop",
+                             "step": self.step, "signal": stop})
+                self._show("停止", reason="外部 stop")
+                return "emergency_stop"
             try:
                 result = self.tick()
                 if result == "complete":
@@ -85,6 +92,9 @@ class Engine:
             return "complete"
 
         threat = safety.evaluate(snap)
+        self._show("状态", 位置=(world.get("status") or {}).get("pos"),
+                   血=(world.get("status") or {}).get("health"),
+                   威胁=threat.level, 原因=threat.reason)
         self.record({"type": "trace", "step": self.step, "threat": {
             "level": threat.level, "score": threat.score, "code": threat.code,
             "reason": threat.reason}})
@@ -101,6 +111,26 @@ class Engine:
             return None
         self._run_locked("action", (chosen.action, chosen.args))
         return None
+
+    def _stop_signal(self):
+        """The operator's emergency stop (served by the API when available)."""
+        try:
+            result = self.api.observe("stop_signal")
+        except Exception:
+            return None
+        if isinstance(result, dict) and result.get("stop"):
+            return result.get("signal") or {}
+        return None
+
+    def _show(self, label, **fields):
+        if not self.pretty:
+            return
+        import json as _json
+        try:
+            print(_json.dumps({"type": label, **fields}, ensure_ascii=False),
+                  flush=True)
+        except Exception:
+            pass
 
     def _goal_reached(self, world) -> bool:
         if not self.goal_item:
@@ -151,6 +181,9 @@ class Engine:
                          "action": action, "args": args,
                          "status": outcome.get("status"),
                          "error": outcome.get("error")})
+            self._show("行动", 动作=action, 参数=args,
+                       结果=outcome.get("status"),
+                       错误=(outcome.get("error") or {}).get("code"))
         finally:
             self.lock.release(kind)
 

@@ -1599,6 +1599,7 @@ def main(argv=None):
             engine = Engine(api, None if opts.offline_demo else planner,
                             goal_item=opts.goal_item, goal_count=opts.goal_count,
                             max_steps=opts.max_steps, max_seconds=opts.max_seconds,
+                            pretty=opts.pretty,
                             record=lambda row: _engine_record(row, opts))
             crashes = 0
             while True:
