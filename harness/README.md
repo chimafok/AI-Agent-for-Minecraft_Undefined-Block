@@ -31,9 +31,11 @@ python -B -m mcagent.runner --offline-demo --goal-advancement minecraft:story/mi
 
 方块已挖掉且背包数量未增加时，Runner 使用 `/get_entities` 绑定新掉落物的 ID，并持续刷新其位置。`move_to` 回到原地时会记录位移与目标坐标，接着用 `open_item_access` 寻找同高度的绕路或逐阶下降。需要开路时只清理挡住站位的方块。背包数量增加才算拾取完成。已走过的阶梯可用于 `backtrack`，退回前会重查落脚点和跳跃空间。使用 `--route-from` 加上上一轮的 JSONL 路径，可在重启后重新检查日志里的已验证阶梯。[CollectBlock 掉落物追踪](https://github.com/PrismarineJS/mineflayer-collectblock/blob/master/src/CollectBlock.ts)
 
-已打通的通道和已验证的新站位会刷新采集进度。重复到达同一位置时，优先检查当前岔口的其他采集路线，再考虑沿记录回退。回退到岔口后重新规划，失败的分支会同时排除 `move_to` 和 `control`。回程缺一格支撑时，可用背包里的实心方块补回。轨迹的 `planning.model_calls` 统计请求次数，`planning.source` 记录采用模型选项或退回本地技能。
+血量降至 6 时暂停任务，先离开地形危险或敌怪，再吃背包里的食物。没有食物时优先检查周围的掉落物、成熟作物和可接近的动物。已有小麦和工作台时可做面包。血量实际回到 10 后恢复任务。找不到安全食物或等待后仍无法回血时，`plan_blocked` 会记录原因和当时的血量、饱食度。[Minecraft Agent API 食物使用](https://github.com/Zyzzyva0381/mc-agent-api/blob/main/docs/API.md#45-使用物品空放)
 
-熔炼优先使用背包中的煤、木炭或可燃木板。燃料不足时任务图会安排采煤。金镐的采收等级依据 Java 版材料数据，与木镐同级。[Voyager 熔炼技能](https://github.com/MineDojo/Voyager/blob/main/voyager/control_primitives/smeltItem.js) · [minecraft-data 方块数据](https://github.com/PrismarineJS/minecraft-data/blob/master/data/pc/1.21.4/blocks.json)
+开路时记住同一矿点的短路线，每次重新核验下一格。往返按实际站位识别，同时排除回到同一分支的 `move_to` 和 `control`。连续 24 次针对矿脉的动作没有拉近距离时，暂时改找其他矿脉。回程缺一格支撑时，可用背包里的实心方块补回。模型只在有多个可执行的恢复方案时参与选择，`forced_model.model_called` 记录此轮是否发起请求。
+
+熔炼优先使用背包中的煤、木炭或可燃木板。燃料不足时任务图会安排采煤。确认熔炉的进料与产出为空且未燃烧后，继续寻找原料。取得原料或检测到熔炉状态变化时可重新检查。金镐的采收等级依据 Java 版材料数据，与木镐同级。[Voyager 熔炼技能](https://github.com/MineDojo/Voyager/blob/main/voyager/control_primitives/smeltItem.js) · [minecraft-data 方块数据](https://github.com/PrismarineJS/minecraft-data/blob/master/data/pc/1.21.4/blocks.json)
 
 `--max-seconds` 覆盖进服、动作和恢复。日志默认写到 `test/trajectory.jsonl`。每步的 `planning.skill`、`decision`、`execution` 与 `error` 用于定位问题。`play-bot.ps1`、`run_llm.py`、`prep_stone.py` 和 `iron_agent.py` 都调用同一个 Runner。
 

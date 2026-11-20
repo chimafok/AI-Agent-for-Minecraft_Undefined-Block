@@ -4,6 +4,9 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
+from math import floor
+
+from .api import valid_position
 
 
 GATHER_FAILURE_LIMIT = 2
@@ -45,6 +48,14 @@ def spatial_attempt(decision):
         return name, (args["entity_id"],), max(2, args.get("range", 1))
     pos = args.get("pos", [args.get(axis) for axis in ("x", "y", "z")])
     return name, tuple(pos), args.get("range", 1) if name == "move_to" else None
+
+
+def movement_cell(decision):
+    """A destination cell independent of which movement command requests it."""
+    if decision["action"] not in {"move_to", "control"}:
+        return None
+    attempt = spatial_attempt(decision)
+    return tuple(map(floor, attempt[1])) if attempt and valid_position(attempt[1]) else None
 
 
 def sanitize(value, secrets=()):

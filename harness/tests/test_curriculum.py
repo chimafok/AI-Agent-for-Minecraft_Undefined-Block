@@ -5,9 +5,9 @@ from pathlib import Path
 from unittest import TestCase
 
 from mcagent.api import MinecraftError
-from mcagent.curriculum import CurriculumPlanner
-from mcagent.perception import normalize_world
-from mcagent.runner import FakeAPI, Runner
+from mcagent.curriculum import CurriculumPlanner, PlanBlocked
+from mcagent.perception import normalize_world, record_observation
+from mcagent.runner import FakeAPI, Runner, StorySimulation
 from mcagent.skills.memory import SkillMemory
 
 
@@ -22,6 +22,92 @@ def snapshot(pos, *, blocks, counts=None, entities=(), recent=()):
 
 
 class CurriculumTest(TestCase):
+    def test_eats_and_waits_for_observed_health_before_resuming_work(self):
+        class HungryGame(FakeAPI):
+            health, food = 2.33, 17
+
+            def observe(self, name, args=None):
+                if name == "status":
+                    return {**super().observe(name, args), "health": self.health, "food": self.food}
+                if name == "get_block":
+                    return {"name": "oak_log" if self.has_wood else "air", "pos": args["pos"]}
+                return super().observe(name, args)
+
+            def act(self, name, args):
+                if name == "use_item":
+                    self.actions.append(name)
+                    self.items[args["item"]] -= 1
+                    self.food = 20
+                    return {"item": args["item"], "food": self.food}
+                return super().act(name, args)
+
+        api = HungryGame()
+        api.items["bread"] = 1
+        regenerated = []
+
+        def rest(seconds):
+            self.assertEqual(seconds, 2)
+            self.assertEqual(api.actions, ["use_item"])
+            api.health += 4
+            regenerated.append(api.health)
+
+        with tempfile.TemporaryDirectory() as directory:
+            planner = CurriculumPlanner(goal_item="oak_log")
+            runner = Runner(api, planner, goal_item="oak_log", sleep=rest, max_steps=8,
+                            log_file=Path(directory) / "recover.jsonl")
+            self.assertEqual(runner.run(), "complete")
+        self.assertEqual(len(regenerated), 2)
+        self.assertEqual(api.actions, ["use_item", "dig"])
+        self.assertEqual(planner.model_calls, 0)
+
+    def test_food_search_skips_immature_crops_and_stops_when_no_safe_food_is_found(self):
+        obs = snapshot([0.5, 64, 0.5], blocks=[("stone", [1, 64, 1])], counts={"stone_pickaxe": 1})
+        obs["world"]["status"].update(health=2.33, food=17)
+        planner = CurriculumPlanner(goal_item="raw_iron")
+        history = []
+        for _ in range(3):
+            decision = planner.decide(obs)
+            self.assertIn(decision["action"], {"find_blocks", "get_entities"})
+            history.append(decision)
+            obs["recent"] = history
+        self.assertTrue(history[0]["args"]["mature"])
+        with self.assertRaisesRegex(PlanBlocked, "No safe food"):
+            planner.decide(obs)
+        record_observation(obs["world"], "find_blocks", {"blocks": [
+            {"name": "carrots", "pos": [1, 64, 0], "properties": {"age": 1}},
+            {"name": "carrots", "pos": [2, 64, 0], "properties": {"age": 7}},
+        ]})
+        self.assertEqual(planner.decide(obs), {"reason": "seek_food carrot", "action": "dig",
+                                               "args": {"pos": [2, 64, 0], "collect": True,
+                                                        "expected_item": "carrot"}})
+
+    def test_turns_existing_wheat_into_food_at_the_workbench(self):
+        table = [1, 64, 0]
+        obs = snapshot([0.5, 64, 0.5], blocks=[("crafting_table", table)], counts={"wheat": 3})
+        obs["world"]["status"].update(health=2.33, food=16)
+        decision = CurriculumPlanner(goal_item="raw_iron").decide(obs)
+        self.assertEqual(decision, {"reason": "craft bread", "action": "craft",
+                                    "args": {"item": "bread", "count": 1, "station_pos": table}})
+
+    def test_verified_empty_furnace_is_skipped_until_material_arrives(self):
+        api = StorySimulation()
+        api.blocks[api.furnace] = "furnace"
+        api.items.update(coal=1, stone_pickaxe=1)
+        with tempfile.TemporaryDirectory() as directory:
+            planner = CurriculumPlanner(goal_item="iron_ingot")
+            runner = Runner(api, planner, log_file=Path(directory) / "furnace.jsonl")
+            obs = runner.observe(1)
+            decision = planner.decide(obs)
+            self.assertEqual(decision["action"], "window/view")
+            execution = runner.executor.execute(decision, runner.world)
+            self.assertEqual(execution["status"], "success")
+            runner._record_effect(decision, execution, 1)
+            obs = runner.observe(12)
+            self.assertEqual(obs["empty_furnaces"], [api.furnace])
+            self.assertNotEqual(planner.decide(obs)["action"], "window/view")
+            api.items["raw_iron"] = 1
+            self.assertEqual(planner.decide(runner.observe(13))["action"], "window/view")
+
     def test_air_error_refreshes_the_workstation_cell_and_then_places(self):
         cell = [1, 64, 0]
         counts = {"crafting_table": 1, "oak_planks": 3, "stick": 2}

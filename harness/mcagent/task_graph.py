@@ -31,6 +31,7 @@ RECIPES = {
     "planks": {"inputs": {"log": 1}, "output": 4, "station": None},
     "stick": {"inputs": {"planks": 2}, "output": 4, "station": None},
     "crafting_table": {"inputs": {"planks": 4}, "output": 1, "station": None},
+    "bread": {"inputs": {"wheat": 3}, "output": 1, "station": "crafting_table"},
     "wooden_pickaxe": {"inputs": {"planks": 3, "stick": 2}, "output": 1, "station": "crafting_table"},
     "wooden_axe": {"inputs": {"planks": 3, "stick": 2}, "output": 1, "station": "crafting_table"},
     "wooden_shovel": {"inputs": {"planks": 1, "stick": 2}, "output": 1, "station": "crafting_table"},

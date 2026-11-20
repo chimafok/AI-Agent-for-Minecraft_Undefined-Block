@@ -5,12 +5,17 @@ from ..api import MinecraftError
 
 FOODS = {"bread", "apple", "baked_potato", "carrot", "cooked_beef", "cooked_porkchop",
          "cooked_chicken", "cooked_mutton", "cooked_rabbit", "cooked_cod", "cooked_salmon",
-         "golden_carrot", "melon_slice", "sweet_berries", "dried_kelp"}
+         "golden_carrot", "melon_slice", "sweet_berries", "dried_kelp", "beef", "porkchop", "mutton"}
 HEALING_FOODS = {"golden_apple", "enchanted_golden_apple"}
 FOODS |= HEALING_FOODS
 FOOD_PRIORITY = ("cooked_beef", "cooked_porkchop", "golden_carrot", "bread", "baked_potato",
                  "cooked_mutton", "cooked_chicken", "cooked_rabbit", "cooked_salmon", "cooked_cod", "apple",
-                 "carrot", "melon_slice", "sweet_berries", "dried_kelp", "golden_apple", "enchanted_golden_apple")
+                 "carrot", "beef", "porkchop", "mutton", "melon_slice", "sweet_berries", "dried_kelp")
+CRITICAL_HEALTH = 6
+RECOVERED_HEALTH = 10
+REGENERATION_FOOD = 18
+FOOD_CROPS = {"carrots": ("carrot", 7), "sweet_berry_bush": ("sweet_berries", 3), "wheat": ("wheat", 7)}
+FOOD_ANIMALS = {"cow": "beef", "pig": "porkchop", "sheep": "mutton"}
 SOLID_FLOORS = {"stone", "cobblestone", "deepslate", "cobbled_deepslate", "grass_block", "dirt",
                 "coarse_dirt", "rooted_dirt", "podzol", "granite", "diorite", "andesite", "stone_bricks",
                 "mossy_cobblestone", "sandstone", "red_sandstone", "netherrack", "end_stone"}
@@ -25,6 +30,19 @@ def check_status(status):
         raise MinecraftError("dead", "角色未存活或存活状态未知")
     if status.get("busy"):
         raise MinecraftError("busy", "角色正在执行其他动作")
+
+
+def food_to_eat(counts, hunger, health, rejected=()):
+    healing = ("golden_apple", "enchanted_golden_apple")
+    ordinary = FOOD_PRIORITY if type(hunger) in (int, float) and hunger < 20 else ()
+    priority = (*healing, *ordinary) if health <= CRITICAL_HEALTH else (*ordinary, *healing)
+    return next((item for item in priority if counts.get(item) and item not in rejected), None)
+
+
+def food_crop_drop(block):
+    item, age = FOOD_CROPS[block["name"]]
+    properties = block.get("properties") or {}
+    return item if block.get("mature") is True or str(properties.get("age")) == str(age) else None
 
 
 def prepare_item_action(action, args, inventory):

@@ -23,10 +23,20 @@ def _last_window(recent, pos):
     return None
 
 
-def smelt(product, pos, counts, recent):
+def furnace_is_empty(window):
+    if not isinstance(window, dict):
+        return False
+    sections, info = window.get("sections") or {}, window.get("info") or {}
+    return (sections.get("input") == [] and sections.get("output") == []
+            and info.get("burning") is False)
+
+
+def smelt(product, pos, counts, recent, *, known_empty=False):
     """Return the next decision, or None when the planner must get materials."""
     inputs = RECIPES[product]["inputs"]
     raw = next(item for item in inputs if item != "coal")
+    if known_empty and counts.get(raw, 0) < inputs[raw]:
+        return None
     target = {"pos": pos}
     inspect = {"reason": f"inspect the furnace for {product}", "action": "window/view",
                "args": {"target": target}}

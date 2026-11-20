@@ -644,10 +644,12 @@ class ActionManager:
             axes = (0, 2) if spec["horizontal"] else (0, 1, 2)
             target = spec["pos"]
             distance = math.dist([pos[i] for i in axes], [target[i] for i in axes])
+            if verification is not None:
+                verification.update(actual_pos=pos, target_pos=target, start_pos=spec["start_pos"],
+                                    dimension=context["dimension"])
             if (reach := spec.get("arrive_within")) is not None:
                 if verification is not None:
-                    verification.update(distance=distance, required_distance=reach, actual_pos=pos, target_pos=target,
-                                        start_pos=spec["start_pos"], dimension=context["dimension"])
+                    verification.update(distance=distance, required_distance=reach)
                 if enemies := spec.get("escape_from"):
                     start = spec["start_pos"]
                     gain = enemy_gap(pos, enemies) - enemy_gap(start, enemies)

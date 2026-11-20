@@ -25,7 +25,8 @@ from .config import DEFAULT_ENV_FILE, load_env_file
 from .perception import normalize_inventory, observe_world, parse_time, record_observation
 from .exploration import rank_targets
 from .executor import ActionManager
-from .recovery import GATHER_FAILURE_LIMIT, RecoveryPolicy, gathering_target, local_route, sanitize, spatial_attempt
+from .recovery import (GATHER_FAILURE_LIMIT, RecoveryPolicy, gathering_target, local_route, movement_cell,
+                       sanitize, spatial_attempt)
 from .state import RunnerLease
 from .runtime_planner import PlanningDeadline, decide_before_deadline
 from .skills.combat import nearby_hostiles, nearby_threat
@@ -35,6 +36,7 @@ from .skills.mining import MINED_MATERIALS, drop_item, failed_ore_route, ore_rou
 from .skills.navigation import (ACCESS_SKILLS, HAZARD_BLOCKS, WATER_BLOCKS, chunk_at, load_access_parents, local_walk,
                                 ore_approach_cost, remember_access_step, scout_destinations, survey_cell,
                                 terrain_damage, walk_edge)
+from .skills.smelting import furnace_is_empty
 from .skills.swimming import SwimRoute, in_water, on_dry_ground, water_cell
 from .skills.workstations import failed_crafting_table
 from .simulation import FakeAPI, StorySimulation
@@ -74,6 +76,7 @@ REPLANNABLE_ACTION_ERRORS = TARGET_FAILURES | {
 }
 BLOCK_SEARCH_MAX_AGE_SECONDS = 30
 UNSAFE_ROUTE_SECONDS = 90
+ORE_ATTEMPT_LIMIT = 24
 AUTH_ERRORS = {"invalid_token", "unauthorized", "http_401"}
 SESSION_FATAL_ERRORS = {"invalid_credentials", "no_profile", "http_403"}
 ADVANCEMENT_ID = re.compile(r"[a-z0-9_.-]+:[a-z0-9_./-]+")
@@ -274,11 +277,15 @@ class Runner:
         self._failed_skill_routes = {}
         self._failed_crafting_tables = {}
         self._failed_ore_routes = {}
+        self._deferred_veins = {}
+        self._empty_furnaces = set()
         self._gather_failures = Counter()
         self._gathering = None
         self._route_visits = Counter()
         self._route_cell = None
         self._cycle_cell = None
+        self._last_route_movement = None
+        self._blocked_route_edges = {}
         self._surveyed_chunks = {}
         self._survey_cache = {}
         self._scout_anchors = {}
@@ -387,7 +394,7 @@ class Runner:
         threat = nearby_threat(world, nearby_hostiles(world)) if isinstance(self.planner, CurriculumPlanner) else None
         damage = terrain_damage(world)
         self._top_up_sparse_blocks(world, combat=threat is not None or damage is not None)
-        gathering = self._observe_gathering(world)
+        gathering = self._observe_gathering(world, step)
         world["candidates"] = rank_targets(world)
         # 原始观察账本留给执行器验证，模型继续接收约定的精简结构。
         self.world = world
@@ -412,6 +419,20 @@ class Runner:
         self._observe_navigation(status, step)
         if self._cycle_cell is not None and self._cycle_cell == self._route_cell:
             snapshot["navigation_cycle"] = True
+        self._blocked_route_edges = {key: expiry for key, expiry in self._blocked_route_edges.items() if now < expiry}
+        route_edges = [(start, end) for dim, start, end in self._blocked_route_edges if dim == dimension]
+        if route_edges:
+            snapshot["blocked_route_edges"] = sorted(route_edges)
+        self._deferred_veins = {key: expiry for key, expiry in self._deferred_veins.items() if now < expiry}
+        deferred_veins = {}
+        for dim, item, ore in self._deferred_veins:
+            if dim == dimension:
+                deferred_veins.setdefault(item, []).append(ore)
+        if deferred_veins:
+            snapshot["deferred_veins"] = deferred_veins
+        self._refresh_empty_furnaces(world)
+        if empty := sorted(pos for dim, pos in self._empty_furnaces if dim == dimension):
+            snapshot["empty_furnaces"] = empty
         targets = [target for (dim, target), count in self._gather_failures.items()
                    if dim == dimension and count >= GATHER_FAILURE_LIMIT]
         if targets:
@@ -623,7 +644,8 @@ class Runner:
         previous = self._route_cell
         self._route_cell = cell
         self._route_visits[cell] += 1
-        self._cycle_cell = None
+        if self._cycle_cell != cell:
+            self._cycle_cell = None
         if previous is None or previous[0] != cell[0] or self._route_visits[cell] < 3 or not self.recent:
             return
         decision = self.recent[-1]
@@ -637,8 +659,61 @@ class Runner:
             self._remember_scout_failure(decision, previous[0], previous[1])
         elif local_route(decision):
             self._failed_skill_routes.setdefault(previous, set()).add(spatial_attempt(decision))
+            self._blocked_route_edges[(previous[0], previous[1], cell[1])] = self.clock() + UNSAFE_ROUTE_SECONDS
         self.record({"type": "navigation_cycle", "step": step, "position": cell[1], "skill": skill,
                      "target": gathering_target(decision)})
+
+    def _record_route_movement(self, decision, execution, step):
+        if decision["action"] not in {"move_to", "control"}:
+            return
+        proof = execution.get("verification") or {}
+        start, end = proof.get("start_pos"), proof.get("actual_pos")
+        if not proof.get("verified") or not valid_position(start) or not valid_position(end):
+            return
+        source, target = tuple(map(floor, start)), tuple(map(floor, end))
+        if source == target:
+            return
+        dimension = self.world["status"].get("dimension")
+        self._cycle_cell = None
+        if decision["reason"].partition(" ")[0] in {"evade", "leave_water", "leave_hazard"}:
+            self._last_route_movement = None
+            return
+        intended = movement_cell(decision)
+        previous = self._last_route_movement
+        self._last_route_movement = (dimension, source, target, intended)
+        if previous and previous[:3] == (dimension, target, source):
+            for landing in {source, previous[3]} - {None}:
+                self._blocked_route_edges[(dimension, target, landing)] = self.clock() + UNSAFE_ROUTE_SECONDS
+            # Observe will move its cursor to the returned cell on the next pass.
+            self._cycle_cell = (dimension, target)
+            self.record({"type": "route_reversal", "step": step, "position": target, "blocked_landing": source})
+
+    def _refresh_empty_furnaces(self, world):
+        if not self._empty_furnaces:
+            return
+        dimension = world["status"].get("dimension")
+        for block in world["blocks"]:
+            if not valid_position(block.get("pos"), block=True):
+                continue
+            key = (dimension, tuple(block["pos"]))
+            lit = (block.get("properties") or {}).get("lit")
+            if key in self._empty_furnaces and (block.get("name") != "furnace" or lit in (True, "true")):
+                self._empty_furnaces.discard(key)
+
+    def _remember_furnace_window(self, decision, execution):
+        if decision["action"] not in {"window/view", "window/act"}:
+            return
+        pos = decision["args"].get("target", {}).get("pos")
+        if not valid_position(pos, block=True):
+            return
+        window = execution.get("result") or {}
+        if decision["action"] == "window/act":
+            window = window.get("window")
+        key = (self.world["status"].get("dimension"), tuple(pos))
+        if furnace_is_empty(window):
+            self._empty_furnaces.add(key)
+        else:
+            self._empty_furnaces.discard(key)
 
     def _recover(self, error, decision, step, deadline, *, known_failure=False, retry_until_deadline=False):
         now = self.clock()
@@ -703,6 +778,8 @@ class Runner:
 
     def _reset_session(self):
         self.executor.reset_session()
+        if isinstance(self.planner, CurriculumPlanner):
+            self.planner.reset_recovery()
         self.known_positions.clear()
         self.recent.clear()
         self._recent_attempts.clear()
@@ -711,10 +788,14 @@ class Runner:
         self._failed_skill_routes.clear()
         self._failed_crafting_tables.clear()
         self._failed_ore_routes.clear()
+        self._deferred_veins.clear()
+        self._empty_furnaces.clear()
         self._gather_failures.clear()
         self._gathering = None
         self._route_visits.clear()
         self._route_cell = self._cycle_cell = None
+        self._last_route_movement = None
+        self._blocked_route_edges.clear()
         self._surveyed_chunks.clear()
         self._survey_cache.clear()
         self._scout_anchors.clear()
@@ -803,9 +884,15 @@ class Runner:
         if self._loop_pending:
             self._loop_pending = False
             decide = getattr(self.planner, "force_model", None)
+        previous_calls = getattr(self.planner, "model_calls", None)
+        try:
+            raw = decide_before_deadline(decide or self.planner.decide, snapshot, deadline=deadline, clock=self.clock)
+        finally:
             if decide is not None:
-                self.record({"type": "forced_model", "step": step})
-        raw = decide_before_deadline(decide or self.planner.decide, snapshot, deadline=deadline, clock=self.clock)
+                attempted = {"type": "forced_model", "step": step}
+                if previous_calls is not None:
+                    attempted["model_called"] = self.planner.model_calls > previous_calls
+                self.record(attempted)
         decision = decode_decision(json.dumps(raw, ensure_ascii=False))
         self._record_strategy_probes(decision.pop("observations", []), snapshot)
         return decision
@@ -822,16 +909,27 @@ class Runner:
                     and dist((x + 0.5, z + 0.5), (drop["pos"][0], drop["pos"][2])) <= 5),
                    key=lambda drop: dist(drop["pos"], (x + 0.5, y, z + 0.5)), default=None)
 
-    def _observe_gathering(self, world):
+    def _observe_gathering(self, world, step):
         gathering = self._gathering
         if not gathering:
             return None
-        if (gathering["dimension"] != world["status"].get("dimension") or gathering["attempts"] >= 24
-                or self.clock() >= gathering["expires"]):
+        if gathering["dimension"] != world["status"].get("dimension"):
+            self._gathering = None
+            return None
+        if gathering["attempts"] >= ORE_ATTEMPT_LIMIT:
+            if gathering["phase"] == "ore":
+                key = (gathering["dimension"], gathering["item"], gathering["pos"])
+                self._deferred_veins[key] = self.clock() + UNSAFE_ROUTE_SECONDS
+                self.record({"type": "defer_vein", "step": step, "item": key[1], "position": key[2],
+                             "attempts_without_progress": gathering["attempts"]})
+            self._gathering = None
+            return None
+        if self.clock() >= gathering["expires"]:
             self._gathering = None
             return None
         if gathering["phase"] == "ore":
-            return {"phase": "ore", "item": gathering["item"], "pos": gathering["pos"]}
+            return {"phase": "ore", "item": gathering["item"], "pos": gathering["pos"],
+                    **({"route": gathering["route"]} if gathering.get("route") else {})}
         if world["inventory"]["counts"].get(gathering["item"], 0) > gathering["before"]:
             self._gathering = None
             return None
@@ -881,56 +979,51 @@ class Runner:
                     and error.get("details", {}).get("cause") != "hurt"):
                 gathering["failed_cell"] = tuple(map(floor, observed["drop_pos"]))
         elif pos is not None and execution["status"] != "unknown":
-            if gathering and gathering["phase"] == "ore" and gathering["pos"] == pos:
+            if not gathering or gathering["phase"] != "ore" or gathering["pos"] != pos:
+                start = snapshot["world"]["status"].get("pos")
+                gathering = self._gathering = {"phase": "ore", "item": item, "pos": pos, "dimension": dimension,
+                                               "attempts": 0, "expires": self.clock() + UNSAFE_ROUTE_SECONDS}
+                if valid_position(start):
+                    gathering.update(best_distance=dist(start, pos), approach_best=ore_approach_cost(start, pos))
+            if (execution.get("error") or {}).get("details", {}).get("cause") != "hurt":
                 gathering["attempts"] += 1
-            else:
-                self._gathering = {"phase": "ore", "item": item, "pos": pos, "dimension": dimension,
-                                   "attempts": 1, "expires": self.clock() + 90}
+            gathering["route"] = (self.planner.last_info.get("ore_route", ())
+                                  if execution["status"] == "success" else ())
 
     def _record_effect(self, decision, execution, step):
         skill = decision["reason"].partition(" ")[0]
-        if skill == "survey" and isinstance((execution.get("result") or {}).get("blocks"), list):
+        proof = execution.get("verification") or {}
+        if proof.get("verified"):
+            self._record_route_movement(decision, execution, step)
+            self._remember_furnace_window(decision, execution)
+        if skill in {"survey", "seek_food"} and decision["action"] == "find_blocks" and isinstance(
+                (execution.get("result") or {}).get("blocks"), list):
             status = self.world["status"]
             if valid_position(status.get("pos")):
                 args = decision["args"]
                 key = (status.get("dimension"), survey_cell(status["pos"]), tuple(args["types"]), args["radius"])
                 self._survey_cache[key] = self.clock() + BLOCK_SEARCH_MAX_AGE_SECONDS
-        if skill == "seek_ore" and self._gathering:
-            end = execution["verification"].get("actual_pos")
-            if valid_position(end):
-                cost = ore_approach_cost(end, self._gathering["pos"])
-                if cost < self._gathering.get("approach_best", float("inf")):
-                    self._gathering.update(approach_best=cost, attempts=0, expires=self.clock() + 90)
-                    self._route_visits.clear()
-                    self._cycle_cell = None
-        if skill in {"collect", "pick_up", "craft", "smelt"} and execution.get("verification", {}).get("verified"):
+        if skill in {"seek_ore", "open_ore_access", "approach_resource"} and self._gathering:
+            self._record_ore_progress(skill, proof)
+        if proof.get("verified") and proof.get("kind") in {"inventory_gain", "dig", "window_ops"}:
             if target := gathering_target(decision):
                 self._gather_failures.pop((self.world["status"].get("dimension"), target), None)
             self._route_visits.clear()
             self._route_cell = self._cycle_cell = None
+            self._last_route_movement = None
         if skill in ACCESS_SKILLS or skill == "backtrack":
-            proof = execution.get("verification", {})
             progressed = proof.get("verified") and proof.get("kind") in {"block_cleared", "block_placed"}
             edge = walk_edge(decision, execution, self.world["status"])
             if edge:
                 key, source, target = edge
                 parents = self._access_parents.setdefault(key, {})
                 if skill in ACCESS_SKILLS:
-                    progressed = remember_access_step(parents, source, target)
+                    progressed = remember_access_step(parents, source, target) or progressed
                 elif skill == "backtrack" and parents.get(source) == target:
                     down = {"action": "move_to", "args": local_walk(source)}
                     route = self._failed_skill_routes.setdefault((key[1], target), set())
                     route.update((spatial_attempt(down), ("control", source, None)))
-            if skill == "open_ore_access" and self._gathering and self._gathering["phase"] == "ore":
-                ore = self._gathering["pos"]
-                start, end = proof.get("start_pos"), proof.get("actual_pos")
-                if proof.get("verified") and valid_position(start) and valid_position(end):
-                    previous = self._gathering.get("best_distance", dist(start, ore))
-                    distance = dist(end, ore)
-                    if distance < previous - 0.5:
-                        self._gathering["best_distance"] = distance
-                        progressed = True
-            if progressed:
+            if progressed and skill == "open_item_access":
                 self._route_visits.clear()
                 self._cycle_cell = None
                 if self._gathering:
@@ -941,6 +1034,19 @@ class Runner:
                 learn(decision, execution)
             except (OSError, sqlite3.Error) as exc:
                 self.record({"type": "skill_memory_error", "step": step, "error": {"message": str(exc)}})
+
+    def _record_ore_progress(self, skill, proof):
+        gathering = self._gathering
+        end = proof.get("actual_pos")
+        if gathering["phase"] != "ore" or not proof.get("verified") or not valid_position(end):
+            return
+        ore = gathering["pos"]
+        if skill == "seek_ore":
+            key, cost, threshold = "approach_best", ore_approach_cost(end, ore), 0.25
+        else:
+            key, cost, threshold = "best_distance", dist(end, ore), 0.5
+        if cost < gathering.get(key, float("inf")) - threshold:
+            gathering.update({key: cost, "attempts": 0, "expires": self.clock() + UNSAFE_ROUTE_SECONDS})
 
     def _record_strategy_probes(self, probes, snapshot):
         skill = getattr(self.planner, "skill", None)

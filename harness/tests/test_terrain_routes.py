@@ -5,8 +5,8 @@ from math import dist
 from pathlib import Path
 from unittest import TestCase
 
-from mcagent.curriculum import CurriculumPlanner, SkillLibrary
-from mcagent.runner import FakeAPI, Runner
+from mcagent.curriculum import CurriculumPlanner, SkillLibrary, SkillStep
+from mcagent.runner import FakeAPI, ORE_ATTEMPT_LIMIT, Runner
 from mcagent.skills.navigation import descent_step, load_access_parents
 from test_curriculum import snapshot
 
@@ -26,6 +26,50 @@ class TerrainGame(FakeAPI):
 
 
 class TerrainRouteTest(TestCase):
+    def test_nonprogressing_ore_opening_defers_the_whole_nearby_vein(self):
+        ore = (0, 64, 4)
+        api = TerrainGame()
+        api.pos, api.terrain = [0.5, 64, 0.5], {ore: "iron_ore", (1, 64, 4): "iron_ore",
+                                               (1, 64, -1): "iron_ore"}
+        api.items["stone_pickaxe"] = 1
+        with tempfile.TemporaryDirectory() as directory:
+            planner = CurriculumPlanner(goal_item="raw_iron")
+            runner = Runner(api, planner, log_file=Path(directory) / "vein.jsonl")
+            obs = runner.observe(1)
+            planner.last_info = {"ore": ore}
+            action = {"reason": "open_ore_access raw_iron", "action": "get_block", "args": {"pos": [0, 65, 1]}}
+            effect = {"status": "success", "verification": {"verified": True, "kind": "observation"}}
+            for step in range(1, ORE_ATTEMPT_LIMIT + 1):
+                runner._remember_gathering(action, effect, obs)
+                runner._record_effect(action, effect, step)
+            obs = runner.observe(ORE_ATTEMPT_LIMIT + 1)
+            self.assertEqual(obs["deferred_veins"], {"raw_iron": [ore]})
+            self.assertNotIn("gathering", obs)
+            planner.decide(obs)
+            self.assertEqual(planner.last_info["ore"], (1, 64, -1))
+
+    def test_reversed_walking_edge_cannot_be_retried_with_another_command(self):
+        api = TerrainGame()
+        a, b = [0, 64, 0], [1, 63, 0]
+        api.pos, api.terrain = a, {(0, 63, 0): "dirt", (1, 62, 0): "stone"}
+        with tempfile.TemporaryDirectory() as directory:
+            planner = CurriculumPlanner(goal_item="raw_iron")
+            runner = Runner(api, planner, log_file=Path(directory) / "reversal.jsonl")
+            runner.observe(1)
+            out = {"reason": "seek_ore raw_iron", "action": "move_to", "args": {"pos": b}}
+            back = {"reason": "escape_terrain raw_iron", "action": "control", "args": {"land_at": a}}
+            for step, (decision, start, end) in enumerate(((out, a, b), (back, b, a)), 1):
+                runner._record_effect(decision, {"status": "success", "verification": {
+                    "verified": True, "kind": "position", "start_pos": start, "actual_pos": end,
+                }}, step)
+            obs = runner.observe(3)
+            self.assertTrue(obs["navigation_cycle"])
+            self.assertEqual(obs["blocked_route_edges"], [(tuple(a), tuple(b))])
+            skills = SkillLibrary(obs)
+            for action, args in (("move_to", {"pos": b}), ("control", {"land_at": b})):
+                self.assertFalse(skills.allowed(SkillStep("open_ore_access", "raw_iron", action, args)))
+                self.assertTrue(skills.allowed(SkillStep("evade", "zombie", action, args)))
+
     def test_three_failed_routes_offer_local_exits_to_the_model_in_hybrid_mode(self):
         class Model:
             timeout = 1

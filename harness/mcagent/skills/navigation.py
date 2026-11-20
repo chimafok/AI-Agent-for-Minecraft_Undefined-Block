@@ -301,14 +301,15 @@ def mining_floor(target, blocks, counts, expected, allowed):
     return None
 
 
-def descent_step(feet, goal, blocks, counts, allowed, *, reserved=(), max_depth=MAX_DESCENT, repair=False):
+def descent_step(feet, goal, blocks, counts, allowed, *, reserved=(), max_depth=MAX_DESCENT, repair=False,
+                 route=None):
     """Find a way around a ledge or confirm a lower landing before opening it."""
     if not can_descend(feet, goal, max_depth=max_depth):
         return None
     def closer_below(cell):
         return cell[1] < feet[1] and dist(cell, goal) < dist(feet, goal)
 
-    if action := _short_route(feet, blocks, counts, allowed, closer_below, reserved):
+    if action := _short_route(feet, blocks, counts, allowed, closer_below, reserved, route=route):
         return action
     x, y, z = feet
     gx, _, gz = goal
@@ -370,32 +371,35 @@ def _neighbors(cell, blocks, counts, reserved, *, clear=True):
                 yield landing, clearance, 1 + cost + abs(dy) * 0.4
 
 
-def _short_route(feet, blocks, counts, allowed, reaches, reserved):
+def _short_route(feet, blocks, counts, allowed, reaches, reserved, *, route=None):
     """Compare short three-dimensional routes by movement, probes and digging."""
     order = count()
-    frontier = [(0, 0, next(order), feet, None)]
+    frontier = [(0, 0, next(order), (feet,), None)]
     visited = set()
     while frontier:
-        cost, length, _, cell, first = heappop(frontier)
+        cost, length, _, path, first = heappop(frontier)
+        cell = path[-1]
         if (cell, length) in visited:
             continue
         visited.add((cell, length))
         if first is not None and reaches(cell):
+            if route is not None:
+                route.extend(path)
             return first
         if length == LOCAL_ROUTE_LENGTH:
             continue
         for landing, clearance, weight in _neighbors(cell, blocks, counts, reserved):
-            if landing == feet or (landing, length + 1) in visited:
+            if landing in path or (landing, length + 1) in visited:
                 continue
             action = first or _terrain_step(landing, clearance, blocks, counts, allowed, clear=True,
                                             reserved=reserved, jump_from=feet,
                                             prefer_control=landing[1] == feet[1])
             if action:
-                heappush(frontier, (cost + weight, length + 1, next(order), landing, action))
+                heappush(frontier, (cost + weight, length + 1, next(order), (*path, landing), action))
     return None
 
 
-def mining_stance(feet, ore, blocks, counts, allowed, *, reserved=()):
+def mining_stance(feet, ore, blocks, counts, allowed, *, reserved=(), route=None):
     """Move to a nearby dry position with an unobstructed view of the block."""
     target = tuple(ore)
     center = [axis + 0.5 for axis in target]
@@ -414,8 +418,13 @@ def mining_stance(feet, ore, blocks, counts, allowed, *, reserved=()):
         return True
 
     if dist(feet, ore) <= LOCAL_ROUTE_LENGTH + 3 and not reaches(feet):
-        return _short_route(feet, blocks, counts, allowed, reaches, set(reserved) | {target})
+        return _short_route(feet, blocks, counts, allowed, reaches, set(reserved) | {target}, route=route)
     return None
+
+
+def mining_route_step(feet, landing, blocks, counts, allowed, *, reserved):
+    return _terrain_step(landing, step_clearance(feet, landing), blocks, counts, allowed,
+                         clear=True, reserved=reserved, jump_from=feet)
 
 
 def pickup_step(feet, goal, blocks, counts, allowed, *, reserved=()):
