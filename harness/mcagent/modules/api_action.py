@@ -146,6 +146,17 @@ class ActionRunner:
                                "no crafting table within reach")
             table = blocks[0]["pos"]
 
+        # A previous failed attempt may have left items on the grid (they are
+        # then missing from the bag, which looked like a phantom inventory).
+        # Sweep the table clean before placing anything.
+        cleanup = [{"op": "take", "from": "grid"},
+                   {"op": "take", "from": "output"}]
+        try:
+            self._call("window/act", {"target": {"pos": table},
+                                      "ops": cleanup})
+        except (MinecraftError, TransportError, ValueError):
+            pass
+
         def concrete(material: str):
             if material == "planks":
                 return next((n for n in self._PLANKS if counts.get(n, 0) > 0),
@@ -168,6 +179,12 @@ class ActionRunner:
         ops.append({"op": "take", "from": "output"})
         out = self._call("window/act", {"target": {"pos": table}, "ops": ops})
         if out.get("status") != "success":
+            # Do not leave ingredients on the table: put them back first.
+            try:
+                self._call("window/act", {"target": {"pos": table},
+                                          "ops": cleanup})
+            except (MinecraftError, TransportError, ValueError):
+                pass
             return out
         result = out.get("result") or {}
         return {"status": "success",
