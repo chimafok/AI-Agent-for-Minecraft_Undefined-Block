@@ -444,6 +444,16 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
                                      f"tunnel toward {nxt}", "route"))
                 return out
         wanted = set(BLOCKS_FOR[nxt])
+        # A block already seen by the WorldModel is the cheapest target: no
+        # extra find_blocks round trip, and it is by construction the nearest.
+        model = getattr(snapshot, "world_model", None)
+        if model is not None:
+            hit = model.find(wanted, origin=pos, max_dist=24) if isinstance(pos, list) else None
+            if hit and can_mine(hit["name"], counts):
+                out.append(Candidate("dig",
+                                     {"pos": hit["pos"], "collect": True},
+                                     85.0, f"route: cached {hit['name']}",
+                                     "route"))
         if board is not None:
             for block in board.drops()[:2]:
                 name = str(block.get("name") or "")

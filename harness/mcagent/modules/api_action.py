@@ -130,6 +130,11 @@ class ActionRunner:
         if action == "dig":
             dug = str(result.get("dug") or "")
             gained = result.get("gained") or {}
+            warning = str(result.get("warning") or "")
+            if warning:
+                # The server tells us the tool is about to break.  Surface it
+                # as a soft signal so the tool chain can prepare a replacement.
+                self.last_warning = warning
             if dug in self._VALUABLE_BLOCKS and not gained:
                 return _failed("no_drop", f"dug {dug} but got no drop")
         if action == "craft":
@@ -487,6 +492,15 @@ class ActionRunner:
                 if outcome.get("status") != "success":
                     return outcome
                 dug += 1
+            # If we just opened into a hole above head height, seal it with a
+            # block from the bag: that is where mobs drop in from.
+            cap = self._cap_block()
+            if cap is not None:
+                above = [x + dx, y + 2, z + dz]
+                probe_cell = self._safe_probe(above)
+                if str(probe_cell.get("name") or "") in (
+                        "air", "cave_air", "void_air"):
+                    self._call("place", {"item": cap, "pos": above})
             self._call("move_to", {"pos": [x + dx, y, z + dz], "range": 0})
             self.sleep(0.2)
         return {"status": "success", "result": {"tunnel": dug}, "error": None}

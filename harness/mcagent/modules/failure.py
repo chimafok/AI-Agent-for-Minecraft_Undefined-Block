@@ -15,6 +15,9 @@ from ..api import MinecraftError, TransportError
 
 
 RETARGET_CODES = {
+    # The pickaxe/axe snapped: the tool chain will simply craft a new one, so
+    # retarget instead of retrying the same dig with a missing tool.
+    "tool_broke", "tool_broken", "no_tool", "tool_required",
     # The dig was refused because the pickaxe tier is too low: do not repeat
     # the same dig, switch to crafting/another target instead.
     "wrong_tool", "nothing_to_dig", "not_diggable", "invalid_target",
