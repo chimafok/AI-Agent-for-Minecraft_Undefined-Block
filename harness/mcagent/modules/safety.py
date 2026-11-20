@@ -8,6 +8,8 @@ weight when line of sight is blocked.
 """
 from __future__ import annotations
 
+import threading
+
 from dataclasses import dataclass
 
 from . import probe
@@ -175,3 +177,51 @@ def wants_flee(threat: Threat, snapshot, *, food_low: bool = False) -> bool:
     if threat.count > 3:
         return True
     return False
+
+
+class SafetyMonitor(threading.Thread):
+    """Continuous danger watch that can preempt whatever the loop is doing.
+
+    The tick-level check only runs between actions, so a long dig or a walk
+    into a creeper was invisible until it finished.  This thread polls the
+    nearby entities every 0.5s and, on a high threat, records it and fires
+    /stop to break the running action immediately.
+    """
+
+    def __init__(self, api, board, *, interval: float = 0.5, radius: int = 16):
+        super().__init__(name="safety-monitor", daemon=True)
+        self.api = api
+        self.board = board
+        self.interval = interval
+        self.radius = radius
+        self._stop_event = threading.Event()
+        self.last_threat = None
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    def run(self) -> None:  # noqa: D401 - thread body
+        while not self._stop_event.is_set():
+            try:
+                result = self.api.observe("get_entities",
+                                          {"radius": self.radius}) or {}
+                entities = result.get("entities") or []
+                threat = evaluate(ThreatSnapshot(entities))
+                self.last_threat = threat
+                if threat.level == "high":
+                    self.board.set_urgent(threat)
+                    try:
+                        self.api.act("stop", {})
+                    except Exception:  # noqa: BLE001 - stop may race a timeout
+                        pass
+            except Exception:  # noqa: BLE001 - a watcher must never die
+                pass
+            self._stop_event.wait(self.interval)
+
+
+class ThreatSnapshot:
+    """Minimal snapshot shim so evaluate() can score a raw entity list."""
+
+    def __init__(self, entities):
+        self.data = {"status": {"health": 20}, "inventory": {"counts": {}},
+                     "entities": entities, "events": {"events": []}}

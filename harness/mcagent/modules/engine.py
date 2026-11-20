@@ -67,6 +67,12 @@ class Engine:
     # ---- main loop -------------------------------------------------------
 
     def run(self):
+        if self.safety_monitor is None:
+            try:
+                self.safety_monitor = safety.SafetyMonitor(self.api, self.board)
+                self.safety_monitor.start()
+            except Exception:  # noqa: BLE001
+                self.safety_monitor = None
         started = self.clock()
         while True:
             self.step += 1

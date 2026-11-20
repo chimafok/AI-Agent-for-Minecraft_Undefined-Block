@@ -44,7 +44,8 @@ class Blackboard:
             "scanned": set(),          # cells already probed by the ore scanner
             "failed_targets": {},      # (kind, pos) -> (code, at)
             "known_stations": {},      # name -> [pos, ...]
-            "known_drops": [],         # [{name, pos, dist}]
+            "known_drops": [],
+        "urgent": None,         # [{name, pos, dist}]
             "completed": set(),        # finished objective ids
             "loop_history": [],        # recent (action, error) for loop detection
         }
@@ -159,6 +160,21 @@ class Blackboard:
     def drops(self) -> list:
         with self._lock:
             return list(self.cache["known_drops"])
+
+    def set_urgent(self, threat) -> None:
+        """Safety thread flags an immediate threat; the loop preempts on it."""
+        with self._lock:
+            self.cache["urgent"] = threat
+
+    def pop_urgent(self):
+        with self._lock:
+            threat = self.cache.get("urgent")
+            self.cache["urgent"] = None
+            return threat
+
+    def urgent(self):
+        with self._lock:
+            return self.cache.get("urgent")
 
     def set_stations(self, stations) -> None:
         """Remember where the nearby crafting tables / furnaces / chests are."""

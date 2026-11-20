@@ -21,17 +21,16 @@ Get-Process python -ErrorAction SilentlyContinue | Where-Object {
 } | ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
 Start-Sleep -Milliseconds 800
 
-$before = @(Get-ChildItem $logs -Filter "agent_*.log" -ErrorAction SilentlyContinue |
-            Select-Object -ExpandProperty FullName)
+$startedAt = Get-Date
 
 powershell -ExecutionPolicy Bypass -File $launch -Goal $Goal -Steps $Steps -Seconds $Seconds | Out-Null
 
-# Find the log the launcher just created.
+# Find the log the launcher just created (newer than our start time).
 $log = $null
-for ($i = 0; $i -lt 20; $i++) {
+for ($i = 0; $i -lt 30; $i++) {
     Start-Sleep -Milliseconds 500
     $log = Get-ChildItem $logs -Filter "agent_*.log" -ErrorAction SilentlyContinue |
-           Where-Object { $before -notcontains $_.FullName } |
+           Where-Object { $_.LastWriteTime -ge $startedAt.AddSeconds(-2) } |
            Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if ($log) { break }
 }
