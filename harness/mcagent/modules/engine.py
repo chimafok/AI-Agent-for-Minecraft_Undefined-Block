@@ -40,6 +40,8 @@ class Engine:
         self.step = 0
         self.events_seq = 0
         self.model = None
+        self._bunker_failures = 0
+        self._bunker_disabled_until = 0.0
         if planner is not None:
             from .llm import ModelFallback
             self.model = ModelFallback(planner, sleep=sleep, clock=clock)
@@ -142,10 +144,20 @@ class Engine:
 
     def _combat_step(self, snap, threat):
         count = threat.count
+        # A bunker that cannot be dug (open shaft under the feet) must not be
+        # retried forever: disable it for a while and fall back to fighting or
+        # running, otherwise the loop repeats the same failed action.
+        bunker_ok = (self._bunker_failures < 2
+                     or self.clock() >= self._bunker_disabled_until)
         if safety.wants_flee(threat, snap) or count > 3:
             self.record({"type": "decision", "step": self.step,
                          "action": "flee", "reason": threat.reason})
-            return combat.flee(self.api, snap, threat)
+            action = combat.flee(self.api, snap, threat)
+            if action[0] == "bunker" and not bunker_ok:
+                # Cannot bunker: run away with control instead.
+                return ("control", {"back": True, "sprint": True, "ms": 900,
+                                    "wait": True})
+            return action
         shield = bool(((snap.data.get("inventory") or {}).get("counts") or {})
                       .get("shield"))
         self.record({"type": "decision", "step": self.step,
@@ -188,6 +200,9 @@ class Engine:
             self.lock.release(kind)
 
     def _handle_failure(self, action: str, error: dict) -> None:
+        if action == "bunker":
+            self._bunker_failures += 1
+            self._bunker_disabled_until = self.clock() + 60.0
         plan = self.failures.handle(action, error, self.board)
         self.record({"type": "failure", "step": self.step, "action": action,
                      "error": error, "plan": plan})
