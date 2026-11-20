@@ -69,6 +69,17 @@ class ActionRunner:
         name = str((block or {}).get("name") or "")
         if not name:
             return None
+        # Standing next to lava while digging is how the first run burned to
+        # death; refuse the dig and let the planner pick another spot.
+        try:
+            from . import probe
+            lava = probe.lava_nearby(self.api, radius=5)
+        except (MinecraftError, TransportError, ValueError):
+            lava = None
+        if lava and (lava.get("dist") or 99) <= 3:
+            return _failed("lava_nearby",
+                           f"lava {lava.get('dist')} blocks away at "
+                           f"{lava.get('pos')}")
         from . import resource
         need = resource.required_tool(name)
         if need is None:

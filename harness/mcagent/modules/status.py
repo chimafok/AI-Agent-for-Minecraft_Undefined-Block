@@ -68,6 +68,39 @@ def _normalize_inventory(world: dict) -> None:
     world["inventory"] = inventory
 
 
+class ResourceCache:
+    """Inventory read on a timer instead of on every tick.
+
+    Polling the bag every loop kept producing half-updated views and cost an
+    HTTP call per step.  Read it at most once per ``interval`` seconds; a
+    planner that needs the exact truth (right before crafting) calls
+    ``get(force=True)``.
+    """
+
+    def __init__(self, api, *, interval: float = 30.0, clock=None):
+        import time as _time
+        self.api = api
+        self.interval = interval
+        self.clock = clock or _time.monotonic
+        self._data = None
+        self._stamp = -1e9
+
+    def get(self, force: bool = False) -> dict:
+        now = self.clock()
+        if force or self._data is None or (now - self._stamp) >= self.interval:
+            try:
+                raw = self.api.observe("inventory", None) or {}
+                self._data = normalize_inventory(raw)
+                self._stamp = now
+            except Exception:  # noqa: BLE001 - keep the last good copy
+                if self._data is None:
+                    self._data = {"items": [], "counts": {}}
+        return self._data
+
+    def age(self) -> float:
+        return self.clock() - self._stamp
+
+
 def status(snapshot: Snapshot | None) -> dict:
     """Shorthand: the status block of a snapshot."""
     if snapshot is None:

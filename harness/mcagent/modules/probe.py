@@ -190,6 +190,20 @@ def line_of_sight(api, home, target, samples: int = 6) -> dict:
     return {"blocked": False}
 
 
+def lava_nearby(api, *, radius: int = 10, limit: int = 3):
+    """Nearest lava around the bot; used to keep the agent off knife edges."""
+    try:
+        found = api.observe("find_blocks", {"types": ["lava", "flowing_lava"],
+                                            "radius": radius, "limit": limit})
+    except (MinecraftError, TransportError, ValueError):
+        return None
+    blocks = (found or {}).get("blocks") or []
+    if not blocks:
+        return None
+    blocks.sort(key=lambda b: b.get("dist") or 99)
+    return blocks[0]
+
+
 def nearby_stations(api, *, radius: int = 16, kinds=("crafting_table", "furnace", "chest")) -> dict:
     """Find placed workstations around the bot (independent of the snapshot)."""
     try:

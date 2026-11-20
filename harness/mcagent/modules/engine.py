@@ -50,6 +50,7 @@ class Engine:
         self.step = 0
         self.events_seq = 0
         self.model = None
+        self.resources = state_mod.ResourceCache(api)
         self._bunker_failures = 0
         self._bunker_disabled_until = 0.0
         if planner is not None:
@@ -135,9 +136,18 @@ class Engine:
         bag_text = "、".join(f"{k}x{v}" for k, v in (key_items or {}).items()) or "空"
         threat_text = (f"{threat.level}（{threat.score:.0f} 分，{threat.count} 只怪）"
                        if threat.level != "none" else "安全")
+        lava_text = None
+        if self.step % 4 == 1:
+            try:
+                lava = probe.lava_nearby(self.api, radius=10)
+                if lava:
+                    lava_text = f"岩浆 {lava.get('dist')} 格"
+            except (MinecraftError, TransportError, ValueError):
+                pass
         self._show("A", 观察=f"位置{pos_text} 血{liquify(status_block.get('health'))} "
                             f"饥饿{liquify(status_block.get('food'))} "
-                            f"背包[{bag_text}] 威胁={threat_text}",
+                            f"背包[{bag_text}] 威胁={threat_text}"
+                            + (f" 危险：{lava_text}" if lava_text else ""),
                    原因=threat.reason or None)
         self.record({"type": "trace", "step": self.step, "threat": {
             "level": threat.level, "score": threat.score, "code": threat.code,
@@ -150,16 +160,13 @@ class Engine:
             self._run_locked("combat", action)
             return None
 
-        # The snapshot can be a second or two old by the time we decide, and
-        # crafting consumes items in between: read the live bag once so the
-        # planner is not acting on a stale count (this exact staleness made it
-        # "craft a table" with 2 planks in the bag).
+        # Resource cache: refreshed every 30s, or on demand right before an
+        # action that consumes items.  This replaces the per-tick inventory
+        # read that kept swinging between stale values.
         try:
-            live = self.api.observe("inventory")
-            if isinstance(live, dict):
-                snap.data["inventory"] = state_mod.normalize_inventory(live)
-                counts = snap.data["inventory"]["counts"]
-        except (MinecraftError, TransportError, ValueError):
+            snap.data["inventory"] = self.resources.get()
+            counts = snap.data["inventory"].get("counts") or {}
+        except Exception:  # noqa: BLE001
             pass
 
         task = thinking.plan(snap, goal_item=self.goal_item)
@@ -186,19 +193,28 @@ class Engine:
             return result.get("signal") or {}
         return None
 
+    _COLORS = {"A": "\033[36m", "B": "\033[33m", "C": "\033[32m",
+               "S": "\033[35m"}
+
     def _show(self, label, **fields):
         if not self.pretty:
             return
         import json as _json
+        import textwrap
         row = {"type": label, **fields}
-        # Mirror the human line into the trajectory log: the console window is
-        # not always visible, and the log is what gets analysed afterwards.
         try:
             self.record({"type": "console", **row})
         except Exception:
             pass
+        color = self._COLORS.get(label, "")
+        reset = "\033[0m" if color else ""
         try:
-            print(_json.dumps(row, ensure_ascii=False), flush=True)
+            line = _json.dumps(row, ensure_ascii=False)
+            # Long observation lines are unreadable on one row: wrap them and
+            # colour each tag so A/B/C/S stand apart while watching.
+            for index, chunk in enumerate(textwrap.wrap(line, width=110) or [line]):
+                prefix = f"{label}| " if index == 0 else "   "
+                print(f"{color}{prefix}{chunk}{reset}", flush=True)
         except Exception:
             pass
 
@@ -243,6 +259,15 @@ class Engine:
                 name = str(block.get("name") or "")
             except (MinecraftError, TransportError, ValueError):
                 name = ""
+            lava = None
+            try:
+                lava = probe.lava_nearby(self.api, radius=5)
+            except (MinecraftError, TransportError, ValueError):
+                pass
+            if lava and (lava.get("dist") or 99) <= 3:
+                return ("find_blocks",
+                        {"types": list(resource.BLOCKS_FOR["log"]),
+                         "radius": 48, "limit": 8})
             if not name or resource.can_mine(name, counts):
                 return ("dig", {"pos": under, "collect": True})
             # Cannot dig the ground: the fallback used to issue that dig anyway
