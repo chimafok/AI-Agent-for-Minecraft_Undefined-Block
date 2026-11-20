@@ -77,6 +77,12 @@ def evaluate(snapshot, *, api=None, check_sight: bool = False) -> Threat:
             continue
         if entity.get("type") != "hostile" and entity.get("name") not in TYPE_SCORE:
             continue
+        dist = entity.get("dist")
+        # Mobs more than 16 blocks away are not a threat yet; letting the whole
+        # entity list in made 12 far-away zombies read as "high" and froze the
+        # loop into fleeing forever.
+        if isinstance(dist, (int, float)) and dist > 16:
+            continue
         hostiles.append(entity)
     if not hostiles:
         # A hurt event without a visible mob still means something attacked us.
@@ -99,6 +105,10 @@ def evaluate(snapshot, *, api=None, check_sight: bool = False) -> Threat:
         elif dist < 20:
             score += 5
         score += TYPE_SCORE.get(name, 15)
+        # Distance decay: a zombie at 15 blocks is background noise, one at 3
+        # blocks is immediate.  Without this the type score alone crosses the
+        # high threshold from across the plain.
+        score *= max(0.15, 1.0 - dist / 18.0)
         if health < 10:
             score += 30
         if armed:
@@ -112,8 +122,9 @@ def evaluate(snapshot, *, api=None, check_sight: bool = False) -> Threat:
             best_score = score
 
     count = len(hostiles)
-    # Every extra mob adds pressure.
-    score = best_score + max(0, count - 1) * 10
+    # Extra mobs add pressure, but capped: a distant horde must not pin the
+    # agent in place forever.
+    score = best_score + min(max(0, count - 1) * 4, 20)
     level, code = _level(score)
     # A creeper at hugging distance overrides everything.
     nearest = min(hostiles, key=lambda m: m.get("dist") or 99)
