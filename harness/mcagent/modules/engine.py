@@ -118,7 +118,7 @@ class Engine:
             return None
 
         task = thinking.plan(snap, goal_item=self.goal_item)
-        candidates = resource.candidates(snap, board=self.board)
+        candidates = resource.candidates(snap, board=self.board, task=task)
         chosen = candidates[0] if candidates else None
         if chosen is None:
             work = self._work_step(snap, task)
@@ -214,8 +214,6 @@ class Engine:
                     # An empty find_blocks must not be retried every tick: note
                     # the failure so the planner switches strategy (explore)
                     # instead of querying the same spot forever.
-                    types = tuple(sorted(str(t) for t in
-                                         (args.get("types") or ["any"])))
                     self.board.remember_failure("find_blocks", (0, 0, 0), "empty")
                     self.board.remember_loop(action, "empty")
             if action == "dig":

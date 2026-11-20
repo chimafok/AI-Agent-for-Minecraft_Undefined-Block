@@ -73,6 +73,10 @@ class ActionRunner:
                 return refusal
         if action == "bunker":
             return self._bunker(args)
+        if action == "smelt":
+            return self._smelt(args)
+        if action == "descend":
+            return self._descend(args)
         if action == "attack" and isinstance(args.get("then"), dict):
             first = self._call("attack", {k: v for k, v in args.items()
                                           if k != "then"})
@@ -88,6 +92,122 @@ class ActionRunner:
         self.last_result = outcome.get("result")
         self.last_error = outcome.get("error")
         return outcome
+
+    # ---- composite: descend -----------------------------------------------
+
+    _LIQUIDS = ("lava", "water", "flowing_lava", "flowing_water")
+
+    def _descend(self, args: dict) -> dict:
+        """Dig a shaft straight down, one probe-checked cell per step.
+
+        The ore layer is 50+ blocks below the surface, but digging blindly is
+        how a run ends in lava: every step first looks at the three cells under
+        the bot and refuses as soon as one is liquid.
+        """
+        target_y = int(args.get("target_y") or 0)
+        max_steps = max(1, int(args.get("max_steps") or 8))
+        dug = 0
+        for _ in range(max_steps):
+            try:
+                status = self.api.observe("status", None) or {}
+            except (MinecraftError, TransportError, ValueError):
+                return _failed("observe_failed", "cannot read the position")
+            here = status.get("pos")
+            if not isinstance(here, list) or len(here) != 3:
+                return _failed("no_position", "status has no position")
+            x, y, z = (int(v) for v in here)
+            if y <= target_y:
+                break
+            for depth in range(1, 4):
+                cell = [x, y - depth, z]
+                block = self._safe_probe(cell)
+                name = str(block.get("name") or "unknown")
+                if name in self._LIQUIDS:
+                    return _failed("hazard_below",
+                                   f"{name} {depth} below at {cell}")
+            outcome = self._call("dig", {"pos": [x, y - 1, z], "collect": True})
+            if outcome.get("status") != "success":
+                return outcome
+            dug += 1
+            self.sleep(0.25)
+        return {"status": "success", "result": {"dug_down": dug}, "error": None}
+
+    # ---- composite: smelt -------------------------------------------------
+
+    _FUELS = ("coal", "charcoal", "oak_planks", "birch_planks",
+              "spruce_planks", "jungle_planks", "acacia_planks",
+              "dark_oak_planks", "oak_log", "birch_log", "spruce_log",
+              "jungle_log", "acacia_log", "dark_oak_log", "stick")
+
+    def _smelt(self, args: dict) -> dict:
+        """Furnace round trip: place, load, wait, take.
+
+        The API has no smelt action, only window ops; without this composite the
+        iron_ingot route step produced an action nobody implemented, so the
+        agent retried it forever.  One call smelts ``count`` items.
+        """
+        item = str(args.get("item") or "raw_iron")
+        count = max(1, int(args.get("count") or 1))
+        try:
+            inv = self.api.observe("inventory", None) or {}
+        except (MinecraftError, TransportError, ValueError):
+            return _failed("observe_failed", "cannot read the inventory")
+        counts = inv.get("counts") or {}
+        if counts.get(item, 0) <= 0:
+            return _failed("missing_ingredients", f"no {item} to smelt")
+        count = min(count, int(counts.get(item, 0)))
+        fuel = next((f for f in self._FUELS if counts.get(f, 0) > 0), None)
+        if fuel is None:
+            return _failed("no_fuel", "nothing to burn in the furnace")
+
+        # Locate a nearby furnace, or place one from the bag.
+        target = None
+        try:
+            found = self.api.observe("find_blocks",
+                                     {"types": ["furnace"], "radius": 16,
+                                      "limit": 1}) or {}
+            blocks = found.get("blocks") or []
+            if blocks and blocks[0].get("pos"):
+                target = {"pos": blocks[0]["pos"]}
+        except (MinecraftError, TransportError, ValueError):
+            blocks = []
+        if target is None:
+            if not counts.get("furnace"):
+                return _failed("no_furnace",
+                               "no furnace nearby and none in the bag")
+            try:
+                status = self.api.observe("status", None) or {}
+                here = status.get("pos") or [0, 64, 0]
+            except (MinecraftError, TransportError, ValueError):
+                here = [0, 64, 0]
+            spot = [int(here[0]) + 1, int(here[1]), int(here[2])]
+            placed = self._call("place", {"item": "furnace", "pos": spot})
+            if placed.get("status") != "success":
+                return placed
+            target = {"pos": spot}
+            self.sleep(0.6)
+
+        # Load input + fuel, wait for the furnace, then collect the output.
+        # Vanilla burns one item per 10 s; one coal covers eight items.
+        fuel_count = max(1, (count + 7) // 8)
+        loaded = self._call("window/act", {
+            "target": target,
+            "ops": [{"op": "put", "item": item, "count": count, "to": "input"},
+                    {"op": "put", "item": fuel, "count": fuel_count,
+                     "to": "fuel"}]})
+        if loaded.get("status") != "success":
+            return loaded
+        self.sleep(min(70.0, count * 10.0 + 3.0))
+        taken = self._call("window/act", {
+            "target": target,
+            "ops": [{"op": "take", "from": "output"}]})
+        if taken.get("status") != "success":
+            return taken
+        result = taken.get("result") or {}
+        return {"status": "success",
+                "result": {"smelted": item, "count": count, "fuel": fuel,
+                           "window": result.get("window")},
+                "error": None}
 
     # ---- composite: bunker ----------------------------------------------
 

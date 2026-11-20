@@ -201,6 +201,11 @@ CRAFTABLE = ("crafting_table", "wooden_pickaxe", "stone_pickaxe",
              "iron_pickaxe", "furnace", "stick", "wooden_sword")
 
 
+# Rough y of each ore layer; the agent walks down before searching.
+ORE_Y = {"iron_ore": 14, "raw_iron": 14, "diamond": -54,
+         "gold_ore": -16, "redstone_ore": -54}
+
+
 def route_candidates(snapshot, task=None) -> list[Candidate]:
     """Turn the planner's next route step into concrete actions.
 
@@ -263,6 +268,13 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
                                          f"route: find {material}", "route"))
 
     if nxt in BLOCKS_FOR:
+        # Ore sits far below the surface: go down first, then search.
+        layer = ORE_Y.get(nxt)
+        if layer is not None and isinstance(pos, list) and pos[1] > layer + 6:
+            out.append(Candidate("descend", {"target_y": layer + 2,
+                                             "max_steps": 10},
+                                 83.0, f"descend toward y={layer}", "route"))
+            return out
         wanted = set(BLOCKS_FOR[nxt])
         if board is not None:
             for block in board.drops()[:2]:
