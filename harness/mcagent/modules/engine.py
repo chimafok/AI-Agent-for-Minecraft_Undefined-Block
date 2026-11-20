@@ -52,6 +52,8 @@ class Engine:
         self.model = None
         self.safety_monitor = None
         self.ore_scanner = None
+        self._model_pending = False
+        self._last_failure = None
         self.resources = state_mod.ResourceCache(api)
         # Any of these change the bag, so the next decision must not trust the
         # cached counts (a stale cache made the agent craft planks it already
@@ -71,7 +73,8 @@ class Engine:
     def run(self):
         if self.safety_monitor is None:
             try:
-                self.safety_monitor = safety.SafetyMonitor(self.api, self.board)
+                self.safety_monitor = safety.SafetyMonitor(
+                    self.api, self.board, lock=self.lock)
                 self.safety_monitor.start()
             except Exception:  # noqa: BLE001
                 self.safety_monitor = None
@@ -126,7 +129,30 @@ class Engine:
             except (MinecraftError, TransportError, ValueError):
                 pass
 
-        threat = safety.evaluate(snap)
+        if self._model_pending:
+            self._model_pending = False
+            decision = None
+            try:
+                if self.model is not None:
+                    decision = self.model.ask(
+                        {"status": world.get("status"),
+                         "inventory": world.get("inventory"),
+                         "recent_failure": self._last_failure})
+            except Exception:  # noqa: BLE001 - model must never kill the run
+                decision = None
+            if decision:
+                action = decision.get("action")
+                model_args = decision.get("args") or {}
+                if action:
+                    self.record({"type": "model_decision", "step": self.step,
+                                 "action": action, "args": model_args})
+                    self._show("B", 计划=f"模型：{action}", 理由="规则未覆盖",
+                               参数=model_args)
+                    self._run_locked("action", (action, model_args))
+                    return None
+
+        urgent = self.board.pop_urgent()
+        threat = urgent or safety.evaluate(snap)
         counts = (world.get("inventory") or {}).get("counts") or {}
         # Show whatever actually matters right now; a fixed key list hid the
         # logs and planks that the route was waiting for.
@@ -456,6 +482,11 @@ class Engine:
             self.board.remember_failure("descend", (0, 0, 0),
                                         (error or {}).get("code") or "failed")
         plan = self.failures.handle(action, error, self.board)
+        self._last_failure = {"action": action, "error": error, "plan": plan}
+        if (plan or {}).get("kind") == "model":
+            # Unclassified failure: ask the model on the next tick with the
+            # freshly observed world.
+            self._model_pending = True
         self.record({"type": "failure", "step": self.step, "action": action,
                      "error": error, "plan": plan})
         if plan.get("pause_s"):
