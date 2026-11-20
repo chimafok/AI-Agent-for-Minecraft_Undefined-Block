@@ -15,6 +15,9 @@ from ..api import MinecraftError, TransportError
 
 
 RETARGET_CODES = {
+    # The table click was ignored because we stand too far from it; retrying
+    # the same craft just burns steps, so retarget and let the loop walk there.
+    "no_window", "need_move", "need_crafting_table",
     # A chunk we are not standing in never loads by retrying: forget the
     # coordinate and pick a target in reach.
     "not_loaded", "too_far", "path_not_found",

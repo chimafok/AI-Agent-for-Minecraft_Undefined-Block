@@ -256,14 +256,34 @@ class Engine:
         self._run_locked("action", (chosen.action, chosen.args))
         return None
 
+    # Any chat line containing one of these words is an operator stop.  The
+    # hosted API has no stop_signal endpoint, so the only channel the operator
+    # has is the public chat; that must be checked on every tick.
+    _STOP_WORDS = ("stop", "停止", "停下", "别动了", "halt")
+
     def _stop_signal(self):
-        """The operator's emergency stop (served by the API when available)."""
+        """Operator emergency stop: chat command or API stop_signal."""
         try:
             result = self.api.observe("stop_signal")
-        except Exception:
-            return None
+        except Exception:  # noqa: BLE001 - endpoint may not exist
+            result = None
         if isinstance(result, dict) and result.get("stop"):
             return result.get("signal") or {}
+        # Chat fallback: read the newest events and look for a stop word.
+        try:
+            events = self.api.observe("events", {"since": self.events_seq,
+                                                 "limit": 20}) or {}
+        except Exception:  # noqa: BLE001
+            return None
+        for event in events.get("events") or []:
+            if not isinstance(event, dict):
+                continue
+            if str(event.get("type")) != "chat":
+                continue
+            text = str(event.get("message") or event.get("text") or "").lower()
+            who = str(event.get("username") or event.get("player") or "operator")
+            if any(word in text for word in self._STOP_WORDS):
+                return {"from": who, "message": text[:120]}
         return None
 
     # A/B/C in red/cyan/yellow: the three layers are easy to tell apart at a

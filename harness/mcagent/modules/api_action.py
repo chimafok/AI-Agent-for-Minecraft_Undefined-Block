@@ -306,11 +306,42 @@ class ActionRunner:
             return _failed("bad_args", "craft needs an item")
         counts = self._live_counts()
         from . import resource
-        # 3x3 recipes need to stand at the table; walking there first avoids
-        # "no_window: table did not open" from 16 blocks away.
+        # 3x3 recipes need to stand at the table.  Walking there is part of the
+        # check: if we still cannot reach it, refuse the craft instead of
+        # sending a click the server ignores ("no_window").
         if item in ("wooden_pickaxe", "stone_pickaxe", "iron_pickaxe",
                     "furnace", "stone_axe", "wooden_axe", "stone_sword"):
-            self._ensure_table_reach()
+            try:
+                found = self.api.observe("find_blocks",
+                                         {"types": ["crafting_table"],
+                                          "radius": 32, "limit": 1}) or {}
+                tables = found.get("blocks") or []
+            except (MinecraftError, TransportError, ValueError):
+                tables = []
+            if tables and tables[0].get("pos"):
+                table = tables[0]["pos"]
+                dist = tables[0].get("dist")
+                if isinstance(dist, (int, float)) and dist > 4:
+                    walked = self._call("move_to",
+                                        {"pos": table, "range": 2})
+                    if walked.get("status") != "success":
+                        return _failed("need_move",
+                                       f"cannot reach the table at {table}")
+                    # re-read the distance after walking
+                    try:
+                        again = self.api.observe("find_blocks",
+                                                 {"types": ["crafting_table"],
+                                                  "radius": 32,
+                                                  "limit": 1}) or {}
+                        left = (again.get("blocks") or [{}])[0].get("dist")
+                    except (MinecraftError, TransportError, ValueError):
+                        left = None
+                    if isinstance(left, (int, float)) and left > 4.5:
+                        return _failed("need_move",
+                                       f"table still {left:.1f} blocks away")
+            else:
+                return _failed("need_crafting_table",
+                               "no crafting table within 32 blocks")
             counts = self._live_counts()
         need = resource.RECIPES.get(item)
         if need and not resource.affordable(counts, item):
