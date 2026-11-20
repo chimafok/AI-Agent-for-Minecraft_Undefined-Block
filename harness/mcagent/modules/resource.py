@@ -340,13 +340,26 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
     if nxt in BLOCKS_FOR:
         # Ore sits far below the surface: go down first, then search.
         layer = ORE_Y.get(nxt)
-        if layer is not None and isinstance(pos, list) and pos[1] > layer + 6:
-            stuck = (board is not None
-                     and board.failure("descend", (0, 0, 0)))
-            if not stuck:
-                out.append(Candidate("descend", {"target_y": layer + 2,
-                                                 "max_steps": 10},
-                                     83.0, f"descend toward y={layer}", "route"))
+        if layer is not None and isinstance(pos, list):
+            if pos[1] > layer + 6:
+                stuck = (board is not None
+                         and board.failure("descend", (0, 0, 0)))
+                if not stuck:
+                    out.append(Candidate("descend",
+                                         {"target_y": layer + 2,
+                                          "max_steps": 10},
+                                         83.0,
+                                         f"descend toward y={layer}",
+                                         "route"))
+                    return out
+            # At the layer (or unable to descend further) dig our own 1x2
+            # tunnel: the exposed ore lives in caves, and caves kill the bot.
+            # The background scanner watches the fresh tunnel walls.
+            stuck_tunnel = (board is not None
+                            and board.failure("tunnel", (0, 0, 0)))
+            if not stuck_tunnel:
+                out.append(Candidate("tunnel", {"length": 4}, 82.0,
+                                     f"tunnel toward {nxt}", "route"))
                 return out
         wanted = set(BLOCKS_FOR[nxt])
         if board is not None:
