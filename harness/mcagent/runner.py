@@ -92,7 +92,7 @@ _AIR_BLOCKS = ("air", "cave_air", "void_air")
 _RUNNABLE_ACTIONS = {
     "attack", "chat", "connect", "craft", "dig", "disconnect", "dismount",
     "drop", "equip", "interact", "move_to", "pillar", "place", "posture",
-    "shoot", "stop", "use_item", "window/act",
+    "shoot", "stop", "use_item", "window/act", "control", "look",
     "wait", "find_blocks", "get_block", "get_entities", "advancements",
     "inventory", "status", "events", "window/view",
 }
