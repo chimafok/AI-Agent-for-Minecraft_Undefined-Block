@@ -269,8 +269,16 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
         stations = board.stations() if board is not None else {}
         table_pos = None
         for entry in stations.get("crafting_table") or []:
-            if isinstance(entry, list) and len(entry) == 3:
-                table_pos = entry
+            # probe.nearby_stations returns [{"pos": [...], "dist": n}, ...];
+            # plain [x, y, z] is accepted too for older callers.
+            if isinstance(entry, dict):
+                pos = entry.get("pos")
+            elif isinstance(entry, (list, tuple)) and len(entry) == 3:
+                pos = list(entry)
+            else:
+                continue
+            if isinstance(pos, (list, tuple)) and len(pos) == 3:
+                table_pos = list(pos)
                 break
         if table_pos is not None:
             layout = MANUAL_GRID_NAMES.get(nxt)
