@@ -188,10 +188,12 @@ class SafetyMonitor(threading.Thread):
     /stop to break the running action immediately.
     """
 
-    def __init__(self, api, board, *, interval: float = 0.5, radius: int = 16):
+    def __init__(self, api, board, *, interval: float = 0.5, radius: int = 16,
+                 lock=None):
         super().__init__(name="safety-monitor", daemon=True)
         self.api = api
         self.board = board
+        self.lock = lock
         self.interval = interval
         self.radius = radius
         self._stop_event = threading.Event()
@@ -210,6 +212,14 @@ class SafetyMonitor(threading.Thread):
                 self.last_threat = threat
                 if threat.level == "high":
                     self.board.set_urgent(threat)
+                    # Ask the current holder to stand down AND break the
+                    # running action at the server: the two together are what
+                    # actually stops a dig halfway through.
+                    if self.lock is not None:
+                        try:
+                            self.lock.request_preempt()
+                        except Exception:  # noqa: BLE001
+                            pass
                     try:
                         self.api.act("stop", {})
                     except Exception:  # noqa: BLE001 - stop may race a timeout
