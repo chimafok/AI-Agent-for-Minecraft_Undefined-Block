@@ -50,6 +50,8 @@ class Engine:
         self.step = 0
         self.events_seq = 0
         self.model = None
+        self.safety_monitor = None
+        self.ore_scanner = None
         self.resources = state_mod.ResourceCache(api)
         # Any of these change the bag, so the next decision must not trust the
         # cached counts (a stale cache made the agent craft planks it already
@@ -195,6 +197,7 @@ class Engine:
             pass
 
         task = thinking.plan(snap, goal_item=self.goal_item)
+        self._watch_ore_scanner(snap, task)
         candidates = resource.candidates(snap, board=self.board, task=task)
         chosen = candidates[0] if candidates else None
         if chosen is None:
@@ -302,6 +305,60 @@ class Engine:
                      "radius": 48, "limit": 8})
         return ("find_blocks", {"types": ["stone", "dirt"], "radius": 32,
                                 "limit": 8})
+
+    # ---- ore scanner -----------------------------------------------------
+
+    ORE_TARGETS = {
+        "iron_ore": ("iron_ore", "deepslate_iron_ore"),
+        "raw_iron": ("iron_ore", "deepslate_iron_ore"),
+        "diamond": ("diamond_ore", "deepslate_diamond_ore"),
+    }
+
+    def _watch_ore_scanner(self, snap, task) -> None:
+        """Run the background ore sweep while the route is chasing ore.
+
+        The competition build cannot see unexposed ore, so the scanner probes a
+        small cube around the bot and turns hits into dig candidates.  It runs
+        while the route's next step is an ore, and only one scanner exists: it
+        starts at the current position and stops itself when found.
+        """
+        nxt = str((getattr(task, "needs", None) or {}).get("next") or "")
+        targets = self.ORE_TARGETS.get(nxt)
+        if targets is None:
+            if self.ore_scanner is not None:
+                self.ore_scanner.stop()
+                self.ore_scanner = None
+            return
+        pos = (snap.data.get("status") or {}).get("pos")
+        if not isinstance(pos, list) or len(pos) != 3:
+            return
+        if self.ore_scanner is None:
+            try:
+                self.ore_scanner = probe.OreScanner(
+                    self.api, pos, targets, radius=6, board=self.board).start()
+            except Exception:  # noqa: BLE001 - scanner is an optimisation
+                self.ore_scanner = None
+            return
+        hits = list(self.ore_scanner.hits)
+        if hits:
+            drops = []
+            for hit in hits:
+                hpos = hit.get("pos")
+                if not isinstance(hpos, list) or len(hpos) != 3:
+                    continue
+                dist = ((hpos[0] - pos[0]) ** 2 + (hpos[1] - pos[1]) ** 2
+                        + (hpos[2] - pos[2]) ** 2) ** 0.5
+                drops.append({"name": str(hit.get("name") or "ore"),
+                              "pos": hpos, "dist": round(dist, 1)})
+            if drops:
+                self.board.remember_drops(drops)
+                self.record({"type": "ore_scan", "step": self.step,
+                             "hits": drops[:5]})
+        if self.ore_scanner.done:
+            self.record({"type": "ore_scan_done", "step": self.step,
+                         "found": len(hits)})
+            self.ore_scanner.stop()
+            self.ore_scanner = None
 
     # ---- execution -------------------------------------------------------
 

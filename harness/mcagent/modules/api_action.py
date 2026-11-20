@@ -173,6 +173,8 @@ class ActionRunner:
             return self._post_check(action, args, self._smelt(args))
         if action == "descend":
             return self._descend(args)
+        if action == "tunnel":
+            return self._post_check(action, args, self._tunnel(args))
         if action == "craft_manual":
             return self._post_check(action, args, self._craft_manual(args))
         if action == "attack" and isinstance(args.get("then"), dict):
@@ -190,6 +192,50 @@ class ActionRunner:
         self.last_result = outcome.get("result")
         self.last_error = outcome.get("error")
         return outcome
+
+    # ---- composite: tunnel ------------------------------------------------
+
+    def _tunnel(self, args: dict) -> dict:
+        """Dig a 1x2 corridor forward (真男人挖法, no cave diving).
+
+        Every step probes the next cell and the one above it; a liquid or a
+        natural cave stops the run so the bot never opens into a mob den.
+        """
+        length = max(1, int(args.get("length") or 4))
+        dug = 0
+        for _ in range(length):
+            try:
+                status = self.api.observe("status", None) or {}
+            except (MinecraftError, TransportError, ValueError):
+                return _failed("observe_failed", "cannot read the position")
+            here = status.get("pos")
+            yaw = status.get("yaw") or 0.0
+            if not isinstance(here, list) or len(here) != 3:
+                return _failed("no_position", "status has no position")
+            import math
+            dx = int(round(-math.sin(yaw)))
+            dz = int(round(math.cos(yaw)))
+            if dx == 0 and dz == 0:
+                dz = 1
+            x, y, z = (int(v) for v in here)
+            for dy in (0, 1):
+                cell = [x + dx, y + dy, z + dz]
+                block = self._safe_probe(cell)
+                name = str(block.get("name") or "unknown")
+                if name in self._LIQUIDS:
+                    return _failed("hazard_ahead", f"{name} in tunnel at {cell}")
+                if name in ("air", "cave_air", "void_air"):
+                    # Break into open space is exactly the cave diving we avoid.
+                    return _failed("cave_ahead", f"natural cave at {cell}")
+            for dy in (1, 0):
+                cell = [x + dx, y + dy, z + dz]
+                outcome = self._call("dig", {"pos": cell, "collect": True})
+                if outcome.get("status") != "success":
+                    return outcome
+                dug += 1
+            self._call("move_to", {"pos": [x + dx, y, z + dz], "range": 0})
+            self.sleep(0.2)
+        return {"status": "success", "result": {"tunnel": dug}, "error": None}
 
     # ---- composite: craft_manual ------------------------------------------
 
