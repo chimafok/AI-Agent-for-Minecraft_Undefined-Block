@@ -383,13 +383,24 @@ class Engine:
             return ("find_blocks",
                     {"types": list(resource.BLOCKS_FOR["log"]),
                      "radius": 48, "limit": 8})
-        return self._wander(snap)
+        return self._wander(snap, task)
 
     # ---- wandering (old strategy.wander_decision) -------------------------
 
     WANDER_STRIDE = 16
 
-    def _wander(self, snap):
+    _UNDERGROUND_STEPS = ("iron_ore", "raw_iron", "diamond", "coal",
+                          "redstone", "gold_ore", "deepslate", "stone",
+                          "cobblestone", "furnace", "smelt")
+
+    def _objective_is_underground(self, task) -> bool:
+        """True when the next route step only exists below the surface."""
+        nxt = str((getattr(task, "needs", None) or {}).get("next") or "")
+        if not nxt:
+            return False
+        return any(step in nxt for step in self._UNDERGROUND_STEPS)
+
+    def _wander(self, snap, task=None):
         """Nothing to do nearby: head out and load new terrain.
 
         The old strategy had exactly this fallback; without it the loop sat in
@@ -405,9 +416,15 @@ class Engine:
         with self.board._lock:
             failures = int(self.board.cache.get("wander_failures") or 0)
         if failures >= 3:
-            # Every heading blocked: break out upward instead of resting.
-            under = [int(home[0]), int(home[1]) - 1, int(home[2])]
-            return ("dig", {"pos": under, "collect": True})
+            # Every heading blocked: break out in the direction the objective
+            # lives in.  Going down is right for ore, but a surface objective
+            # (wood, animals, a village) needs us to climb out instead.
+            wants_depth = self._objective_is_underground(task)
+            if wants_depth:
+                cell = [int(home[0]), int(home[1]) - 1, int(home[2])]
+            else:
+                cell = [int(home[0]), int(home[1]) + 1, int(home[2])]
+            return ("dig", {"pos": cell, "collect": True})
         step = self.WANDER_STRIDE
         ax = step if home[0] >= 0 else -step
         az = step if home[2] >= 0 else -step

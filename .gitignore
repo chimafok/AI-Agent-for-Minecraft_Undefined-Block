@@ -73,3 +73,6 @@ bridge/candidates*.json
 # Local test env variants
 *.env
 harness/test/exit_report.txt
+
+# test-only chat stop watcher (must never ship)
+harness/stop_watch.py

@@ -90,4 +90,16 @@ Start-Process -FilePath "powershell.exe" `
     -ArgumentList "-NoExit", "-ExecutionPolicy", "Bypass", "-File", "`"$innerFile`"" `
     -WindowStyle Normal
 
+# Test-only: watch the public chat for a stop word and force /stop.
+if ($env:MC_AGENT_TEST_STOP -eq "1") {
+    $watcher = Join-Path $root "harness\stop_watch.py"
+    if (Test-Path $watcher) {
+        Start-Process -FilePath "powershell.exe" `
+            -ArgumentList "-NoExit", "-ExecutionPolicy", "Bypass", "-Command", `
+                "`$env:MC_AGENT_API_URL='$ApiUrl'; `$env:MC_AGENT_USERNAME='$User'; `$env:MC_AGENT_PASSWORD='$Pass'; python -B `"$watcher`"" `
+            -WindowStyle Minimized
+        Write-Host "chat stop watcher started (test mode)" -ForegroundColor DarkYellow
+    }
+}
+
 Write-Host "agent console opened (goal=$Goal, steps=$Steps)" -ForegroundColor Green
