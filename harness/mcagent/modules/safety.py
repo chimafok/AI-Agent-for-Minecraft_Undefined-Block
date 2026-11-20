@@ -23,7 +23,10 @@ TYPE_SCORE = {
     "piglin_brute": 50, "zoglin": 45, "hoglin": 40, "piglin": 25,
     "blaze": 35, "ghast": 30, "magma_cube": 20, "slime": 15,
     "phantom": 25, "shulker": 30, "guardian": 25, "elder_guardian": 45,
-    "warden": 100, "ender_dragon": 200, "wither": 150,
+    "warden": 100, "wither": 150,
+    # The ender dragon is an objective, not a reason to flee: the end dimension
+    # is fought, not escaped.  Score it as background pressure only.
+    "ender_dragon": 0,
 }
 
 # Passive or neutral mobs we must not anger by accident (sweep attacks).
@@ -138,6 +141,8 @@ def wants_flee(threat: Threat, snapshot, *, food_low: bool = False) -> bool:
     health = status.get("health")
     health = health if isinstance(health, (int, float)) else 20
     name = str((threat.mob or {}).get("name") or "")
+    if name in ("ender_dragon", "wither"):
+        return False            # boss fights are the objective, do not flee
     explosive_or_ranged = name in ("creeper", "skeleton", "stray", "blaze",
                                    "witch", "ghast", "pillager", "evoker")
     if health < 10 and explosive_or_ranged:
