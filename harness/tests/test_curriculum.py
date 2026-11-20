@@ -83,11 +83,11 @@ class CurriculumTest(TestCase):
                                                         "expected_item": "carrot"}})
 
     def test_wider_food_search_stages_toward_a_chicken_on_dry_ground(self):
-        chicken = {"id": 41, "name": "chicken", "type": "animal", "pos": [22.5, 64, 0.5]}
-        obs = snapshot([0.5, 64, 0.5], blocks=[("stone", [5, 63, 0]), ("stone", [6, 63, 1]),
-                                               ("water", [6, 64, 1])],
+        chicken = {"id": 41, "name": "chicken", "type": "animal", "pos": [22.5, 66, 0.5]}
+        obs = snapshot([0.5, 70, 0.5], blocks=[("stone", [5, 69, 0]), ("stone", [6, 69, 1]),
+                                               ("water", [6, 70, 1])],
                        entities=[chicken])
-        obs["world"]["status"].update(health=5, food=17)
+        obs["world"]["status"].update(health=6.94, food=17)
         planner = CurriculumPlanner(goal_item="raw_iron")
         obs["recent"] = [planner.decide(obs)]
         for _ in range(3):
@@ -97,8 +97,43 @@ class CurriculumTest(TestCase):
         self.assertIn("chicken", wide["args"]["types"])
         decision = planner.decide(obs)
         self.assertEqual(decision["reason"], "seek_food chicken")
-        self.assertEqual(decision["args"]["pos"], [5, 64, 0])
+        self.assertEqual(decision["args"]["pos"], [5, 70, 0])
         self.assertTrue(decision["args"]["waypoint"])
+        blocked = snapshot([0.5, 70, 0.5], blocks=[], entities=[chicken], recent=obs["recent"])
+        blocked["world"]["status"].update(health=6.94, food=17)
+        with self.assertRaisesRegex(PlanBlocked, "Food was observed") as exc:
+            planner.decide(blocked)
+        self.assertEqual(exc.exception.details["reason"], "food_unreachable")
+        self.assertEqual(exc.exception.details["targets"][0]["id"], 41)
+
+    def test_keeps_a_log_target_and_digs_it_from_a_verified_stance(self):
+        trunk, alternative = [0, 67, 0], [2, 64, 0]
+        obs = snapshot([0.5, 64, 0.5], blocks=[("oak_log", trunk), ("oak_log", alternative),
+                                               ("stone", [0, 63, 0])])
+        obs["world"]["status"]["on_ground"] = True
+        obs["gathering"] = {"phase": "log", "item": "oak_log", "pos": trunk}
+        planner = CurriculumPlanner(goal_item="oak_log")
+        action = planner.decide(obs)
+        self.assertEqual(action["action"], "dig")
+        self.assertEqual(action["args"]["pos"], trunk)
+        self.assertEqual(planner.last_info["log"], tuple(trunk))
+
+    def test_ranged_hurt_uses_the_shooter_id_before_resuming_health_recovery(self):
+        enemy = {"id": 56, "name": "skeleton", "type": "hostile", "pos": [8.5, 64, 0.5]}
+        obs = snapshot([0.5, 64, 0.5], blocks=[("stone", [x, 63, 0]) for x in range(-4, 1)], entities=[enemy])
+        world = obs["world"]
+        world["status"].update(health=5, food=17, on_ground=True)
+        world["events"]["events"] = [{"type": "hurt", "source": "arrow",
+                                     "source_entity": {"id": 56, "name": "skeleton"}}]
+        planner = CurriculumPlanner(goal_item="raw_iron")
+        escape = planner.decide(obs)
+        self.assertEqual(escape["reason"], "evade skeleton")
+        self.assertEqual(escape["action"], "control")
+        self.assertIn(enemy["pos"], escape["args"]["escape_from"])
+        world["events"]["events"] = []
+        self.assertEqual(planner.decide(obs)["reason"], "evade skeleton")
+        record_observation(world, "get_block", {"name": "stone", "pos": [2, 65, 0]})
+        self.assertEqual(planner.decide(obs)["reason"], "seek_food crops")
 
     def test_uses_existing_furnace_to_cook_chicken_before_eating(self):
         pos = [1, 64, 0]

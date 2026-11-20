@@ -21,9 +21,11 @@ python -B -m mcagent.runner --offline-demo --goal-advancement minecraft:story/mi
 
 陆上有近身敌怪时沿用 Mindcraft 的避敌和短打流程。无剑斧、血量低或被夹击时优先撤退。路线可以转弯和下阶，直路每段最多四格。API 支持 `held_controls` 时用 `control` 保持前进，经过途经格后核验下一段并接续按键。路线执行完后刷新追兵，记录相同敌怪的距离变化、是否扣血以及是否拉开。被追上时优先尝试有遮挡的路线。附近有怪且工作台和材料齐备时先制作石剑或木剑。[Minecraft Agent API `/control`](https://github.com/Zyzzyva0381/mc-agent-api/blob/main/docs/API.md#416-底层键位控制绕过寻路)
 
+被远程攻击时按伤害事件里的实体 ID 跟踪射手 6 秒。射手仍可观测且视线上没有可靠遮挡时，优先撤退或找掩护。[Minecraft Agent API 事件流](https://github.com/Zyzzyva0381/mc-agent-api/blob/main/docs/API.md#36-事件流)
+
 矿脉超出下探范围时，优先确认朝向矿脉的干燥站位，走到站位后接回同一矿脉。高差过大时优先寻找更低的站位。当前范围找不到可接近的矿时，逐级扩大查询，短时间内复用同一位置和高度的查询结果。探索失败和涉水记录对应的入口，暂时避开该段路线。已到访的区块如果能通往未探索区域，优先返回记录的干燥站位，再从该方向继续探索。无路可走时，`plan_blocked` 日志包含最后一次观察。[Voyager 定向探索](https://github.com/MineDojo/Voyager/blob/main/voyager/control_primitives/exploreUntil.js)
 
-采集原木时复用采矿的站位搜索。优先选站在地面就能挖到原木的位置，再用干燥的短程落脚点逐段接近。[Pathfinder 开采站位](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/master/lib/goals.js)
+采集原木时复用采矿的站位搜索。选中原木后继续处理同一块，直到挖到或找不到可继续的站位。对站位补查视角到原木的距离和遮挡。原木已挖掉而背包未增加时，沿用矿物掉落物追踪。[Pathfinder 开采站位](https://github.com/PrismarineJS/mineflayer-pathfinder/blob/master/lib/goals.js)
 
 收到 `hot_floor` 等地形伤害时优先离开受伤格。短撤离沿用已确认的相邻落脚点，距离稍远时会先重新检查支撑、脚位及头顶净空。受伤格短时间内避开，离开后可接着处理原任务。[Mindcraft `self_preservation`](https://github.com/mindcraft-bots/mindcraft/blob/develop/src/agent/modes.js)
 
@@ -33,7 +35,7 @@ python -B -m mcagent.runner --offline-demo --goal-advancement minecraft:story/mi
 
 方块已挖掉且背包数量未增加时，Runner 使用 `/get_entities` 绑定新掉落物的 ID，并持续刷新其位置。`move_to` 回到原地时会记录位移与目标坐标，接着用 `open_item_access` 寻找同高度的绕路或逐阶下降。需要开路时只清理挡住站位的方块。背包数量增加才算拾取完成。已走过的阶梯可用于 `backtrack`，退回前会重查落脚点和跳跃空间。使用 `--route-from` 加上上一轮的 JSONL 路径，可在重启后重新检查日志里的已验证阶梯。[CollectBlock 掉落物追踪](https://github.com/PrismarineJS/mineflayer-collectblock/blob/master/src/CollectBlock.ts)
 
-血量降至 6 时暂停任务，先离开地形危险或敌怪，再吃背包里的食物。没有食物时检查周围的掉落物、成熟作物和动物。动物从 8 格查到 24 格，包括鸡。较远时先用干燥的短程站位逐段接近。已有小麦和工作台时可做面包，鸡肉优先用现有熔炉烹煮。血量实际回到 10 后恢复任务。找不到安全食物或等待后仍无法回血时，`plan_blocked` 会记录原因和当时的血量、饱食度。[Minecraft Agent API 食物使用](https://github.com/Zyzzyva0381/mc-agent-api/blob/main/docs/API.md#45-使用物品空放)
+血量降至 6 时暂停任务。血量低于 10 且饱食度低于 18 时也进入恢复流程，包括重启后。先离开地形危险或敌怪，再吃背包里的食物。没有食物时检查周围的掉落物、成熟作物和动物。动物从 8 格查到 24 格，包括鸡。目标在较低处时逐段确认干燥落脚点，单段落差最多三格。已有小麦和工作台时可做面包，鸡肉优先用现有熔炉烹煮。血量实际回到 10 后恢复任务。看到食物但找不到安全路线时，`plan_blocked` 的 `food_unreachable` 会带上食物位置和实体 ID。[Minecraft Agent API 食物使用](https://github.com/Zyzzyva0381/mc-agent-api/blob/main/docs/API.md#45-使用物品空放)
 
 开路时记住同一矿点的短路线，每次重新核验下一格。往返按实际站位识别，同时排除回到同一分支的 `move_to` 和 `control`。连续 24 次针对矿脉的动作没有拉近距离时，暂时改找其他矿脉。回程缺一格支撑时，可用背包里的实心方块补回。模型只在有多个可执行的恢复方案时参与选择，`forced_model.model_called` 记录此轮是否发起请求。
 

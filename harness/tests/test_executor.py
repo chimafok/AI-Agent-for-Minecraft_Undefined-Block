@@ -380,12 +380,12 @@ class ExecutorTest(TestCase):
                 self.pos = [1.5, 64, 0.5]
                 return {"pos": self.pos}
 
-        for blocked in (False, True):
-            with self.subTest(blocked=blocked):
+        for blocked, probe in ((False, True), (True, True), (False, False), (True, False)):
+            with self.subTest(blocked=blocked, probe=probe):
                 api, world, executor = self.make_executor(Ledge())
                 api.blocked = blocked
                 move = decision("control", forward=True, jump=True, yaw=0, ms=400,
-                                land_at=[1, 64, 0], check_landing=True)
+                                land_at=[1, 64, 0], check_landing=probe)
                 result = executor.execute(move, world)
                 if blocked:
                     self.assertEqual(result["error"]["code"], "path_not_found")

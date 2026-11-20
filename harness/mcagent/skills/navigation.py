@@ -192,8 +192,7 @@ def escape_route(pos, blocks, enemies, allowed, *, seek_cover=False):
         visited.add(cell)
         gap = enemy_gap((cell[0] + 0.5, cell[1], cell[2] + 0.5), enemies)
         if path and gap >= initial_gap + 0.25:
-            cover = (sum(not clear_sight((cell[0] + 0.5, cell[1] + 1, cell[2] + 0.5),
-                                         (enemy[0], enemy[1] + 1, enemy[2]), blocks)
+            cover = (sum(has_cover((cell[0] + 0.5, cell[1], cell[2] + 0.5), enemy, blocks)
                          for enemy in enemies) if seek_cover else 0)
             score = gap + cover * 2 - 0.15 * cost
             if best is None or score > best[0]:
@@ -318,14 +317,14 @@ def mining_floor(target, blocks, counts, expected, allowed):
 
 
 def descent_step(feet, goal, blocks, counts, allowed, *, reserved=(), max_depth=MAX_DESCENT, repair=False,
-                 route=None):
+                 route=None, clear=True):
     """Find a way around a ledge or confirm a lower landing before opening it."""
     if not can_descend(feet, goal, max_depth=max_depth):
         return None
     def closer_below(cell):
         return cell[1] < feet[1] and dist(cell, goal) < dist(feet, goal)
 
-    if action := _short_route(feet, blocks, counts, allowed, closer_below, reserved, route=route):
+    if action := _short_route(feet, blocks, counts, allowed, closer_below, reserved, route=route, clear=clear):
         return action
     x, y, z = feet
     gx, _, gz = goal
@@ -338,10 +337,10 @@ def descent_step(feet, goal, blocks, counts, allowed, *, reserved=(), max_depth=
             landing = (sx, y - drop, sz)
             support = blocks.get((sx, y - drop - 1, sz), {})
             clearance = step_clearance(feet, landing)
-            if _clearance_cost(clearance, blocks, counts, reserved) is None:
+            if _clearance_cost(clearance, blocks, counts, reserved, clear=clear) is None:
                 break
             if support.get("name") not in OPEN:
-                action = _terrain_step(landing, clearance, blocks, counts, allowed, clear=True, reserved=reserved,
+                action = _terrain_step(landing, clearance, blocks, counts, allowed, clear=clear, reserved=reserved,
                                        jump_from=feet)
                 if action:
                     return action
@@ -415,31 +414,39 @@ def _short_route(feet, blocks, counts, allowed, reaches, reserved, *, route=None
     return None
 
 
-def clear_sight(start, end, blocks, *, require_known=False):
+def clear_sight(start, end, blocks, *, require_known=False, solid_only=False):
     first, last = tuple(map(floor, start)), tuple(map(floor, end))
     samples = max(1, int(dist(start, end) * 6))
     for n in range(1, samples):
         cell = tuple(floor(a + (b - a) * n / samples) for a, b in zip(start, end))
         if cell not in (first, last):
             block = blocks.get(cell)
-            if (block is None and require_known) or (block and block["name"] not in OPEN):
+            occluded = dry_support(block or {}) if solid_only else block and block["name"] not in OPEN
+            if (block is None and require_known) or occluded:
                 return False
     return True
 
 
-def block_in_reach(cell, target, blocks, *, require_known=False):
+def has_cover(pos, enemy, blocks):
+    return not clear_sight((pos[0], pos[1] + 1.5, pos[2]),
+                           (enemy[0], enemy[1] + 1.5, enemy[2]), blocks, solid_only=True)
+
+
+def block_in_reach(cell, target, blocks, *, require_known=False, eye_reach=False):
     x, y, z = cell
     feet = (x + 0.5, y, z + 0.5)
+    eye = (feet[0], y + 1.62, feet[2])
+    face = tuple(p + 0.5 for p in target)
     support = (x, y - 1, z)
-    return (dist(feet, target) <= 3 and support != tuple(target) and dry_support(blocks.get(support, {}))
-            and clear_sight((feet[0], y + 1.62, feet[2]), [p + 0.5 for p in target],
-                            blocks, require_known=require_known))
+    reach = dist(eye, face) if eye_reach else dist(feet, target)
+    return (reach <= 3 and support != tuple(target) and dry_support(blocks.get(support, {}))
+            and clear_sight(eye, face, blocks, require_known=require_known))
 
 
-def mining_stance(feet, ore, blocks, counts, allowed, *, reserved=(), route=None, clear=True):
+def mining_stance(feet, ore, blocks, counts, allowed, *, reserved=(), route=None, clear=True, eye_reach=False):
     """Move to a nearby dry position with an unobstructed view of the block."""
     def reaches(cell):
-        return block_in_reach(cell, ore, blocks, require_known=clear)
+        return block_in_reach(cell, ore, blocks, require_known=clear, eye_reach=eye_reach)
 
     if dist(feet, ore) <= LOCAL_ROUTE_LENGTH + 3 and not reaches(feet):
         return _short_route(feet, blocks, counts, allowed, reaches, set(reserved) | {tuple(ore)}, route=route,
@@ -447,9 +454,9 @@ def mining_stance(feet, ore, blocks, counts, allowed, *, reserved=(), route=None
     return None
 
 
-def mining_route_step(feet, landing, blocks, counts, allowed, *, reserved):
+def mining_route_step(feet, landing, blocks, counts, allowed, *, reserved, clear=True):
     return _terrain_step(landing, step_clearance(feet, landing), blocks, counts, allowed,
-                         clear=True, reserved=reserved, jump_from=feet)
+                         clear=clear, reserved=reserved, jump_from=feet)
 
 
 def pickup_step(feet, goal, blocks, counts, allowed, *, reserved=()):

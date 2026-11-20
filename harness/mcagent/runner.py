@@ -278,6 +278,7 @@ class Runner:
         self._failed_crafting_tables = {}
         self._failed_ore_routes = {}
         self._deferred_veins = {}
+        self._deferred_logs = {}
         self._empty_furnaces = set()
         self._gather_failures = Counter()
         self._gathering = None
@@ -430,6 +431,9 @@ class Runner:
                 deferred_veins.setdefault(item, []).append(ore)
         if deferred_veins:
             snapshot["deferred_veins"] = deferred_veins
+        self._deferred_logs = {key: expiry for key, expiry in self._deferred_logs.items() if now < expiry}
+        if logs := [pos for dim, pos in self._deferred_logs if dim == dimension]:
+            snapshot["deferred_logs"] = sorted(logs)
         self._refresh_empty_furnaces(world)
         if empty := sorted(pos for dim, pos in self._empty_furnaces if dim == dimension):
             snapshot["empty_furnaces"] = empty
@@ -789,6 +793,7 @@ class Runner:
         self._failed_crafting_tables.clear()
         self._failed_ore_routes.clear()
         self._deferred_veins.clear()
+        self._deferred_logs.clear()
         self._empty_furnaces.clear()
         self._gather_failures.clear()
         self._gathering = None
@@ -917,19 +922,23 @@ class Runner:
             self._gathering = None
             return None
         if gathering["attempts"] >= ORE_ATTEMPT_LIMIT:
-            if gathering["phase"] == "ore":
+            phase = gathering["phase"]
+            if phase in {"ore", "log"}:
                 key = (gathering["dimension"], gathering["item"], gathering["pos"])
-                self._deferred_veins[key] = self.clock() + UNSAFE_ROUTE_SECONDS
-                self.record({"type": "defer_vein", "step": step, "item": key[1], "position": key[2],
+                if phase == "ore":
+                    self._deferred_veins[key] = self.clock() + UNSAFE_ROUTE_SECONDS
+                else:
+                    self._deferred_logs[(key[0], key[2])] = self.clock() + BLOCK_SEARCH_MAX_AGE_SECONDS
+                self.record({"type": "defer_vein" if phase == "ore" else "defer_log",
+                             "step": step, "item": key[1], "position": key[2],
                              "attempts_without_progress": gathering["attempts"]})
             self._gathering = None
             return None
         if self.clock() >= gathering["expires"]:
             self._gathering = None
             return None
-        if gathering["phase"] == "ore":
-            return {"phase": "ore", "item": gathering["item"], "pos": gathering["pos"],
-                    **({"route": gathering["route"]} if gathering.get("route") else {})}
+        if gathering["phase"] in {"ore", "log"}:
+            return {key: gathering[key] for key in ("phase", "item", "pos", "route", "stance") if gathering.get(key)}
         if world["inventory"]["counts"].get(gathering["item"], 0) > gathering["before"]:
             self._gathering = None
             return None
@@ -956,7 +965,9 @@ class Runner:
         if not isinstance(self.planner, CurriculumPlanner):
             return
         skill, _, item = decision["reason"].partition(" ")
-        pos = self.planner.last_info.get("ore")
+        info = self.planner.last_info
+        phase = "log" if "log" in info else "ore"
+        pos = info.get(phase)
         proof = execution.get("verification") or {}
         dimension = self.world["status"].get("dimension")
         gathering = self._gathering
@@ -965,7 +976,7 @@ class Runner:
         elif skill == "collect" and proof.get("block_verified") and execution["status"] == "failed":
             item = proof.get("expected_item")
             origin = decision["args"].get("pos")
-            if item in MINED_MATERIALS and valid_position(origin, block=True):
+            if (item in MINED_MATERIALS or item in LOGS) and valid_position(origin, block=True):
                 old = {entity["id"] for entity in snapshot["world"]["entities"] if drop_item(entity) == item}
                 self._gathering = {"phase": "drop", "item": item, "pos": origin, "dimension": dimension,
                                    "before": proof["before"].get(item, 0), "existing": old, "id": None,
@@ -979,16 +990,23 @@ class Runner:
                     and error.get("details", {}).get("cause") != "hurt"):
                 gathering["failed_cell"] = tuple(map(floor, observed["drop_pos"]))
         elif pos is not None and execution["status"] != "unknown":
-            if not gathering or gathering["phase"] != "ore" or gathering["pos"] != pos:
+            if phase == "log" and gathering and gathering["phase"] == "log" and gathering["pos"] != pos:
+                self._deferred_logs[(dimension, gathering["pos"])] = self.clock() + BLOCK_SEARCH_MAX_AGE_SECONDS
+            if not gathering or gathering["phase"] != phase or gathering["pos"] != pos:
                 start = snapshot["world"]["status"].get("pos")
-                gathering = self._gathering = {"phase": "ore", "item": item, "pos": pos, "dimension": dimension,
+                gathering = self._gathering = {"phase": phase, "item": item, "pos": pos, "dimension": dimension,
                                                "attempts": 0, "expires": self.clock() + UNSAFE_ROUTE_SECONDS}
                 if valid_position(start):
-                    gathering.update(best_distance=dist(start, pos), approach_best=ore_approach_cost(start, pos))
+                    gathering["best_distance"] = dist(start, pos)
+                    if phase == "ore":
+                        gathering["approach_best"] = ore_approach_cost(start, pos)
             if (execution.get("error") or {}).get("details", {}).get("cause") != "hurt":
                 gathering["attempts"] += 1
-            gathering["route"] = (self.planner.last_info.get("ore_route", ())
-                                  if execution["status"] == "success" else ())
+            if execution["status"] == "success":
+                gathering["route"] = info.get(phase + "_route", ())
+                gathering["stance"] = info.get("log_stance")
+            elif (execution.get("error") or {}).get("details", {}).get("cause") != "hurt":
+                gathering.update(route=(), stance=None)
 
     def _record_effect(self, decision, execution, step):
         skill = decision["reason"].partition(" ")[0]
@@ -1003,8 +1021,8 @@ class Runner:
                 args = decision["args"]
                 key = (status.get("dimension"), survey_cell(status["pos"]), tuple(args["types"]), args["radius"])
                 self._survey_cache[key] = self.clock() + BLOCK_SEARCH_MAX_AGE_SECONDS
-        if skill in {"seek_ore", "open_ore_access", "approach_resource"} and self._gathering:
-            self._record_ore_progress(skill, proof)
+        if skill in {"seek_ore", "open_ore_access", "approach_resource", "approach_log"} and self._gathering:
+            self._record_gathering_progress(skill, proof)
         if proof.get("verified") and proof.get("kind") in {"inventory_gain", "dig", "window_ops"}:
             if target := gathering_target(decision):
                 self._gather_failures.pop((self.world["status"].get("dimension"), target), None)
@@ -1035,16 +1053,16 @@ class Runner:
             except (OSError, sqlite3.Error) as exc:
                 self.record({"type": "skill_memory_error", "step": step, "error": {"message": str(exc)}})
 
-    def _record_ore_progress(self, skill, proof):
+    def _record_gathering_progress(self, skill, proof):
         gathering = self._gathering
         end = proof.get("actual_pos")
-        if gathering["phase"] != "ore" or not proof.get("verified") or not valid_position(end):
+        if gathering["phase"] not in {"ore", "log"} or not proof.get("verified") or not valid_position(end):
             return
-        ore = gathering["pos"]
+        target = gathering["pos"]
         if skill == "seek_ore":
-            key, cost, threshold = "approach_best", ore_approach_cost(end, ore), 0.25
+            key, cost, threshold = "approach_best", ore_approach_cost(end, target), 0.25
         else:
-            key, cost, threshold = "best_distance", dist(end, ore), 0.5
+            key, cost, threshold = "best_distance", dist(end, target), 0.5
         if cost < gathering.get(key, float("inf")) - threshold:
             gathering.update({key: cost, "attempts": 0, "expires": self.clock() + UNSAFE_ROUTE_SECONDS})
 
@@ -1177,7 +1195,8 @@ class Runner:
             except PlanBlocked as exc:
                 self.record({"type": "stop", "scope": "session", "step": step, "why": "plan_blocked",
                              "observation": snapshot,
-                             "error": {"code": "plan_blocked", "message": str(exc)}})
+                             "error": {"code": "plan_blocked", "message": str(exc),
+                                       **({"details": exc.details} if exc.details else {})}})
                 return "plan_blocked"
             except (RuntimeError, ValueError, KeyError, TimeoutError, TypeError) as exc:
                 if not self.keep_connected:

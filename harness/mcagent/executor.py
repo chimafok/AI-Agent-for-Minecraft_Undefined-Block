@@ -13,11 +13,11 @@ from .api import (ACTIONS, OBSERVE, QUERY_POST, MinecraftError, TransportError,
 from .exploration import invalidate_target, rank_targets
 from .perception import normalize_inventory, parse_time, record_observation, utc_now
 from .recovery import sanitize
-from .skills.combat import attacker_ids, nearby_hostiles, within_defense_reach
+from .skills.combat import PROJECTILE_RANGE, RETREAT_DISTANCE, attacker_ids, nearby_hostiles, within_defense_reach
 from .skills.crafting import prepare_craft
 from .skills.mining import MINED_MATERIALS, drop_item
 from .skills.navigation import (ESCAPE_RUN_LENGTH, MAX_LOCAL_DROP, OPEN, SCOUT_RETURN_RADIUS, WAYPOINT_RADIUS,
-                                chunk_at, dry_support, enemy_gap, escape_runs, local_control, scout_destinations,
+                                chunk_at, dry_support, enemy_gap, escape_runs, has_cover, local_control, scout_destinations,
                                 passed_escape_waypoint, step_clearance)
 from .skills.swimming import in_water, swim_progress
 from .skills.survival import check_status, prepare_item_action
@@ -366,16 +366,23 @@ class ActionManager:
         return {**first_result, "holds": holds}
 
     def _verify_pursuit(self, world, spec, verification):
-        self._observe(world, "get_entities", {"radius": 16, "types": ["hostile"]})
-        fresh = rank_targets(world, ["hostile"], radius=16, limit=40)
+        self._observe(world, "get_entities", {"radius": PROJECTILE_RANGE, "types": ["hostile"]})
+        fresh = rank_targets(world, ["hostile"], radius=PROJECTILE_RANGE, limit=40)
         before = spec["pursuers"]
         gains = [target["distance"] - before[target["id"]] for target in fresh if target["id"] in before]
         health = world["status"].get("health")
         took_damage = (type(health) in (int, float) and type(spec["escape_health"]) in (int, float)
                        and health < spec["escape_health"])
         closest = min((target["distance"] for target in fresh), default=None)
+        exposed = [target for target in fresh if before.get(target["id"], 0) > RETREAT_DISTANCE]
+        if exposed:
+            blocks = {tuple(entry["pos"]): entry for entry in rank_targets(
+                world, radius=PROJECTILE_RANGE, limit=800) if entry["kind"] == "block"}
+            exposed = [target for target in exposed if not has_cover(world["status"]["pos"], target["pos"], blocks)]
         verification.update(pursuer_gain=min(gains, default=None), nearest_hostile_distance=closest,
-                            escape_took_damage=took_damage, escape_clear=not took_damage and (closest is None or closest >= 7))
+                            escape_took_damage=took_damage,
+                            escape_clear=not took_damage and not exposed
+                            and (closest is None or closest >= RETREAT_DISTANCE))
 
     def _prepare(self, world, name, args):
         inventory = world["inventory"]
@@ -413,9 +420,11 @@ class ActionManager:
                         or stride != 1 or (dx and dz)
                         or sy not in (y - 1, y, y + 1)):
                     raise MinecraftError("local_step_changed", "局部跳跃的起点已改变，请重新规划")
-                if check_landing and not enemies:
-                    self._check_local_landing(world, (x, y, z), landing, stride, known={})
-                target = None if enemies else self._target(world, "move_to", {"pos": landing})
+                if not enemies:
+                    evidence = [] if check_landing else rank_targets(
+                        world, radius=5, limit=256, max_age_seconds=5, include_open_cells=True)
+                    known = {tuple(block["pos"]): block for block in evidence if block["kind"] == "block"}
+                    self._check_local_landing(world, (x, y, z), landing, stride, known=known, parallel=True)
                 food = status.get("food")
                 sprint = sprintable_escape and (food is None or food > 6)
                 controls = local_control(status["pos"], landing, sprint=sprint)
@@ -428,7 +437,7 @@ class ActionManager:
                     args["wait"] = False
                 return {"kind": "position", "pos": landing, "horizontal": False,
                         "arrive_within": 0.9, "land_on_block": True, "escape_from": enemies,
-                        "dimension": status.get("dimension"), "escape_route": following}, target
+                        "dimension": status.get("dimension"), "escape_route": following}, None
             if enemies:
                 raise ValueError("撤退控制需要落腳座標")
             if not in_water(status) and (status.get("on_ground") is not False or status.get("in_vehicle")):
@@ -852,6 +861,8 @@ class ActionManager:
             check_status(world["status"])
             leaving_hazard = (decision.get("reason", "").startswith("leave_hazard ")
                               and (name == "control" and args.get("land_at") or name == "move_to" and args.get("waypoint")))
+            cover_waypoint = (name == "move_to" and args.get("waypoint")
+                              and decision["reason"].startswith("evade "))
             if not args.get("escape_from") and not leaving_hazard:
                 self._observe(world, "inventory")
             spec, target = self._prepare(world, name, args)
@@ -859,9 +870,9 @@ class ActionManager:
                 if spec["kind"] == "position" and not world["status"].get("in_vehicle"):
                     spec["dry_arrival"] = True
                 args.setdefault("timeout", 8000)
-            if leaving_hazard:
+            if leaving_hazard or cover_waypoint:
                 args["stop_on"] = ["death"]
-                if name == "move_to":
+                if leaving_hazard and name == "move_to":
                     args["timeout"] = 2000
             elif (self.defend_while_working and name in _INTERRUPTIBLE_WORK and not in_water(world["status"])
                     and not decision.get("reason", "").startswith("evade ")):
@@ -869,7 +880,9 @@ class ActionManager:
             if spec["kind"] == "position":
                 spec["start_pos"] = deepcopy(world["status"].get("pos"))
                 if spec.get("escape_from"):
-                    spec["pursuers"] = {mob["id"]: mob["distance"] for mob in nearby_hostiles(world)}
+                    spec["pursuers"] = {mob["id"]: mob["distance"] for mob in rank_targets(
+                        world, ["hostile"], radius=PROJECTILE_RANGE, limit=40)
+                        if any(math.dist(mob["pos"], point) <= 1 for point in spec["escape_from"])}
                     spec["escape_health"] = world["status"].get("health")
             context = {"decision": deepcopy(decision), "spec": spec,
                        "before": deepcopy(world["inventory"]["counts"]), "target": target,
