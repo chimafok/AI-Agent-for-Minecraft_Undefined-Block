@@ -1,0 +1,145 @@
+import asyncio
+import json
+import sqlite3
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+
+def encode(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+@contextmanager
+def lease(path):
+    """在同一状态目录内只运行一个控制进程。"""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as handle:
+        handle.seek(0)
+        if handle.read(1) == b"":
+            handle.write(b"\0")
+            handle.flush()
+        handle.seek(0)
+        try:
+            if __import__("os").name == "nt":
+                import msvcrt
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError("状态目录已有一个运行中的 Harness") from exc
+        yield
+
+
+class Journal:
+    def __init__(self, path, run_id):
+        self.path = Path(path)
+        self.run_id = run_id
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+
+    def _use(self, fn, *args):
+        connection = sqlite3.connect(self.path, timeout=8)
+        connection.row_factory = sqlite3.Row
+        try:
+            with connection:
+                return fn(connection, *args)
+        finally:
+            connection.close()
+
+    async def _run(self, fn, *args):
+        return await asyncio.to_thread(self._use, fn, *args)
+
+    async def initialize(self):
+        await self._run(lambda db: db.executescript("""
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS runs (
+                name TEXT PRIMARY KEY, start REAL NOT NULL,
+                finish REAL NOT NULL, profile TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS actions (
+                id INTEGER PRIMARY KEY, run TEXT NOT NULL, at REAL NOT NULL,
+                action TEXT NOT NULL, result TEXT
+            );
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY, run TEXT NOT NULL, at REAL NOT NULL,
+                kind TEXT NOT NULL, data TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS scores (
+                run TEXT NOT NULL, advancement TEXT NOT NULL,
+                at REAL NOT NULL, points INTEGER NOT NULL, PRIMARY KEY(run, advancement)
+            );
+            CREATE TABLE IF NOT EXISTS model_requests (
+                slot TEXT PRIMARY KEY, run TEXT NOT NULL
+            );
+        """))
+
+    async def open_run(self, start, duration, profile):
+        def work(db):
+            data = encode(profile)
+            db.execute("INSERT OR IGNORE INTO runs VALUES (?,?,?,?)",
+                       (self.run_id, start, start + duration, data))
+            row = db.execute("SELECT * FROM runs WHERE name=?", (self.run_id,)).fetchone()
+            if row["profile"] != data:
+                raise ValueError("场次设置与检查点不一致，请使用原设置或新场次编号")
+            return row["start"], row["finish"]
+        return await self._run(work)
+
+    async def event(self, kind, **data):
+        await self._run(lambda db: db.execute(
+            "INSERT INTO events(run,at,kind,data) VALUES (?,?,?,?)",
+            (self.run_id, time.time(), kind, encode(data))))
+
+    async def start_action(self, action):
+        return await self._run(lambda db: db.execute(
+            "INSERT INTO actions(run,at,action) VALUES (?,?,?)",
+            (self.run_id, time.time(), encode(action))).lastrowid)
+
+    async def finish_action(self, ident, outcome):
+        await self._run(lambda db: db.execute("UPDATE actions SET result=? WHERE id=? AND run=?",
+                                              (encode(outcome), ident, self.run_id)))
+
+    async def pending_actions(self):
+        def work(db):
+            rows = db.execute("SELECT id,action FROM actions WHERE run=? AND result IS NULL ORDER BY id",
+                              (self.run_id,))
+            return [(row["id"], json.loads(row["action"])) for row in rows]
+        return await self._run(work)
+
+    async def reserve_model(self, slot):
+        return await self._run(lambda db: db.execute(
+            "INSERT OR IGNORE INTO model_requests VALUES (?,?)", (slot, self.run_id)).rowcount == 1)
+
+    async def release_model(self, slot):
+        await self._run(lambda db: db.execute("DELETE FROM model_requests WHERE slot=?", (slot,)))
+
+    async def score(self, rows):
+        await self._run(lambda db: db.executemany(
+            "INSERT OR IGNORE INTO scores VALUES (?,?,?,?)",
+            [(self.run_id, name, stamp, points) for name, stamp, points in rows]))
+
+    async def report(self):
+        def work(db):
+            run = db.execute("SELECT start,finish FROM runs WHERE name=?", (self.run_id,)).fetchone()
+            scores = [dict(row) for row in db.execute(
+                "SELECT advancement,at,points FROM scores WHERE run=? ORDER BY at", (self.run_id,))]
+            events = dict(db.execute("SELECT kind,COUNT(*) FROM events WHERE run=? GROUP BY kind",
+                                     (self.run_id,)))
+            elapsed = max(0, min(time.time(), run["finish"]) - run["start"]) if run else 0
+            total = sum(score["points"] for score in scores)
+            return {"场次": self.run_id, "运行秒数": round(elapsed, 1), "草案原始分": total,
+                    "每小时原始分": round(total * 3600 / elapsed, 2) if elapsed > 0 else 0,
+                    "进度": scores, "事件统计": events}
+        return await self._run(work)
+
+    async def export(self):
+        def work(db):
+            rows = []
+            for row in db.execute("SELECT at,kind,data FROM events WHERE run=? ORDER BY id", (self.run_id,)):
+                rows.append({"时间": row["at"], "类型": row["kind"], "数据": json.loads(row["data"])})
+            for row in db.execute("SELECT at,action,result FROM actions WHERE run=? ORDER BY id", (self.run_id,)):
+                rows.append({"时间": row["at"], "类型": "动作", "意图": json.loads(row["action"]),
+                             "结果": json.loads(row["result"]) if row["result"] else None})
+            return sorted(rows, key=lambda row: row["时间"])
+        return await self._run(work)

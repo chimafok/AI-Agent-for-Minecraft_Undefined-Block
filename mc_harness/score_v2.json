@@ -1,0 +1,398 @@
+{
+  "minecraft:story/cure_zombie_villager": {
+    "点数": 60,
+    "条件": "岛上有下界要塞时计分"
+  },
+  "minecraft:story/enter_the_end": {
+    "点数": 60,
+    "条件": "岛上有下界要塞时计分"
+  },
+  "minecraft:story/follow_ender_eye": {
+    "点数": 60,
+    "条件": "岛上有下界要塞时计分"
+  },
+  "minecraft:story/shiny_gear": {
+    "点数": 60,
+    "条件": ""
+  },
+  "minecraft:story/enchant_item": {
+    "点数": 30,
+    "条件": ""
+  },
+  "minecraft:story/enter_the_nether": {
+    "点数": 30,
+    "条件": ""
+  },
+  "minecraft:story/deflect_arrow": {
+    "点数": 15,
+    "条件": ""
+  },
+  "minecraft:story/form_obsidian": {
+    "点数": 15,
+    "条件": ""
+  },
+  "minecraft:story/lava_bucket": {
+    "点数": 15,
+    "条件": ""
+  },
+  "minecraft:story/mine_diamond": {
+    "点数": 15,
+    "条件": ""
+  },
+  "minecraft:story/iron_tools": {
+    "点数": 5,
+    "条件": ""
+  },
+  "minecraft:story/mine_stone": {
+    "点数": 5,
+    "条件": ""
+  },
+  "minecraft:story/obtain_armor": {
+    "点数": 5,
+    "条件": ""
+  },
+  "minecraft:story/smelt_iron": {
+    "点数": 5,
+    "条件": ""
+  },
+  "minecraft:story/upgrade_tools": {
+    "点数": 5,
+    "条件": ""
+  },
+  "minecraft:nether/all_effects": {
+    "点数": 100,
+    "条件": "岛上有下界要塞时计分"
+  },
+  "minecraft:nether/all_potions": {
+    "点数": 100,
+    "条件": "岛上有下界要塞时计分"
+  },
+  "minecraft:nether/create_full_beacon": {
+    "点数": 100,
+    "条件": "岛上有下界要塞时计分"
+  },
+  "minecraft:nether/netherite_armor": {
+    "点数": 100,
+    "条件": "岛上有堡垒遗迹时计分"
+  },
+  "minecraft:nether/summon_wither": {
+    "点数": 100,
+    "条件": "岛上有下界要塞时计分"
+  },
+  "minecraft:nether/uneasy_alliance": {
+    "点数": 100,
+    "条件": ""
+  },
+  "minecraft:nether/create_beacon": {
+    "点数": 60,
+    "条件": "岛上有下界要塞时计分"
+  },
+  "minecraft:nether/get_wither_skull": {
+    "点数": 60,
+    "条件": "岛上有下界要塞时计分"
+  },
+  "minecraft:nether/obtain_ancient_debris": {
+    "点数": 60,
+    "条件": ""
+  },
+  "minecraft:nether/ride_strider_in_overworld_lava": {
+    "点数": 60,
+    "条件": "岛上有主世界 50 格以上的岩浆湖时计分"
+  },
+  "minecraft:nether/charge_respawn_anchor": {
+    "点数": 30,
+    "条件": ""
+  },
+  "minecraft:nether/explore_nether": {
+    "点数": 30,
+    "条件": "岛上有下界五种群系都在时计分"
+  },
+  "minecraft:nether/find_bastion": {
+    "点数": 30,
+    "条件": "岛上有堡垒遗迹时计分"
+  },
+  "minecraft:nether/find_fortress": {
+    "点数": 30,
+    "条件": "岛上有下界要塞时计分"
+  },
+  "minecraft:nether/loot_bastion": {
+    "点数": 30,
+    "条件": "岛上有堡垒遗迹时计分"
+  },
+  "minecraft:nether/obtain_blaze_rod": {
+    "点数": 30,
+    "条件": "岛上有下界要塞时计分"
+  },
+  "minecraft:nether/ride_strider": {
+    "点数": 30,
+    "条件": ""
+  },
+  "minecraft:nether/brew_potion": {
+    "点数": 15,
+    "条件": "岛上有下界要塞时计分"
+  },
+  "minecraft:nether/obtain_crying_obsidian": {
+    "点数": 15,
+    "条件": ""
+  },
+  "minecraft:nether/distract_piglin": {
+    "点数": 5,
+    "条件": ""
+  },
+  "minecraft:end/elytra": {
+    "点数": 60,
+    "条件": ""
+  },
+  "minecraft:end/find_end_city": {
+    "点数": 60,
+    "条件": ""
+  },
+  "minecraft:end/levitate": {
+    "点数": 60,
+    "条件": ""
+  },
+  "minecraft:end/enter_end_gateway": {
+    "点数": 30,
+    "条件": ""
+  },
+  "minecraft:adventure/arbalistic": {
+    "点数": 100,
+    "条件": ""
+  },
+  "minecraft:adventure/hero_of_the_village": {
+    "点数": 60,
+    "条件": "岛上有村庄（交易、铁傀儡、袭击）时计分"
+  },
+  "minecraft:adventure/revaulting": {
+    "点数": 60,
+    "条件": "岛上有试炼密室时计分"
+  },
+  "minecraft:adventure/throw_trident": {
+    "点数": 60,
+    "条件": ""
+  },
+  "minecraft:adventure/totem_of_undying": {
+    "点数": 60,
+    "条件": "岛上有村庄（交易、铁傀儡、袭击）时计分"
+  },
+  "minecraft:adventure/trade_at_world_height": {
+    "点数": 60,
+    "条件": "岛上有村庄（交易、铁傀儡、袭击）时计分"
+  },
+  "minecraft:adventure/two_birds_one_arrow": {
+    "点数": 60,
+    "条件": ""
+  },
+  "minecraft:adventure/craft_decorated_pot_using_only_sherds": {
+    "点数": 30,
+    "条件": "岛上有可疑沙砾/沙子（沙漠井、沙漠神殿、海底废墟、古迹废墟）时计分"
+  },
+  "minecraft:adventure/heart_transplanter": {
+    "点数": 30,
+    "条件": "岛上有苍白之园（嘎枝之心）时计分"
+  },
+  "minecraft:adventure/kill_mob_near_sculk_catalyst": {
+    "点数": 30,
+    "条件": "岛上有深暗之域（幽匿感测体/催发体）时计分"
+  },
+  "minecraft:adventure/play_jukebox_in_meadows": {
+    "点数": 30,
+    "条件": "岛上有草甸时计分"
+  },
+  "minecraft:adventure/sniper_duel": {
+    "点数": 30,
+    "条件": ""
+  },
+  "minecraft:adventure/summon_iron_golem": {
+    "点数": 30,
+    "条件": ""
+  },
+  "minecraft:adventure/trim_with_any_armor_pattern": {
+    "点数": 30,
+    "条件": ""
+  },
+  "minecraft:adventure/under_lock_and_key": {
+    "点数": 30,
+    "条件": "岛上有试炼密室时计分"
+  },
+  "minecraft:adventure/voluntary_exile": {
+    "点数": 30,
+    "条件": ""
+  },
+  "minecraft:adventure/who_needs_rockets": {
+    "点数": 30,
+    "条件": "岛上有试炼密室时计分"
+  },
+  "minecraft:adventure/avoid_vibration": {
+    "点数": 15,
+    "条件": "岛上有深暗之域（幽匿感测体/催发体）时计分"
+  },
+  "minecraft:adventure/brush_armadillo": {
+    "点数": 15,
+    "条件": "岛上有热带草原/恶地（犰狳）时计分"
+  },
+  "minecraft:adventure/bullseye": {
+    "点数": 15,
+    "条件": ""
+  },
+  "minecraft:adventure/crafters_crafting_crafters": {
+    "点数": 15,
+    "条件": ""
+  },
+  "minecraft:adventure/lighten_up": {
+    "点数": 15,
+    "条件": "岛上有试炼密室时计分"
+  },
+  "minecraft:adventure/minecraft_trials_edition": {
+    "点数": 15,
+    "条件": "岛上有试炼密室时计分"
+  },
+  "minecraft:adventure/ol_betsy": {
+    "点数": 15,
+    "条件": ""
+  },
+  "minecraft:adventure/read_power_of_chiseled_bookshelf": {
+    "点数": 15,
+    "条件": ""
+  },
+  "minecraft:adventure/salvage_sherd": {
+    "点数": 15,
+    "条件": "岛上有可疑沙砾/沙子（沙漠井、沙漠神殿、海底废墟、古迹废墟）时计分"
+  },
+  "minecraft:adventure/spyglass_at_ghast": {
+    "点数": 15,
+    "条件": ""
+  },
+  "minecraft:adventure/spyglass_at_parrot": {
+    "点数": 15,
+    "条件": "岛上有丛林（鹦鹉）时计分"
+  },
+  "minecraft:adventure/trade": {
+    "点数": 15,
+    "条件": "岛上有村庄（交易、铁傀儡、袭击）时计分"
+  },
+  "minecraft:adventure/use_lodestone": {
+    "点数": 15,
+    "条件": ""
+  },
+  "minecraft:adventure/walk_on_powder_snow_with_leather_boots": {
+    "点数": 15,
+    "条件": "岛上有细雪（雪坡/雪林）时计分"
+  },
+  "minecraft:adventure/whos_the_pillager_now": {
+    "点数": 15,
+    "条件": ""
+  },
+  "minecraft:adventure/kill_a_mob": {
+    "点数": 5,
+    "条件": ""
+  },
+  "minecraft:adventure/shoot_arrow": {
+    "点数": 5,
+    "条件": ""
+  },
+  "minecraft:adventure/sleep_in_bed": {
+    "点数": 5,
+    "条件": ""
+  },
+  "minecraft:husbandry/feed_snifflet": {
+    "点数": 60,
+    "条件": "岛上有暖水海底废墟（嗅探兽蛋）时计分"
+  },
+  "minecraft:husbandry/froglights": {
+    "点数": 60,
+    "条件": "岛上有冷/温/暖三种群系都在（三种青蛙）时计分"
+  },
+  "minecraft:husbandry/leash_all_frog_variants": {
+    "点数": 60,
+    "条件": "岛上有冷/温/暖三种群系都在（三种青蛙）时计分"
+  },
+  "minecraft:husbandry/obtain_netherite_hoe": {
+    "点数": 60,
+    "条件": "岛上有堡垒遗迹时计分"
+  },
+  "minecraft:husbandry/allay_deliver_cake_to_note_block": {
+    "点数": 30,
+    "条件": "岛上有掠夺者前哨站（悦灵）时计分"
+  },
+  "minecraft:husbandry/allay_deliver_item_to_player": {
+    "点数": 30,
+    "条件": "岛上有掠夺者前哨站（悦灵）时计分"
+  },
+  "minecraft:husbandry/axolotl_in_a_bucket": {
+    "点数": 30,
+    "条件": "岛上有繁茂洞穴（美西螈）时计分"
+  },
+  "minecraft:husbandry/kill_axolotl_target": {
+    "点数": 30,
+    "条件": "岛上有繁茂洞穴（美西螈）时计分"
+  },
+  "minecraft:husbandry/make_a_sign_glow": {
+    "点数": 30,
+    "条件": ""
+  },
+  "minecraft:husbandry/obtain_sniffer_egg": {
+    "点数": 30,
+    "条件": "岛上有暖水海底废墟（嗅探兽蛋）时计分"
+  },
+  "minecraft:husbandry/plant_any_sniffer_seed": {
+    "点数": 30,
+    "条件": "岛上有暖水海底废墟（嗅探兽蛋）时计分"
+  },
+  "minecraft:husbandry/remove_wolf_armor": {
+    "点数": 30,
+    "条件": "岛上有热带草原/恶地（犰狳）时计分"
+  },
+  "minecraft:husbandry/repair_wolf_armor": {
+    "点数": 30,
+    "条件": "岛上有热带草原/恶地（犰狳）时计分"
+  },
+  "minecraft:husbandry/ride_a_boat_with_a_goat": {
+    "点数": 30,
+    "条件": "岛上有山地（山羊）时计分"
+  },
+  "minecraft:husbandry/silk_touch_nest": {
+    "点数": 30,
+    "条件": "岛上有蜂巢（花林/平原/草甸的蜂巢）时计分"
+  },
+  "minecraft:husbandry/tadpole_in_a_bucket": {
+    "点数": 30,
+    "条件": "岛上有沼泽/红树林沼泽（青蛙、史莱姆）时计分"
+  },
+  "minecraft:husbandry/fishy_business": {
+    "点数": 15,
+    "条件": ""
+  },
+  "minecraft:husbandry/place_dried_ghast_in_water": {
+    "点数": 15,
+    "条件": "岛上有灵魂沙峡谷（下界化石里的失水恶魂）时计分"
+  },
+  "minecraft:husbandry/safely_harvest_honey": {
+    "点数": 15,
+    "条件": "岛上有蜂巢（花林/平原/草甸的蜂巢）时计分"
+  },
+  "minecraft:husbandry/tactical_fishing": {
+    "点数": 15,
+    "条件": ""
+  },
+  "minecraft:husbandry/tame_an_animal": {
+    "点数": 15,
+    "条件": ""
+  },
+  "minecraft:husbandry/wax_on": {
+    "点数": 15,
+    "条件": "岛上有蜂巢（花林/平原/草甸的蜂巢）时计分"
+  },
+  "minecraft:husbandry/breed_an_animal": {
+    "点数": 5,
+    "条件": ""
+  },
+  "minecraft:husbandry/plant_seed": {
+    "点数": 5,
+    "条件": ""
+  },
+  "minecraft:husbandry/wax_off": {
+    "点数": 5,
+    "条件": "岛上有蜂巢（花林/平原/草甸的蜂巢）时计分"
+  }
+}

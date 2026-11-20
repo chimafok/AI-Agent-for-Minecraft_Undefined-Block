@@ -1,0 +1,108 @@
+import httpx
+
+
+class GameError(RuntimeError):
+    def __init__(self, code, *, unknown=False, details=None):
+        super().__init__(code)
+        self.code = code
+        self.unknown = unknown
+        self.details = details or {}
+
+
+READS = {
+    "status": "GET", "events": "GET", "inventory": "GET",
+    "find_blocks": "POST", "get_block": "POST", "get_entities": "POST",
+    "advancements": "POST",
+}
+ACTIONS = {
+    "move_to", "dig", "place", "craft", "equip", "use_item", "interact",
+    "attack", "drop", "window/view", "window/act", "control", "posture",
+}
+
+
+class GameClient:
+    def __init__(self, url, username, password, *, transport=None):
+        self.url = url.rstrip("/")
+        self.username = username
+        self.password = password
+        self.token = None
+        self.session = 0
+        self._read = httpx.AsyncClient(timeout=5, transport=transport)
+        self._monitor = httpx.AsyncClient(timeout=2, transport=transport)
+        self._action = httpx.AsyncClient(timeout=25, transport=transport)
+        self._interrupt = httpx.AsyncClient(timeout=7, transport=transport)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        for client in (self._read, self._monitor, self._action, self._interrupt):
+            await client.aclose()
+
+    async def _request(self, client, method, name, args=None):
+        headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
+        kwargs = {"params": args} if method == "GET" else {"json": args or {}}
+        try:
+            response = await client.request(method, f"{self.url}/{name}", headers=headers, **kwargs)
+            data = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise GameError("transport_error", unknown=True) from exc
+        if not isinstance(data, dict):
+            raise GameError("invalid_response", unknown=True)
+        if response.status_code >= 500:
+            error = data.get("error")
+            code = error.get("code") if isinstance(error, dict) else None
+            raise GameError("routing_unavailable" if code == "routing_unavailable" else "gateway_error",
+                            unknown=code != "routing_unavailable")
+        if response.is_error or data.get("ok") is not True:
+            error = data.get("error")
+            if not isinstance(error, dict):
+                error = {}
+            default = {401: "unauthorized", 429: "rate_limited"}.get(response.status_code, "api_error")
+            raise GameError(str(error.get("code") or default), details=error)
+        return data
+
+    async def login(self):
+        # 单一会话管理者调用，旧凭据不附在登录请求上。
+        self.token = None
+        result = await self._request(
+            self._action, "POST", "auth/login",
+            {"username": self.username, "password": self.password},
+        )
+        token = result.get("token")
+        if not isinstance(token, str) or not token:
+            raise GameError("missing_token", unknown=True)
+        self.token = token
+        self.session += 1
+
+    async def observe(self, name, args=None):
+        if name not in READS:
+            raise ValueError("该接口不属于观察通道")
+        client = self._monitor if name in {"status", "events"} else self._read
+        data = await self._request(client, READS[name], name, args)
+        return self._result(data)
+
+    async def act(self, name, args=None):
+        if name not in ACTIONS:
+            raise ValueError("动作不在允许清单内")
+        return self._result(await self._request(self._action, "POST", name, args))
+
+    async def stop(self):
+        return self._result(await self._request(self._interrupt, "POST", "stop"))
+
+    async def connect(self):
+        return await self._request(self._action, "POST", "connect")
+
+    async def logout(self):
+        if self.token:
+            try:
+                await self._request(self._interrupt, "POST", "auth/logout")
+            finally:
+                self.token = None
+
+    @staticmethod
+    def _result(data):
+        result = data.get("result")
+        if not isinstance(result, dict):
+            raise GameError("missing_result", unknown=True)
+        return result

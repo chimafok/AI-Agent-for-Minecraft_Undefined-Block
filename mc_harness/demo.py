@@ -1,0 +1,176 @@
+import json
+import time
+from collections import Counter
+from tempfile import TemporaryDirectory
+from pathlib import Path
+
+import httpx
+
+from .api import GameClient
+from .journal import Journal
+from .probe import Boundary, Probe
+from .runtime import Runtime
+from .strategy import RECIPES, stock
+from .world import Observer
+
+
+class DemoWorld:
+    """只模拟公开接口和这条合成路线，供离线验收。"""
+
+    def __init__(self):
+        self.online = False
+        self.bag = Counter()
+        self.held = None
+        self.pos = [0.5, 64, 0.5]
+        self.progress = {}
+        self.fuel = Counter()
+        self.input = Counter()
+        self.output = Counter()
+        self.calls = []
+        self.lose_craft_reply = False
+        self.blocks = {
+            (-1, 64, 0): "oak_log", (-1, 65, 0): "oak_log",
+            (0, 64, -2): "oak_log", (0, 65, -2): "oak_log",
+            (0, 66, -2): "oak_log", (-1, 66, 0): "oak_log",
+            **{(x, y, z): "stone" for x, z in ((0, 2), (-2, 0), (2, 0), (0, -3))
+               for y in (64, 65, 66)},
+            (-1, 64, 1): "iron_ore", (-1, 65, 1): "iron_ore",
+            (1, 64, -1): "iron_ore", (1, 65, -1): "iron_ore",
+        }
+
+    def block(self, pos):
+        return self.blocks.get(tuple(pos), "grass_block" if pos[1] == 63 else "air")
+
+    @staticmethod
+    def items(stock):
+        return [{"name": name, "count": amount} for name, amount in stock.items() if amount > 0]
+
+    @staticmethod
+    def ok(**result):
+        return httpx.Response(200, json={"ok": True, "result": result})
+
+    @staticmethod
+    def error(code):
+        return httpx.Response(200, json={"ok": False, "error": {"code": code}})
+
+    def complete(self, ident):
+        self.progress.setdefault(f"minecraft:story/{ident}", int(time.time() * 1000))
+
+    async def __call__(self, request):
+        name = request.url.path.split("/api/v1/")[-1]
+        params = json.loads(request.content) if request.content else dict(request.url.params)
+        self.calls.append((name, params))
+        if name == "auth/login":
+            self.online = True
+            return httpx.Response(200, json={"ok": True, "token": "mock"})
+        if name == "auth/logout":
+            self.online = False
+            return self.ok()
+        if name == "stop":
+            return self.ok(stopped=True, action=None)
+        if name == "connect":
+            self.online = True
+            return self.ok(ready=True)
+        if name == "status":
+            return self.ok(ready=self.online, alive=self.online, dimension="overworld", pos=self.pos,
+                           health=20, food=20, busy=None, on_ground=True, in_water=False, yaw=0)
+        if name == "inventory":
+            return self.ok(items=self.items(self.bag), empty_slots=24,
+                           held={"name": self.held} if self.held else None, armor={})
+        if name == "events":
+            return self.ok(events=[], last_seq=0, has_more=False)
+        if name == "advancements":
+            return self.ok(ready=True, advancements=[
+                {"id": key, "status": "completed", "completed_at": ts} for key, ts in self.progress.items()
+            ])
+        if name == "find_blocks":
+            return self.ok(blocks=[{"name": value, "pos": pos} for pos, value in self.blocks.items()
+                                   if value in params["types"]])
+        if name == "get_entities":
+            return self.ok(entities=[])
+        if name == "get_block":
+            value = self.block(params["pos"])
+            return self.ok(name=value, diggable=value != "air", harvest_tool_ok=True)
+        if name == "move_to":
+            self.pos = [params["x"] + 0.5, params["y"], params["z"] + 0.5]
+            return self.ok(pos=self.pos)
+        if name == "equip":
+            self.held = params["item"]
+            return self.ok(held={"name": self.held})
+        if name == "place":
+            item = params["item"]
+            if self.bag[item] <= 0 or self.block(params["pos"]) != "air":
+                return self.error("place_failed")
+            self.bag[item] -= 1
+            self.blocks[tuple(params["pos"])] = item
+            return self.ok(placed=item, pos=params["pos"])
+        if name == "dig":
+            point = tuple(params["pos"])
+            block = self.blocks.pop(point, None)
+            if block is None:
+                return self.error("nothing_to_dig")
+            output = {"stone": "cobblestone", "iron_ore": "raw_iron"}.get(block, block)
+            self.bag[output] += 1
+            if output == "cobblestone":
+                self.complete("mine_stone")
+            return self.ok(dug=block, gained={output: 1})
+        if name == "craft":
+            item = params["item"]
+            output, inputs, needs_table = RECIPES[item]
+            if needs_table and "crafting_table" not in self.blocks.values():
+                return self.error("need_crafting_table")
+            batches = params["count"] // output
+            mapping = {"@planks": "oak_planks", "@stone": "cobblestone", "@coal": "coal"}
+            if any(stock(self.bag, key) < n * batches for key, n in inputs.items()):
+                return self.error("missing_ingredients")
+            for key, n in inputs.items():
+                self.bag[mapping.get(key, key)] -= n * batches
+            self.bag[item] += output * batches
+            if item == "stone_pickaxe":
+                self.complete("upgrade_tools")
+            if item == "iron_pickaxe":
+                self.complete("iron_tools")
+            if self.lose_craft_reply and item == "crafting_table":
+                self.lose_craft_reply = False
+                raise httpx.ReadTimeout("模拟回执丢失", request=request)
+            return self.ok(crafted=item, gained=output * batches)
+        if name == "window/view":
+            return self.ok(sections={"fuel": self.items(self.fuel), "input": self.items(self.input),
+                                     "output": self.items(self.output)}, info={"burning": False})
+        if name == "window/act":
+            operation = params["ops"][0]
+            if operation["op"] == "put":
+                item, count = operation["item"], operation["count"]
+                if self.bag[item] < count:
+                    return self.error("missing_item")
+                self.bag[item] -= count
+                target = self.fuel if operation["to"] == "fuel" else self.input
+                target[item] += count
+                if sum(self.fuel.values()) and self.input["raw_iron"]:
+                    self.output["iron_ingot"] += self.input.pop("raw_iron")
+                    self.fuel.clear()
+            if operation["op"] == "take":
+                if self.output["iron_ingot"]:
+                    self.complete("smelt_iron")
+                self.bag.update(self.output)
+                self.output.clear()
+            return self.ok(done=[operation])
+        return self.error("unknown_api")
+
+
+async def run_demo(*, lost_reply=False):
+    with TemporaryDirectory() as directory:
+        world = DemoWorld()
+        world.lose_craft_reply = lost_reply
+        journal = Journal(Path(directory) / "demo.sqlite3", "demo")
+        await journal.initialize()
+        start, finish = await journal.open_run(time.time(), 22, {"离线": True})
+        transport = httpx.MockTransport(world)
+        async with GameClient("http://demo/api/v1", "demo", "demo", transport=transport) as api:
+            runtime = Runtime(api, Observer(api, interval=0.025), Probe(api, {"overworld": Boundary(0, 0, 50)}),
+                              journal, goal="iron_pickaxe", logger=lambda _: None)
+            result = await runtime.run(start, finish)
+        report = await journal.report()
+        return {"结果": result, "铁镐": world.bag["iron_pickaxe"], "报告": report,
+                "工作台合成次数": sum(name == "craft" and args["item"] == "crafting_table"
+                                      for name, args in world.calls)}

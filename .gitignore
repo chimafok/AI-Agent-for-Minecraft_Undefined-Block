@@ -1,0 +1,13 @@
+/.mcagent/
+/.harness/
+/harness/
+/test/
+/.venv/
+/.uv-cache/
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+*.sqlite3*
+*.jsonl
