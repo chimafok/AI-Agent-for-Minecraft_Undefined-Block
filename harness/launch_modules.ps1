@@ -1,0 +1,80 @@
+# Launch the new-module agent in its own console window.
+# Usage:
+#   powershell -ExecutionPolicy Bypass -File harness\launch_modules.ps1
+#   powershell -ExecutionPolicy Bypass -File harness\launch_modules.ps1 -Goal diamond -Steps 500 -Seconds 7200
+param(
+    [string]$Goal = "diamond",
+    [int]$Steps = 500,
+    [int]$Seconds = 7200,
+    [string]$ApiUrl = "http://127.0.0.1:18900/api/v1",
+    [string]$User = "Test_Bot",
+    [string]$Pass = "change-me",
+    [switch]$NoBridge
+)
+
+$root = "C:\Users\USER\Documents\deepseek-harness\default-workspace\minecraft-agent\AI-Agent-for-Minecraft_Undefined-Block-main"
+$harness = Join-Path $root "harness"
+$bridgeDir = "C:\Users\USER\Documents\deepseek-harness\default-workspace\mc-agent-api"
+$testDir = Join-Path $root "test"
+$runsDir = Join-Path $testDir "runs"
+
+New-Item -ItemType Directory -Force -Path $runsDir | Out-Null
+
+# 1) Archive the previous trajectory (keep the last 5 runs)
+$traj = Join-Path $testDir "trajectory.jsonl"
+if (Test-Path $traj) {
+    $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+    Copy-Item $traj (Join-Path $runsDir "$stamp.jsonl") -Force
+    $report = Join-Path $testDir "exit_report.txt"
+    if (Test-Path $report) { Copy-Item $report (Join-Path $runsDir "$stamp-exit.txt") -Force }
+    $old = Get-ChildItem $runsDir -Filter "*.jsonl" | Sort-Object LastWriteTime -Descending | Select-Object -Skip 5
+    $old | Remove-Item -Force -ErrorAction SilentlyContinue
+}
+
+# 2) Start the API bridge when it is not listening yet
+if (-not $NoBridge) {
+    $listening = netstat -ano | Select-String ":18900 .*LISTENING"
+    if (-not $listening) {
+        Write-Host "starting mc-agent-api bridge on 18900 ..."
+        $bridgeLog = Join-Path $testDir "bridge.log"
+        Start-Process -FilePath "cmd.exe" `
+            -ArgumentList "/c node src\index.js config.json > `"$bridgeLog`" 2>&1" `
+            -WorkingDirectory $bridgeDir -WindowStyle Hidden
+        Start-Sleep -Seconds 4
+    } else {
+        Write-Host "bridge already listening on 18900"
+    }
+}
+
+# 3) Read the DeepSeek key for local testing (competition uses the qwen key)
+$keyFile = Join-Path $env:USERPROFILE ".dsh\secrets\deepseek.key"
+$llmKey = ""
+if (Test-Path $keyFile) {
+    $llmKey = (Get-Content $keyFile | Select-Object -First 1).Trim()
+}
+
+# 4) Open a dedicated console window for the agent
+$inner = @"
+`$env:MC_AGENT_API_URL = "$ApiUrl"
+`$env:MC_AGENT_USERNAME = "$User"
+`$env:MC_AGENT_PASSWORD = "$Pass"
+`$env:LLM_BASE_URL = "https://api.deepseek.com/v1"
+`$env:LLM_API_KEY = "$llmKey"
+`$env:LLM_MODEL = "deepseek-flash"
+`$env:PYTHONIOENCODING = "utf-8"
+`$env:PYTHONUNBUFFERED = "1"
+Set-Location "$harness"
+Write-Host "=== module agent: goal=$Goal steps=$Steps seconds=$Seconds ===" -ForegroundColor Cyan
+python -B -u -m mcagent.runner --planning-mode modules --goal-item $Goal --max-steps $Steps --max-seconds $Seconds --pretty
+Write-Host ""
+Write-Host "=== agent exited; window stays open ===" -ForegroundColor Yellow
+"@
+
+$innerFile = Join-Path $testDir "run_modules_inner.ps1"
+Set-Content -Path $innerFile -Value $inner -Encoding UTF8
+
+Start-Process -FilePath "powershell.exe" `
+    -ArgumentList "-NoExit", "-ExecutionPolicy", "Bypass", "-File", "`"$innerFile`"" `
+    -WindowStyle Normal
+
+Write-Host "agent console opened (goal=$Goal, steps=$Steps)" -ForegroundColor Green

@@ -85,13 +85,17 @@ def supply_candidates(snapshot) -> list[Candidate]:
     """Food / weapon / armour gaps come before anything else."""
     counts = (snapshot.data.get("inventory") or {}).get("counts") or {}
     out = []
+    # NOTE: animals must not be queried through find_blocks -- find_blocks only
+    # knows blocks, while a cow or pig is an entity, so that call failed with
+    # bad_args and the loop retried it forever.  The probe module scans entities
+    # via get_entities instead; here only a low hunger bar is worth noting.
     if not any(counts.get(item) for item in
                ("bread", "apple", "cooked_beef", "cooked_porkchop",
                 "cooked_chicken", "beef", "porkchop", "carrot", "potato")):
-        out.append(Candidate("find_blocks",
-                             {"types": ["cow", "pig", "chicken", "sheep"],
-                              "radius": 32, "limit": 6},
-                             90.0, "food supply is empty", "supply"))
+        food = (snapshot.data.get("status") or {}).get("food")
+        if isinstance(food, (int, float)) and food <= 8:
+            out.append(Candidate("wait", {"ms": 500},
+                                 90.0, "hungry but no food in bag", "supply"))
     if not counts.get("stone_sword") and not counts.get("iron_sword"):
         if counts.get("cobblestone", 0) >= 2 and counts.get("stick", 0) >= 1:
             out.append(Candidate("craft", {"item": "stone_sword", "count": 1},
