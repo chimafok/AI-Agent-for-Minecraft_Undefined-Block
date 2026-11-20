@@ -1,6 +1,6 @@
 import math
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 
 from .api import GameError
 from .probe import AIR, FLOORS, HAZARDS, PASSABLE, WATER
@@ -106,9 +106,10 @@ def move(point, description, *, emergency=False):
 
 
 class Strategy:
-    def __init__(self, api, probe):
+    def __init__(self, api, probe, *, allow_pickup=True):
         self.api = api
         self.probe = probe
+        self.allow_pickup = allow_pickup
         self.furnaces = {}
         self.scope = None
         self.tunnel_anchor = None
@@ -120,7 +121,7 @@ class Strategy:
             self.tunnel_anchor = None
 
     async def candidates(self, snap, inventory, completed, scores, *, goal=None, advancement=None,
-                         elapsed=0, remaining=28800):
+                         elapsed=0, remaining=28800, compare_mining_targets=False):
         self.enter(snap)
         bag = count_items(inventory)
         if supply := await self.supplies(snap, inventory, bag):
@@ -154,7 +155,36 @@ class Strategy:
             point = await self.probe.explore(snap)
             if point:
                 result.append(Candidate("探路", move(point, "沿已确认路点探路"), 0))
+        if compare_mining_targets and len(result) == 1:
+            return await self.mining_choices(snap, result[0])
         return result
+
+    async def mining_choices(self, snap, primary):
+        action = primary.action
+        if action.name != "dig" or not action.item:
+            return [primary]
+        try:
+            hits = await self.probe.visible(snap, {action.block})
+        except GameError:
+            return [primary]
+
+        x, y, z = cell(snap.pos)
+        support = (x, y - 1, z)
+        points = [action.evidence]
+        for _, point in hits:
+            if (point in (action.evidence, support) or eye_distance(snap, point) > 4.1
+                    or self.probe.deferred("dig", point) or self.probe.deferred("approach", point)):
+                continue
+            points.append(point)
+            if len(points) == 3:
+                break
+        if len(points) == 1:
+            return [primary]
+
+        return [replace(primary, action=replace(
+            action, args={**action.args, "pos": list(point)}, evidence=point,
+            summary=f"{action.summary}，{action.block} 坐标 {point}，距离 {eye_distance(snap, point):.1f} 格",
+        )) for point in points]
 
     async def supplies(self, snap, inventory, bag):
         food = snap.status.get("food", 20)
@@ -288,8 +318,10 @@ class Strategy:
 
     async def gather(self, snap, inventory, bag, item):
         types, tier = GATHER[item]
-        if pickup := await self.pickup(snap, item):
-            return pickup
+        if self.allow_pickup:
+            pickup = await self.pickup(snap, item)
+            if pickup:
+                return pickup
         if tier and not any(bag[name] for name in PICKS[tier - 1:]):
             return await self.need(snap, inventory, bag, PICKS[tier - 1], 1, (item,))
         hits = await self.probe.visible(snap, types, extra={"mature": True} if item == "wheat" else None)

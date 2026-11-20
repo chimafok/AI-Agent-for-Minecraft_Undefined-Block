@@ -8,6 +8,7 @@ import httpx
 
 from .api import GameClient
 from .journal import Journal
+from .model import Advisor
 from .probe import Boundary, Probe
 from .runtime import Runtime
 from .strategy import RECIPES, stock
@@ -158,18 +159,25 @@ class DemoWorld:
         return self.error("unknown_api")
 
 
-async def run_demo(*, lost_reply=False):
+async def run_demo(*, lost_reply=False, goal="iron_pickaxe", from_empty=False, world=None, model_transport=None):
     with TemporaryDirectory() as directory:
-        world = DemoWorld()
+        world = DemoWorld() if world is None else world
         world.lose_craft_reply = lost_reply
         journal = Journal(Path(directory) / "demo.sqlite3", "demo")
         await journal.initialize()
         start, finish = await journal.open_run(time.time(), 22, {"离线": True})
         transport = httpx.MockTransport(world)
-        async with GameClient("http://demo/api/v1", "demo", "demo", transport=transport) as api:
-            runtime = Runtime(api, Observer(api, interval=0.025), Probe(api, {"overworld": Boundary(0, 0, 50)}),
-                              journal, goal="iron_pickaxe", logger=lambda _: None)
-            result = await runtime.run(start, finish)
+        advisor = None
+        if model_transport is not None:
+            advisor = Advisor("http://demo/v1", "demo", "qwen3.6-35b-a3b", journal, transport=model_transport)
+        try:
+            async with GameClient("http://demo/api/v1", "demo", "demo", transport=transport) as api:
+                runtime = Runtime(api, Observer(api, interval=0.025), Probe(api, {"overworld": Boundary(0, 0, 50)}),
+                                  journal, advisor=advisor, goal=goal, from_empty=from_empty, logger=lambda _: None)
+                result = await runtime.run(start, finish)
+        finally:
+            if advisor is not None:
+                await advisor.close()
         report = await journal.report()
         return {"结果": result, "铁镐": world.bag["iron_pickaxe"], "报告": report,
                 "工作台合成次数": sum(name == "craft" and args["item"] == "crafting_table"

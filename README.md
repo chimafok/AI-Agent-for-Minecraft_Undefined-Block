@@ -16,7 +16,13 @@ uv run --no-sync python -m unittest discover -s tests -v
 
 ## 连接测试服或正式服
 
-在当前终端设置赛方提供的 `MC_AGENT_API_URL`、`MC_AGENT_USERNAME` 和 `MC_AGENT_PASSWORD`。API 地址包含 `/api/v1`。使用混合模式时，还需设置 `LLM_API_KEY`。`LLM_BASE_URL` 默认是 `https://api.nju-aia.com/v1`，`LLM_MODEL` 默认是 `qwen3.6-35b-a3b`。
+可以通过 `--env-file` 直接使用 `main` 分支格式的配置文件。程序在内存中读取并解密 `dpapi:v1:` 字段，Windows DPAPI 通常需要原电脑和原 Windows 账户。同名的进程环境变量优先。可直接设置 `MC_AGENT_API_URL`、`MC_AGENT_USERNAME` 和 `MC_AGENT_PASSWORD`，其中 API 地址包含 `/api/v1`。使用混合模式时还需要 `LLM_API_KEY`。`LLM_BASE_URL` 默认是 `https://api.nju-aia.com/v1`，`LLM_MODEL` 默认是 `qwen3.6-35b-a3b`。[Microsoft DPAPI 文档](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata)
+
+从零挖铁时，在可自主采集的测试世界清空 Bot 的背包和装备。测试默认使用混合模式，会自行采木、制作工作台和木镐、采石、制作石镐，直到确认挖掉一块铁矿且第一块粗铁入包。模型会在多个够得着的采集点之间选一个。候选只有一个或模型超时，规则继续执行。终端会标记每步由 `[模型]` 或 `[规则]` 选出。默认限时 20 分钟，每次生成独立的场次编号。要做规则模式的对照测试，可加 `--mode rules`。
+
+```powershell
+uv run --no-sync python -m mc_harness --env-file .\harness\.env mine-iron
+```
 
 私人测试世界可以先跑铁镐路线：
 
@@ -35,7 +41,7 @@ uv run --no-sync python -m mc_harness --run-id round-1 report
 
 默认时长为 8 小时。相同场次编号沿用原起讫时间，记分以进度 ID 去重。SQLite 保存于 `.harness/`，包括动作意图、核对结果和计分记录。需要更换为其他角色或世界时使用新的场次编号与状态目录。
 
-默认规则模式可独立运作。混合模式以 1 秒为目标，最多等待模型 2 秒，逾时按规则继续。上一请求仍在途或完成状态未知时，唯一请求槽保持占用。若网关确认旧请求已终止，可以用新的 `--state-dir` 恢复混合模式，但计分续跑应继续使用原状态目录并使用规则模式。
+正式计分命令默认使用规则模式。混合模式以 1 秒为目标，最多等待模型 2 秒，超时按规则继续。上一请求仍在途或完成状态未知时，唯一请求槽保持占用。若网关确认旧请求已终止，可以用新的 `--state-dir` 恢复混合模式，但计分续跑应继续使用原状态目录并使用规则模式。
 
 ## 当前实现范围
 

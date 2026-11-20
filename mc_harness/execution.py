@@ -22,6 +22,7 @@ class Executor:
         self._next_stop = 0
         self.pending = {}
         self.recovery_started = {}
+        self.confirmed_iron = False
 
     async def load(self):
         self.pending = dict(await self.journal.pending_actions())
@@ -164,6 +165,11 @@ class Executor:
                     return (inventory.get("armor", {}).get("feet") or {}).get("name") == action.item
                 if kind == "spend":
                     return before["count"] - after >= action.amount
+                if kind == "dig" and action.item == "raw_iron":
+                    if after - before["count"] < action.amount:
+                        return False
+                    block = await self.probe.block(snap, tuple(action.evidence), renewed=True)
+                    return block.get("name") != action.block if block.get("name") else None
                 if kind == "gain" or action.item:
                     if after - before["count"] >= action.amount:
                         return True
@@ -200,6 +206,8 @@ class Executor:
 
     async def finish(self, ident, action, status, *, reason=None, elapsed=None):
         await self.journal.finish_action(ident, {"状态": status, "原因": reason, "耗时": elapsed})
+        if status == "已确认" and action.verify == "dig" and action.item == "raw_iron":
+            self.confirmed_iron = True
         self.pending.pop(ident, None)
         self.recovery_started.pop(ident, None)
         if status != "已确认":

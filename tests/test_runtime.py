@@ -1,4 +1,6 @@
 import asyncio
+import ast
+import json
 import tempfile
 import time
 import unittest
@@ -7,7 +9,7 @@ from types import SimpleNamespace
 
 import httpx
 
-from mc_harness.demo import run_demo
+from mc_harness.demo import DemoWorld, run_demo
 from mc_harness.journal import Journal
 from mc_harness.model import Advisor
 from mc_harness.probe import Probe
@@ -15,6 +17,46 @@ from mc_harness.strategy import Action, Candidate
 
 
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_model_selects_a_different_block_on_the_empty_inventory_route(self):
+        world = DemoWorld()
+        chosen_points = []
+
+        async def choose_second(request):
+            payload = json.loads(request.content)
+            self.assertEqual(payload["model"], "qwen3.6-35b-a3b")
+            self.assertEqual(payload["chat_template_kwargs"], {"enable_thinking": False})
+            options = payload["messages"][-1]["content"].splitlines()[1:]
+            first, second = (ast.literal_eval(option.split("坐标 ", 1)[1].split("，", 1)[0])
+                             for option in options[:2])
+            self.assertNotEqual(first, second)
+            chosen_points.append(second)
+            return httpx.Response(200, json={"choices": [{"message": {"content": "B"}}]})
+
+        result = await run_demo(goal="raw_iron", from_empty=True, world=world,
+                                model_transport=httpx.MockTransport(choose_second))
+        self.assertEqual(result["结果"], "目标完成")
+        self.assertTrue(chosen_points)
+        first_dug = next(tuple(args["pos"]) for name, args in world.calls if name == "dig")
+        self.assertEqual(first_dug, chosen_points[0])
+        self.assertEqual(world.bag["raw_iron"], 1)
+
+    async def test_from_empty_inventory_to_mined_raw_iron(self):
+        world = DemoWorld()
+        result = await run_demo(goal="raw_iron", from_empty=True, world=world)
+        self.assertEqual(result["结果"], "目标完成")
+        for item in ("wooden_pickaxe", "stone_pickaxe", "raw_iron"):
+            self.assertEqual(world.bag[item], 1)
+        dug = [tuple(args["pos"]) for name, args in world.calls if name == "dig"]
+        self.assertTrue(any(point in dug and world.block(point) == "air"
+                            for point in ((-1, 64, 1), (-1, 65, 1), (1, 64, -1), (1, 65, -1))))
+
+    async def test_from_empty_inventory_rejects_preexisting_raw_iron(self):
+        world = DemoWorld()
+        world.bag["raw_iron"] = 1
+        result = await run_demo(goal="raw_iron", from_empty=True, world=world)
+        self.assertIn("起始背包非空", result["结果"])
+        self.assertFalse(any(name in {"dig", "craft", "move_to"} for name, _ in world.calls))
+
     async def test_iron_pickaxe_after_lost_craft_reply(self):
         result = await run_demo(lost_reply=True)
         self.assertEqual(result["结果"], "目标完成")
