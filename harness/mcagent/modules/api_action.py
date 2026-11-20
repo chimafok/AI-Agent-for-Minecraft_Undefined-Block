@@ -69,6 +69,10 @@ class ActionRunner:
         name = str((block or {}).get("name") or "")
         if not name:
             return None
+        # Air is the classic nothing_to_dig loop: the tool check passed, the
+        # dig was sent, the server answered "no block there".  Refuse it here.
+        if name in ("air", "cave_air", "void_air"):
+            return _failed("nothing_to_dig", f"air at {pos}")
         # Standing next to lava while digging is how the first run burned to
         # death; refuse the dig and let the planner pick another spot.
         try:
@@ -97,6 +101,56 @@ class ActionRunner:
             return None
         return None
 
+    # Blocks whose dig is supposed to yield an item; a successful dig with an
+    # empty gained map means the drop was lost or never happened.
+    _VALUABLE_BLOCKS = (
+        "stone", "cobblestone", "deepslate", "cobbled_deepslate",
+        "iron_ore", "deepslate_iron_ore", "diamond_ore", "deepslate_diamond_ore",
+        "coal_ore", "deepslate_coal_ore", "gold_ore", "deepslate_gold_ore",
+        "copper_ore", "deepslate_copper_ore", "redstone_ore",
+        "deepslate_redstone_ore", "lapis_ore", "deepslate_lapis_ore",
+        "oak_log", "birch_log", "spruce_log", "jungle_log", "acacia_log",
+        "dark_oak_log", "mangrove_log", "cherry_log", "pale_oak_log",
+    )
+
+    def _post_check(self, action: str, args: dict, out: dict) -> dict:
+        """Verify that a "successful" action actually changed something.
+
+        The server can answer ok while nothing happened (a dig on a block that
+        vanished, a craft whose output never entered the bag).  Reporting that
+        as success hid real failures from the failure handler.
+        """
+        if out.get("status") != "success":
+            return out
+        result = out.get("result") or {}
+        if action == "dig":
+            dug = str(result.get("dug") or "")
+            gained = result.get("gained") or {}
+            if dug in self._VALUABLE_BLOCKS and not gained:
+                return _failed("no_drop", f"dug {dug} but got no drop")
+        if action == "craft":
+            if int(result.get("gained") or 0) <= 0:
+                return _failed("craft_no_result",
+                               f"crafted {result.get('crafted')} but gained 0")
+        if action == "craft_manual":
+            done = result.get("done") or []
+            took = [step for step in done
+                    if isinstance(step, dict) and step.get("took")]
+            if not took:
+                return _failed("craft_no_result",
+                               "manual craft took nothing from the output")
+        if action == "place":
+            if not result.get("placed"):
+                return _failed("place_no_result", "place reported nothing placed")
+        if action == "smelt":
+            window = (result.get("window") or {})
+            sections = window.get("sections") or {}
+            output = sections.get("output") or []
+            if not output:
+                return _failed("smelt_no_result",
+                               "furnace output is still empty")
+        return out
+
     def execute(self, action: str, args: dict) -> dict:
         """Run one action and return {status, result, error}."""
         if action == "dig":
@@ -112,15 +166,15 @@ class ActionRunner:
                 pos = args.get("pos")
                 if isinstance(pos, list) and len(pos) == 3:
                     self._call("move_to", {"pos": pos, "range": 0})
-            return out
+            return self._post_check(action, args, out)
         if action == "bunker":
-            return self._bunker(args)
+            return self._post_check(action, args, self._bunker(args))
         if action == "smelt":
-            return self._smelt(args)
+            return self._post_check(action, args, self._smelt(args))
         if action == "descend":
             return self._descend(args)
         if action == "craft_manual":
-            return self._craft_manual(args)
+            return self._post_check(action, args, self._craft_manual(args))
         if action == "attack" and isinstance(args.get("then"), dict):
             first = self._call("attack", {k: v for k, v in args.items()
                                           if k != "then"})
@@ -128,7 +182,7 @@ class ActionRunner:
             for follow_action, follow_args in then.items():
                 self._call(follow_action, follow_args)
             return first
-        return self._call(action, args)
+        return self._post_check(action, args, self._call(action, args))
 
     def _call(self, action: str, args: dict) -> dict:
         outcome = self._executor.execute({"action": action, "args": args},
