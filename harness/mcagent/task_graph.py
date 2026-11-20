@@ -51,6 +51,8 @@ RECIPES = {
                    "station": "furnace", "kind": "smelt"},
     "gold_ingot": {"inputs": {"raw_gold": 1, "coal": 1}, "output": 1,
                    "station": "furnace", "kind": "smelt"},
+    "copper_ingot": {"inputs": {"raw_copper": 1, "coal": 1}, "output": 1,
+                     "station": "furnace", "kind": "smelt"},
     "furnace": {"inputs": {"cobblestone": 8}, "output": 1, "station": "crafting_table"},
     "chest": {"inputs": {"planks": 8}, "output": 1, "station": "crafting_table"},
     "torch": {"inputs": {"stick": 1, "coal": 1}, "output": 4, "station": None},
@@ -118,6 +120,7 @@ TOOL_FOR_GATHER = {
     "iron_ore": "stone_pickaxe",
     "raw_iron": "stone_pickaxe",
     "raw_gold": "iron_pickaxe",
+    "raw_copper": "stone_pickaxe",
     "copper_ore": "stone_pickaxe",
     "diamond_ore": "iron_pickaxe",
     "diamond": "iron_pickaxe",
@@ -141,6 +144,7 @@ GATHER_BLOCKS = {
     "iron_ore": ("iron_ore", "deepslate_iron_ore"),
     "raw_iron": ("iron_ore", "deepslate_iron_ore"),
     "raw_gold": ("gold_ore", "deepslate_gold_ore"),
+    "raw_copper": ("copper_ore", "deepslate_copper_ore"),
     "coal": ("coal_ore", "deepslate_coal_ore"),
     "diamond_ore": ("diamond_ore", "deepslate_diamond_ore"),
     "gold_ore": ("gold_ore", "deepslate_gold_ore"),
@@ -419,6 +423,7 @@ ADVANCEMENT_PLANS = {
 SMELTING = {
     "iron_ingot": {"inputs": {"raw_iron": 1, "fuel": 1}, "output": 1},
     "gold_ingot": {"inputs": {"raw_gold": 1, "fuel": 1}, "output": 1},
+    "copper_ingot": {"inputs": {"raw_copper": 1, "fuel": 1}, "output": 1},
 }
 
 

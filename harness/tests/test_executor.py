@@ -434,6 +434,41 @@ class ExecutorTest(TestCase):
                     self.assertTrue(api.actions[0]["sprint"])
                     self.assertNotIn("escape_from", api.actions[0])
 
+    def test_escape_rebases_after_knockback_and_holds_sprint_across_four_blocks(self):
+        class Corridor(FakeAPI):
+            pos = [0.5, 64, 0.5]
+            held = False
+
+            def observe(self, name, args=None):
+                if name == "find_blocks":
+                    return {"blocks": [{"name": "stone" if y == 63 else "air", "pos": [x, y, 0]}
+                                       for x in range(1, 5) for y in (63, 64, 65)]}
+                result = super().observe(name, args)
+                if name == "status":
+                    if self.held:
+                        self.pos = [self.pos[0] + 1, 64, 0.5]
+                    result.update(pos=self.pos, food=20, on_ground=False,
+                                  held_controls={"keys": ["forward", "sprint"]} if self.held else None)
+                return result
+
+            def act(self, name, args):
+                self.actions.append(args)
+                self.held = args.get("forward", False)
+                return {"held": ["forward", "sprint"]} if self.held else {"released": True}
+
+        api, world, executor = self.make_executor(Corridor())
+        stale = decision("control", forward=True, land_at=[0, 64, 0], escape_from=[[-2, 64, 0.5]])
+        result = executor.execute(stale, world)
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["verification"]["target_pos"], [4, 64, 0])
+        self.assertGreaterEqual(result["verification"]["escape_gain"], 4)
+        self.assertEqual(len(api.actions), 2)
+        self.assertFalse(api.actions[0]["wait"])
+        self.assertTrue(api.actions[0]["sprint"])
+        self.assertEqual(api.actions[0]["stop_on"], ["death"])
+        self.assertEqual(api.actions[0]["ms"], 740)
+        self.assertEqual(api.actions[1], {"wait": False})
+
     def test_entity_pickup_target_is_refreshed_by_id(self):
         class DropAPI(FakeAPI):
             entity_pos = [2, 64, 0]

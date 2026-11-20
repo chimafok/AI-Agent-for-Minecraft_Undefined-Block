@@ -1,6 +1,7 @@
 """Repeat the blocked ore route and the missing drop scenarios through the harness."""
 import json
 import tempfile
+from math import cos, floor, sin
 from pathlib import Path
 from unittest import TestCase
 
@@ -131,6 +132,73 @@ class MiningAccessTest(TestCase):
         action = CurriculumPlanner(goal_item="raw_iron").decide(obs)
         self.assertEqual(action, {"reason": "open_ore_access raw_iron", "action": "get_block",
                                   "args": {"pos": [1, 70, 0]}})
+
+    def test_deep_observed_ore_uses_one_checked_step(self):
+        obs = snapshot([0.5, 64, 0.5], counts={"stone_pickaxe": 1},
+                       blocks=[("iron_ore", [2, 44, 0])])
+        decision = CurriculumPlanner(goal_item="raw_iron").decide(obs)
+        self.assertEqual(decision, {"reason": "open_ore_access raw_iron", "action": "get_block",
+                                    "args": {"pos": [1, 62, 0]}})
+
+    def test_resumes_tracking_the_mined_drop_and_walks_around_a_same_level_wall(self):
+        class DroppedOre(BuriedOre):
+            ore = (0, 64, -1)
+            drop = {"id": 9, "name": "item", "type": "item", "pos": [2.5, 64, 0.5], "item": "raw_ironx1"}
+
+            def __init__(self):
+                super().__init__()
+                self.pos = [0.5, 64, 0.5]
+                self.hostile = False
+                self.items["stone_sword"] = 1
+                self.terrain = {(x, 63, z): "stone" for x in range(3) for z in (-1, 0, 1)}
+                self.terrain.update({self.ore: "iron_ore", (1, 64, 0): "diorite", (1, 65, 0): "diorite",
+                                     (1, 64, -1): "diorite", (1, 65, -1): "diorite"})
+                self.terrain.update({(x, y, z): "air" for x in range(3) for z in (-1, 0, 1) for y in (64, 65)
+                                     if (x, y, z) not in self.terrain})
+
+            def observe(self, name, args=None):
+                if name == "get_entities":
+                    dropped = self.terrain[self.ore] == "air" and not self.items["raw_iron"]
+                    entities = [self.drop] if dropped else []
+                    if self.hostile:
+                        entities.append({"id": 42, "name": "zombie", "type": "hostile", "pos": [0.5, 64, 2.5]})
+                    return {"entities": entities}
+                return super().observe(name, args)
+
+            def act(self, name, args):
+                self.writes.append((name, args))
+                if name == "dig":
+                    if tuple(args["pos"]) != self.ore:
+                        raise AssertionError("Saw a dry walk-around and still mined a wall")
+                    self.terrain[self.ore] = "air"
+                    self.hostile = True
+                    return {"gained": {}, "interrupted_by": "hurt"}
+                if name == "attack":
+                    self.hostile = False
+                    return {"hits": 1, "killed": True}
+                if name == "move_to":
+                    return {"pos": self.pos}
+                x, y, z = map(floor, self.pos)
+                landing = (x - round(sin(args["yaw"])), y, z - round(cos(args["yaw"])))
+                if self.terrain[landing] != "air":
+                    raise AssertionError(f"Walked into {landing}")
+                self.pos = [landing[0] + 0.5, y, landing[2] + 0.5]
+                if self.pos == self.drop["pos"]:
+                    self.items["raw_iron"] += 1
+                return {"pos": self.pos}
+
+        api = DroppedOre()
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "pickup.jsonl"
+            runner = Runner(api, CurriculumPlanner(goal_item="raw_iron"), goal_item="raw_iron",
+                            max_steps=20, sleep=lambda _: None, log_file=log)
+            self.assertEqual(runner.run(), "complete")
+            traces = [row for line in log.read_text("utf-8").splitlines() if (row := json.loads(line))["type"] == "trace"]
+        self.assertEqual([name for name, _ in api.writes], ["dig", "attack", "move_to", *["control"] * 4])
+        self.assertTrue(traces[0]["execution"]["verification"]["block_verified"])
+        self.assertEqual(traces[2]["error"]["details"]["displacement"], 0)
+        self.assertEqual({row["observation"]["gathering"]["id"] for row in traces[1:]}, {9})
+        self.assertEqual(api.items["raw_iron"], 1)
 
     def test_pickup_has_priority_after_a_dig_without_inventory_gain(self):
         obs = snapshot([0.5, 64, 0.5], counts={"stone_pickaxe": 1},

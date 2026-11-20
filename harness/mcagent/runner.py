@@ -11,7 +11,7 @@ import time
 from collections import Counter
 from copy import deepcopy
 from datetime import datetime, timezone
-from math import floor
+from math import dist, floor
 from pathlib import Path
 from uuid import uuid4
 
@@ -27,9 +27,10 @@ from .executor import ActionManager
 from .recovery import GATHER_FAILURE_LIMIT, RecoveryPolicy, gathering_target, local_route, sanitize, spatial_attempt
 from .state import RunnerLease
 from .runtime_planner import PlanningDeadline, decide_before_deadline
+from .skills.combat import nearby_hostiles, nearby_threat
 from .skills.crafting import LOGS
 from .skills.memory import SkillMemory
-from .skills.mining import MINED_MATERIALS, failed_ore_route, ore_route
+from .skills.mining import MINED_MATERIALS, drop_item, failed_ore_route, ore_route
 from .skills.navigation import ACCESS_SKILLS, chunk_at, load_access_parents, local_walk, walk_edge
 from .skills.swimming import SwimRoute, in_water, on_dry_ground, water_cell
 from .skills.workstations import failed_crafting_table
@@ -270,6 +271,7 @@ class Runner:
         self._failed_crafting_tables = {}
         self._failed_ore_routes = {}
         self._gather_failures = Counter()
+        self._gathering = None
         self._route_visits = Counter()
         self._route_cell = None
         self._cycle_cell = None
@@ -375,7 +377,9 @@ class Runner:
         # common stone crowds rare wood out of the window entirely -- the
         # strategy then never sees the trees standing 30 blocks away.  Ask for
         # the sparse families separately.
-        self._top_up_sparse_blocks(world)
+        threat = nearby_threat(world, nearby_hostiles(world)) if isinstance(self.planner, CurriculumPlanner) else None
+        self._top_up_sparse_blocks(world, combat=threat is not None)
+        gathering = self._observe_gathering(world)
         world["candidates"] = rank_targets(world)
         # 原始观察账本留给执行器验证，模型继续接收约定的精简结构。
         self.world = world
@@ -393,6 +397,8 @@ class Runner:
         pending = next((goal for goal in self.goal_advancements if goal not in self.advancements), None)
         if pending:
             snapshot["goal_advancement"] = pending
+        if gathering:
+            snapshot["gathering"] = gathering
         dimension = status.get("dimension")
         self._observe_navigation(status, step)
         if self._cycle_cell is not None and self._cycle_cell == self._route_cell:
@@ -499,11 +505,11 @@ class Runner:
                 "deepslate_diamond_ore", "lapis_ore", "deepslate_lapis_ore"),
     }
 
-    def _top_up_sparse_blocks(self, world):
+    def _top_up_sparse_blocks(self, world, *, combat=False):
         if not self.block_types:
             return
         missing = {block.get("name") for block in world.get("blocks") or []}
-        for types in self.SPARSE_FAMILIES.values():
+        for types in (() if combat else self.SPARSE_FAMILIES.values()):
             if any(name in missing for name in types):
                 continue
             args = {"types": list(types), "radius": OBSERVE_RADIUS, "limit": 8}
@@ -669,6 +675,7 @@ class Runner:
         self._failed_crafting_tables.clear()
         self._failed_ore_routes.clear()
         self._gather_failures.clear()
+        self._gathering = None
         self._route_visits.clear()
         self._route_cell = self._cycle_cell = None
         self._surveyed_chunks.clear()
@@ -761,6 +768,83 @@ class Runner:
         decision = decode_decision(json.dumps(raw, ensure_ascii=False))
         self._record_strategy_probes(decision.pop("observations", []), snapshot)
         return decision
+
+    @staticmethod
+    def _gathering_drops(world, gathering):
+        drops = [entity for entity in rank_targets(world, ["item"], limit=40)
+                 if entity["kind"] == "entity" and drop_item(entity) == gathering["item"]]
+        if gathering["id"] is not None:
+            return next((drop for drop in drops if drop["id"] == gathering["id"]), None)
+        x, y, z = gathering["pos"]
+        return min((drop for drop in drops if drop["id"] not in gathering["existing"]
+                    and y - 16 <= drop["pos"][1] <= y + 2
+                    and dist((x + 0.5, z + 0.5), (drop["pos"][0], drop["pos"][2])) <= 5),
+                   key=lambda drop: dist(drop["pos"], (x + 0.5, y, z + 0.5)), default=None)
+
+    def _observe_gathering(self, world):
+        gathering = self._gathering
+        if not gathering:
+            return None
+        if (gathering["dimension"] != world["status"].get("dimension") or gathering["attempts"] >= 24
+                or self.clock() >= gathering["expires"]):
+            self._gathering = None
+            return None
+        if gathering["phase"] == "ore":
+            return {"phase": "ore", "item": gathering["item"], "pos": gathering["pos"]}
+        if world["inventory"]["counts"].get(gathering["item"], 0) > gathering["before"]:
+            self._gathering = None
+            return None
+        drop = self._gathering_drops(world, gathering)
+        if drop is None:
+            args = {"radius": 24, "types": ["item"]}
+            try:
+                result = self.api.observe("get_entities", args)
+                record_observation(world, "get_entities", result, args=args)
+                drop = self._gathering_drops(world, gathering)
+            except (MinecraftError, TransportError, ValueError):
+                pass
+        if drop is None:
+            gathering["missing"] += 1
+            if gathering["missing"] > 2:
+                self._gathering = None
+                return None
+            return {"phase": "drop", "item": gathering["item"], "missing": True}
+        gathering.update(id=drop["id"], missing=0)
+        return {"phase": "drop", "item": gathering["item"], "id": drop["id"], "drop_pos": drop["pos"],
+                "direct_failed": gathering.get("failed_cell") == tuple(map(floor, drop["pos"]))}
+
+    def _remember_gathering(self, decision, execution, snapshot):
+        if not isinstance(self.planner, CurriculumPlanner):
+            return
+        skill, _, item = decision["reason"].partition(" ")
+        pos = self.planner.last_info.get("ore")
+        proof = execution.get("verification") or {}
+        dimension = self.world["status"].get("dimension")
+        gathering = self._gathering
+        if skill == "collect" and execution["status"] == "success":
+            self._gathering = None
+        elif skill == "collect" and proof.get("block_verified") and execution["status"] == "failed":
+            item = proof.get("expected_item")
+            origin = decision["args"].get("pos")
+            if item in MINED_MATERIALS and valid_position(origin, block=True):
+                old = {entity["id"] for entity in snapshot["world"]["entities"] if drop_item(entity) == item}
+                self._gathering = {"phase": "drop", "item": item, "pos": origin, "dimension": dimension,
+                                   "before": proof["before"].get(item, 0), "existing": old, "id": None,
+                                   "attempts": 0, "missing": 0, "expires": self.clock() + 90}
+        elif gathering and gathering["phase"] == "drop" and skill in {"pick_up", "open_item_access", "track_drop"}:
+            gathering["attempts"] += 1
+            observed = snapshot.get("gathering") or {}
+            error = execution.get("error") or {}
+            if (skill == "pick_up" and decision["args"].get("entity_id") == gathering["id"]
+                    and observed.get("drop_pos") and execution["status"] == "failed"
+                    and error.get("details", {}).get("cause") != "hurt"):
+                gathering["failed_cell"] = tuple(map(floor, observed["drop_pos"]))
+        elif pos is not None and execution["status"] != "unknown":
+            if gathering and gathering["phase"] == "ore" and gathering["pos"] == pos:
+                gathering["attempts"] += 1
+            else:
+                self._gathering = {"phase": "ore", "item": item, "pos": pos, "dimension": dimension,
+                                   "attempts": 1, "expires": self.clock() + 90}
 
     def _record_effect(self, decision, execution, step):
         skill = decision["reason"].partition(" ")[0]
@@ -873,6 +957,7 @@ class Runner:
             if self.executor.has_pending:
                 decision = self.executor.pending_decision
                 execution = self.executor.reconcile(self.world, deadline=deadline)
+                self._remember_gathering(decision, execution, snapshot)
                 self.events_seq = max(self.events_seq, self.world.get("events", {}).get("last_seq", 0))
                 self.record({"type": "reconciliation", "step": step, "observation": snapshot,
                              "decision": decision, "result": execution["result"],
@@ -957,6 +1042,7 @@ class Runner:
                                  "message": "该动作方案恢复额度已用尽，请更换目标或操作方案"}}
             else:
                 execution = self.executor.execute(decision, self.world, deadline=deadline)
+            self._remember_gathering(decision, execution, snapshot)
             self.events_seq = max(self.events_seq, self.world.get("events", {}).get("last_seq", 0))
             result, error = execution["result"], execution["error"]
             route_origin = None
@@ -999,7 +1085,8 @@ class Runner:
                 stop = self._recover(error, decision, step, deadline, known_failure=execution["status"] == "failed")
                 if stop:
                     return stop
-            elif self._goal_complete(step, deadline, refresh=name not in OBSERVE | QUERY_POST | {"wait"}):
+            elif self._goal_complete(step, deadline, refresh=name not in OBSERVE | QUERY_POST | {"wait"}
+                                     and not decision["reason"].startswith(("evade ", "defend "))):
                 return "complete"
         self.record({"type": "stop", "why": "step_budget", "step": self.max_steps})
         return "step_budget"

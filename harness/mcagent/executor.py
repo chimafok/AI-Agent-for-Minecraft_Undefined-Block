@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from threading import Lock
 
@@ -14,7 +15,8 @@ from .perception import normalize_inventory, parse_time, record_observation, utc
 from .recovery import sanitize
 from .skills.combat import attacker_ids, within_defense_reach
 from .skills.crafting import prepare_craft
-from .skills.navigation import OPEN, dry_support, enemy_gap, local_control, scout_destinations
+from .skills.mining import MINED_MATERIALS, drop_item
+from .skills.navigation import ESCAPE_RUN_LENGTH, OPEN, dry_support, enemy_gap, escape_runs, local_control, scout_destinations
 from .skills.swimming import in_water, swim_progress
 from .skills.survival import check_status, prepare_item_action
 from .task_graph import TOOL_FOR_BLOCK, has_tool
@@ -120,17 +122,6 @@ class ActionManager:
     def _is_drop(target):
         return target.get("name") == "item" or target.get("type") == "item"
 
-    @staticmethod
-    def _drop_item(target):
-        label = target.get("item")
-        if not isinstance(label, str):
-            return None
-        item, _, count = label.rpartition("x")
-        item = item.removeprefix("minecraft:")
-        if item and count.isdecimal() and count.lstrip("0"):
-            return item
-        return None
-
     def _pickup_reference(self, world, args):
         """按原观测辨识过期掉落物的 ID，由调用方使用新观察核验位置。"""
         entity_id = args.get("entity_id")
@@ -228,7 +219,7 @@ class ActionManager:
         if target["kind"] == "entity":
             entity_id = target["id"]
             pickup = name == "move_to" and self._is_drop(target)
-            item = self._drop_item(target) if pickup else None
+            item = drop_item(target) if pickup else None
             entities = self._observe(world, "get_entities", {"radius": 64}).get("entities")
             if not isinstance(entities, list):
                 raise TransportError("get_entities: 实体列表无效")
@@ -238,7 +229,7 @@ class ActionManager:
                            if entry["kind"] == "entity" and entry["id"] == entity_id), None)
             if target is None:
                 raise MinecraftError("no_such_entity", "实体已消失或其位置无法重新验证")
-            if name == "move_to" and (self._is_drop(target) != pickup or (pickup and self._drop_item(target) != item)):
+            if name == "move_to" and (self._is_drop(target) != pickup or (pickup and drop_item(target) != item)):
                 raise MinecraftError("no_such_entity", "刷新后实体与原移动目标不一致")
             if pickup:
                 if item is not None:
@@ -250,28 +241,92 @@ class ActionManager:
                     args["timeout"] = timeout
         return target
 
-    def _check_local_landing(self, world, origin, landing, stride, *, reuse):
-        evidence = (rank_targets(world, radius=5, limit=256, max_age_seconds=5, include_open_cells=True)
-                    if reuse else ())
-        known = {tuple(block["pos"]): block for block in evidence if block["kind"] == "block"}
-
+    def _check_local_landing(self, world, origin, landing, stride, *, known, parallel=False):
         def block_at(cell):
-            return known.get(tuple(cell)) or self._observe(world, "get_block", {"pos": list(cell)})
+            if cell not in known:
+                known[cell] = self._observe(world, "get_block", {"pos": list(cell)})
+            return known[cell]
 
         x, y, z = origin
         sx, sy, sz = landing
         dx, dz = (sx - x) // stride, (sz - z) // stride
+        floors, clearance = [], []
         for step in range(1, stride + 1):
             bx, bz = x + step * dx, z + step * dz
-            if not dry_support(block_at((bx, sy - 1, bz))):
-                raise MinecraftError("path_not_found", "撤退方向缺少乾燥的落腳支撐")
-            clearance = [(bx, sy, bz), (bx, sy + 1, bz)]
+            floors.append((bx, sy - 1, bz))
+            clearance.extend(((bx, sy, bz), (bx, sy + 1, bz)))
             if sy > y:
                 clearance.append((x, y + 2, z))
             if sy < y:
                 clearance.append((bx, sy + 2, bz))
-            if any(block_at(cell).get("name") not in OPEN for cell in clearance):
-                raise MinecraftError("path_not_found", "撤退方向沒有足夠的空間")
+        missing = [cell for cell in dict.fromkeys(floors + clearance) if cell not in known]
+        if parallel and len(missing) > 1:
+            requests = [{"pos": list(cell)} for cell in missing]
+            with ThreadPoolExecutor(max_workers=len(requests)) as pool:
+                replies = list(pool.map(lambda args: self.api.observe("get_block", args), requests))
+            for cell, args, block in zip(missing, requests, replies):
+                if not isinstance(block, dict):
+                    raise TransportError("get_block: API result 必须是对象")
+                record_observation(world, "get_block", block, args=args)
+                known[cell] = block
+        if any(not dry_support(block_at(cell)) for cell in floors):
+            raise MinecraftError("path_not_found", "撤退方向缺少乾燥的落腳支撐")
+        if any(block_at(cell).get("name") not in OPEN for cell in clearance):
+            raise MinecraftError("path_not_found", "撤退方向沒有足夠的空間")
+
+    def _escape_landing(self, world, wanted, enemies):
+        pos = world["status"]["pos"]
+        origin = tuple(map(math.floor, pos))
+        if in_water(world["status"]):
+            raise MinecraftError("water_state_changed", "撤退時進入水域")
+        evidence = rank_targets(world, radius=5, limit=256, max_age_seconds=5, include_open_cells=True)
+        blocks = {tuple(block["pos"]): block for block in evidence if block["kind"] == "block"}
+        alternatives = [tuple(args["land_at"]) for args in escape_runs(pos, blocks, enemies)]
+        blocked = None
+        for landing in dict.fromkeys((tuple(wanted), *alternatives)):
+            dx, dy, dz = (target - start for target, start in zip(landing, origin))
+            stride = abs(dx) + abs(dz)
+            if (dx and dz or abs(dy) > 1 or not 1 <= stride <= (1 if dy else ESCAPE_RUN_LENGTH)
+                    or (dy and world["status"].get("on_ground") is False)
+                    or enemy_gap((landing[0] + 0.5, landing[1], landing[2] + 0.5), enemies) <= enemy_gap(pos, enemies)):
+                continue
+            try:
+                self._check_local_landing(world, origin, landing, stride, known=blocks, parallel=True)
+            except MinecraftError as exc:
+                if exc.code not in {"path_not_found", "not_loaded"}:
+                    raise
+                blocked = exc
+            else:
+                return list(landing)
+        if blocked:
+            raise blocked
+        raise MinecraftError("local_step_changed", "目前位置找不到可遠離敵怪的乾燥路段")
+
+    def _hold_escape(self, world, args, spec):
+        """Observe while a checked lane is traversed with forward and sprint held down."""
+        expires = self.clock() + args["ms"] / 1000
+        result = self.api.act("control", args)
+        if not isinstance(result, dict) or not result.get("held"):
+            return result
+        target = spec["pos"]
+        start = list(map(math.floor, spec["start_pos"]))
+        across = 2 if start[0] != target[0] else 0
+        # The server also releases the keys when this hold expires.
+        for _ in range(math.ceil(args["ms"] / 75)):
+            remaining = expires - self.clock()
+            if remaining <= 0:
+                break
+            self.sleep(min(0.075, remaining))
+            status = self._observe(world, "status")
+            pos = status.get("pos")
+            if (not status.get("held_controls") or status.get("alive") is not True
+                    or status.get("dimension") != spec["dimension"] or in_water(status) or not valid_position(pos)
+                    or math.floor(pos[across]) != target[across] or pos[1] < target[1] - 0.75
+                    or list(map(math.floor, pos)) == target):
+                if status.get("held_controls") and status.get("alive") is True and status.get("ready") is True:
+                    self.api.act("control", {"wait": False})
+                break
+        return result
 
     def _prepare(self, world, name, args):
         inventory = world["inventory"]
@@ -289,28 +344,33 @@ class ActionManager:
                 if not valid_position(landing, block=True) or not valid_position(status.get("pos")):
                     raise ValueError("局部跳跃需要有效的位置")
                 landing = list(map(int, landing))
+                if enemies:
+                    landing = self._escape_landing(world, landing, enemies)
                 x, y, z = map(math.floor, status["pos"])
                 sx, sy, sz = landing
                 flat_escape = enemies is not None and sy == y
                 dx, dz = sx - x, sz - z
                 stride = abs(dx) + abs(dz)
-                if (in_water(status) or (status.get("on_ground") is False and not flat_escape)
-                        or stride not in ((1, 2) if flat_escape else (1,)) or (dx and dz)
+                if not enemies and (in_water(status) or status.get("on_ground") is False
+                        or stride != 1 or (dx and dz)
                         or sy not in (y - 1, y, y + 1)):
                     raise MinecraftError("local_step_changed", "局部跳跃的起点已改变，请重新规划")
-                if check_landing or enemies:
-                    self._check_local_landing(world, (x, y, z), landing, stride, reuse=bool(enemies))
-                target = self._target(world, "move_to", {"pos": landing})
-                if enemies and enemy_gap([sx + 0.5, sy, sz + 0.5], enemies) <= enemy_gap(status["pos"], enemies):
-                    raise MinecraftError("local_step_changed", "撤退方向已不再遠離敵怪")
+                if check_landing and not enemies:
+                    self._check_local_landing(world, (x, y, z), landing, stride, known={})
+                target = None if enemies else self._target(world, "move_to", {"pos": landing})
                 food = status.get("food")
                 sprint = flat_escape and (food is None or food > 6)
                 controls = local_control(status["pos"], landing, sprint=sprint)
                 controls.pop("land_at")
                 args.pop("sprint", None)
                 args.update(controls)
+                if enemies:
+                    args["stop_on"] = ["death"]
+                if sprint and stride >= 2 and "held_controls" in status:
+                    args["wait"] = False
                 return {"kind": "position", "pos": landing, "horizontal": False,
-                        "arrive_within": 0.9, "land_on_block": True, "escape_from": enemies}, target
+                        "arrive_within": 0.9, "land_on_block": True, "escape_from": enemies,
+                        "dimension": status.get("dimension")}, target
             if enemies:
                 raise ValueError("撤退控制需要落腳座標")
             if not in_water(status) and (status.get("on_ground") is not False or status.get("in_vehicle")):
@@ -379,12 +439,12 @@ class ActionManager:
                 return {"kind": "block_cleared", "pos": target["pos"], "block": target["name"]}, target
             if expected_item and self.defend_while_working and in_water(world["status"]):
                 raise MinecraftError("wet_route", "目标需要在陆地落脚后采集")
-            spec = {"kind": "dig", "block": target["name"], "expected_item": expected_item}
+            spec = {"kind": "dig", "block": target["name"], "pos": target["pos"], "expected_item": expected_item}
             if inventory.get("empty_slots") == 0:
                 raise MinecraftError("inventory_full", "采集前需要预留背包空间")
         elif name == "move_to" and target.get("pickup_item"):
             spec = {"kind": "inventory_gain", "item": target["pickup_item"], "count": 1,
-                    "pickup_pos": target["pos"]}
+                    "pickup_pos": target["pos"], "start_pos": world["status"].get("pos")}
         elif name == "move_to":
             walk = target.get("type") != "item" and not world["status"].get("in_vehicle")
             spec = {"kind": "position", "pos": deepcopy(target["pos"]),
@@ -471,6 +531,13 @@ class ActionManager:
             block_verified = dug == spec["block"]
             gained = result.get("gained")
             expected = spec["expected_item"]
+            if (not block_verified and expected in MINED_MATERIALS
+                    and (context.get("interruption") or {}).get("code") == "interrupted"):
+                try:
+                    block = self._observe(world, "get_block", {"pos": spec["pos"]})
+                    block_verified = block.get("pos") == spec["pos"] and block.get("name") in OPEN
+                except (MinecraftError, TransportError):
+                    pass
             # 旧响应或丢失响应时，仍可依据原任务的已知产物核验背包。
             if "gained" not in result:
                 legacy = {"stone": "cobblestone", "deepslate": "cobbled_deepslate", "coal_ore": "coal",
@@ -494,7 +561,10 @@ class ActionManager:
             return task_item_collected and (block_verified or context["result"] is None)
         if spec["kind"] == "inventory_gain":
             if verification is not None and "pickup_pos" in spec:
-                verification.update(target_pos=spec["pickup_pos"], actual_pos=world["status"].get("pos"))
+                start, actual = spec["start_pos"], world["status"].get("pos")
+                verification.update(target_pos=spec["pickup_pos"], actual_pos=actual, start_pos=start)
+                if valid_position(start) and valid_position(actual):
+                    verification["displacement"] = math.dist(start, actual)
             return after.get(spec["item"], 0) - before.get(spec["item"], 0) >= spec["count"]
         if spec["kind"] == "inventory_spend":
             return before.get(spec["item"], 0) - after.get(spec["item"], 0) >= spec["count"]
@@ -589,7 +659,8 @@ class ActionManager:
             verification["attempts"] += 1
             try:
                 self._observe(world, "status")
-                self._observe(world, "inventory")
+                if not context["spec"].get("escape_from"):
+                    self._observe(world, "inventory")
                 verification["after"] = deepcopy(world["inventory"]["counts"])
                 status = world["status"]
                 if status.get("alive") is False:
@@ -640,6 +711,10 @@ class ActionManager:
             item = verification.get("expected_item")
             error["message"] = f"方块已挖掉，未确认 {item or '掉落物'} 进入背包"
             error["details"] = {"block_verified": True, "expected_item": item}
+        elif not unknown and context["spec"].get("pickup_pos") is not None:
+            error["message"] = ("尋路回覆後位置未變，掉落物未進背包" if verification.get("displacement", 1) < 0.05
+                                else "移動後掉落物未進背包")
+            error["details"] = {key: verification.get(key) for key in ("target_pos", "actual_pos", "displacement")}
         elif not unknown and verification["kind"] == "swim":
             error["message"] = "游泳后未观察到上浮或朝岸边移动"
             error["details"] = {key: verification.get(key)
@@ -683,7 +758,8 @@ class ActionManager:
                 raise MinecraftError("unsupported_skill", "当前执行技能尚未覆盖该动作", {"action": name})
             self._observe(world, "status")
             check_status(world["status"])
-            self._observe(world, "inventory")
+            if not args.get("escape_from"):
+                self._observe(world, "inventory")
             spec, target = self._prepare(world, name, args)
             if self.defend_while_working and name == "move_to":
                 if spec["kind"] == "position" and not world["status"].get("in_vehicle"):
@@ -700,8 +776,12 @@ class ActionManager:
             if deadline is not None and self.clock() >= deadline:
                 raise MinecraftError("time_budget", "前置检查后时间预算已耗尽")
             try:
-                context["result"] = (self.api.observe(name, args) if name == "window/view"
-                                     else self.api.act(name, args))
+                if name == "control" and args.get("wait") is False:
+                    context["result"] = self._hold_escape(world, args, spec)
+                elif name == "window/view":
+                    context["result"] = self.api.observe(name, args)
+                else:
+                    context["result"] = self.api.act(name, args)
                 if not isinstance(context["result"], dict):
                     context["result"] = None
                     raise TransportError("动作响应缺少结果对象")

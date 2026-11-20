@@ -4,11 +4,20 @@ from math import dist
 from ..api import valid_position
 
 
-ORE_MATERIALS = {"raw_iron", "raw_gold", "coal", "diamond", "redstone", "lapis", "emerald"}
-MINED_MATERIALS = ORE_MATERIALS | {"cobblestone", "cobbled_deepslate", "raw_copper"}
+ORE_MATERIALS = {"raw_iron", "raw_gold", "raw_copper", "coal", "diamond", "redstone", "lapis", "emerald"}
+MINED_MATERIALS = ORE_MATERIALS | {"cobblestone", "cobbled_deepslate"}
 VEIN_RADIUS = 3
 ORE_APPROACH_TIMEOUT_MS = 15000
 ROUTE_ERRORS = {"stalled", "timeout", "path_not_found", "postcondition_failed", "out_of_reach", "out_of_range"}
+
+
+def drop_item(entity):
+    label = entity.get("item")
+    if isinstance(label, str):
+        item, _, quantity = label.rpartition("x")
+        if item and quantity.isdecimal() and quantity.lstrip("0"):
+            return item.removeprefix("minecraft:")
+    return None
 
 
 def ore_route(decision):

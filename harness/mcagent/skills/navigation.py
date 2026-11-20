@@ -1,5 +1,7 @@
 """Plan horizontal exploration and verified local routes through terrain."""
 import json
+from heapq import heappop, heappush
+from itertools import count
 from math import atan2, dist, floor
 
 from ..api import valid_position
@@ -8,6 +10,9 @@ from .survival import SOLID_FLOORS
 
 
 MAX_DESCENT = 16
+MAX_ORE_DESCENT = 36
+LOCAL_ROUTE_LENGTH = 5
+ESCAPE_RUN_LENGTH = 4
 OPEN = {"air", "cave_air"}
 WATER_BLOCKS = ("water", "bubble_column", "kelp", "kelp_plant", "seagrass", "tall_seagrass")
 TERRAIN = {"stone", "deepslate", "andesite", "granite", "diorite", "tuff",
@@ -43,12 +48,12 @@ def crosses_water(origin, goal, liquids):
     return any(left and right for left, right in zip(wet, wet[1:]))
 
 
-def can_descend(feet, goal):
+def can_descend(feet, goal, *, max_depth=MAX_DESCENT):
     if feet is None:
         return False
     x, y, z = feet
     gx, gy, gz = goal
-    return 1 <= y - floor(gy) <= MAX_DESCENT and dist((x, z), (gx, gz)) <= 8
+    return 1 <= y - floor(gy) <= max_depth and dist((x, z), (gx, gz)) <= 8
 
 
 def local_walk(landing):
@@ -59,7 +64,7 @@ def local_control(origin, landing, *, sprint=False):
     dx, dz = origin[0] - (landing[0] + 0.5), origin[2] - (landing[2] + 0.5)
     jump = landing[1] > floor(origin[1])
     duration = round(dist((dx, dz), (0, 0)) * (185 if sprint else 230))
-    args = {"forward": True, "jump": jump, "yaw": atan2(dx, dz), "ms": max(100, min(500 if sprint else 400, duration)),
+    args = {"forward": True, "jump": jump, "yaw": atan2(dx, dz), "ms": max(100, min(900 if sprint else 400, duration)),
             "land_at": list(landing)}
     if sprint:
         args["sprint"] = True
@@ -82,7 +87,7 @@ def escape_runs(pos, blocks, enemies):
     options = []
     for dx, dz in SIDES:
         missing = 0
-        for stride in (1, 2):
+        for stride in range(1, ESCAPE_RUN_LENGTH + 1):
             sx, sz = x + dx * stride, z + dz * stride
             if not dry_support(blocks.get((sx, y - 1, sz), {})):
                 break
@@ -173,9 +178,9 @@ def mining_floor(target, blocks, counts, expected, allowed):
     return None
 
 
-def descent_step(feet, goal, blocks, counts, allowed, *, reserved=()):
+def descent_step(feet, goal, blocks, counts, allowed, *, reserved=(), max_depth=MAX_DESCENT):
     """Inspect, open or descend one adjacent step toward a block or an entity."""
-    if not can_descend(feet, goal):
+    if not can_descend(feet, goal, max_depth=max_depth):
         return None
     x, y, z = feet
     gx, _, gz = goal
@@ -187,6 +192,77 @@ def descent_step(feet, goal, blocks, counts, allowed, *, reserved=()):
                                jump_from=feet)
         if action:
             return action
+    return None
+
+
+def _walk_cost(landing, blocks, counts, reserved):
+    x, y, z = landing
+    support = blocks.get((x, y - 1, z))
+    if support is not None and not dry_support(support):
+        return None
+    cost = 1 + (3 if support is None else 0)
+    for cell in (landing, (x, y + 1, z)):
+        block = blocks.get(cell)
+        if block is None:
+            cost += 1
+        elif block["name"] not in OPEN:
+            if (cell in reserved or block["name"] not in TERRAIN or "dig" not in block
+                    or not has_tool(counts, TOOL_FOR_BLOCK.get(block["name"]))):
+                return None
+            cost += 3
+    return cost
+
+
+def _short_route(feet, blocks, counts, allowed, reaches, reserved):
+    """Choose a short level route, executing only its next verified step."""
+    order = count()
+    frontier = [(0, 0, next(order), feet, None)]
+    visited = set()
+    while frontier:
+        cost, length, _, cell, first = heappop(frontier)
+        if (cell, length) in visited:
+            continue
+        visited.add((cell, length))
+        if first is not None and reaches(cell):
+            return first
+        if length == LOCAL_ROUTE_LENGTH:
+            continue
+        x, y, z = cell
+        for dx, dz in SIDES:
+            landing = (x + dx, y, z + dz)
+            if landing == feet or (landing, length + 1) in visited:
+                continue
+            weight = _walk_cost(landing, blocks, counts, reserved)
+            if weight is None:
+                continue
+            action = first or _terrain_step(landing, [landing, (landing[0], y + 1, landing[2])],
+                                            blocks, counts, allowed, clear=True, reserved=reserved,
+                                            jump_from=feet, prefer_control=True)
+            if action:
+                heappush(frontier, (cost + weight, length + 1, next(order), landing, action))
+    return None
+
+
+def mining_stance(feet, ore, blocks, counts, allowed, *, reserved=()):
+    """Move to a nearby dry position with an unobstructed view of the block."""
+    target = tuple(ore)
+    center = [axis + 0.5 for axis in target]
+
+    def reaches(cell):
+        feet_center = (cell[0] + 0.5, cell[1], cell[2] + 0.5)
+        if dist(feet_center, ore) > 3 or not dry_support(blocks.get((cell[0], cell[1] - 1, cell[2]), {})):
+            return False
+        eye = (feet_center[0], cell[1] + 1.62, feet_center[2])
+        for n in range(1, 15):
+            point = tuple(floor(a + (b - a) * n / 15) for a, b in zip(eye, center))
+            if point == target:
+                return True
+            if point not in {cell, (cell[0], cell[1] + 1, cell[2])} and blocks.get(point, {}).get("name") not in OPEN:
+                return False
+        return True
+
+    if dist(feet, ore) <= LOCAL_ROUTE_LENGTH + 3 and not reaches(feet):
+        return _short_route(feet, blocks, counts, allowed, reaches, set(reserved) | {target})
     return None
 
 
@@ -203,6 +279,14 @@ def pickup_step(feet, goal, blocks, counts, allowed, *, reserved=()):
         if action := _terrain_step(dest, clearance, blocks, counts, allowed, clear=True, reserved=reserved,
                                    jump_from=feet, prefer_control=True):
             return action
+    if 0 == dest[1] - feet[1] and dist(dest, feet) <= LOCAL_ROUTE_LENGTH:
+        def reaches(cell):
+            return dist((cell[0] + 0.5, cell[2] + 0.5), (goal[0], goal[2])) <= 0.8
+
+        if not reaches(feet):
+            action = _short_route(feet, blocks, counts, allowed, reaches, reserved)
+            if action:
+                return action
     return descent_step(feet, goal, blocks, counts, allowed, reserved=reserved)
 
 
