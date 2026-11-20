@@ -127,6 +127,15 @@ class Blackboard:
                 return None
             return code
 
+    def remember_drops(self, blocks) -> None:
+        """Keep the newest find_blocks / get_entities hits for the planner."""
+        with self._lock:
+            self.cache["known_drops"] = list(blocks)[:32]
+
+    def drops(self) -> list:
+        with self._lock:
+            return list(self.cache["known_drops"])
+
     def remember_loop(self, action, error_code) -> None:
         with self._lock:
             history = self.cache["loop_history"]
