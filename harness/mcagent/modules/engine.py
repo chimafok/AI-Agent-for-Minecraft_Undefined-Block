@@ -210,6 +210,14 @@ class Engine:
                 blocks = (outcome.get("result") or {}).get("blocks") or []
                 if blocks:
                     self.board.remember_drops(blocks)
+                else:
+                    # An empty find_blocks must not be retried every tick: note
+                    # the failure so the planner switches strategy (explore)
+                    # instead of querying the same spot forever.
+                    types = tuple(sorted(str(t) for t in
+                                         (args.get("types") or ["any"])))
+                    self.board.remember_failure("find_blocks", (0, 0, 0), "empty")
+                    self.board.remember_loop(action, "empty")
             if outcome.get("status") != "success":
                 self._handle_failure(action, outcome.get("error") or {})
             self.record({"type": "action", "step": self.step,
