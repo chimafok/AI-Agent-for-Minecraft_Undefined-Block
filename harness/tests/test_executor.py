@@ -504,6 +504,48 @@ class ExecutorTest(TestCase):
         self.assertEqual(result["verification"]["actual_pos"], [1.5, 63, -0.5])
         self.assertEqual([args.get("forward", False) for args in api.actions], [True, True, False])
 
+    def test_escape_skips_a_crossed_waypoint_and_checks_the_same_live_pursuer(self):
+        class Pursuit(FakeAPI):
+            pos = [0.5, 64, 0.5]
+            held = False
+            segments = 0
+            route = ([2.4, 64, 0.5], [3.5, 64, 0.5], [3.5, 63, -0.5])
+
+            def observe(self, name, args=None):
+                if name == "get_block":
+                    pos = args["pos"]
+                    support = tuple(pos) in {(1, 63, 0), (2, 63, 0), (3, 63, 0), (3, 62, -1)}
+                    return {"pos": pos, "name": "stone" if support else "air"}
+                if name == "get_entities":
+                    enemy = [3.5, 63, 0.5] if self.segments == 3 else [-2, 64, 0.5]
+                    return {"entities": [{"id": 9, "name": "spider", "type": "hostile", "pos": enemy}]}
+                result = super().observe(name, args)
+                if name == "status":
+                    result.update(pos=self.pos, on_ground=True, health=17 if self.segments == 3 else 19,
+                                  held_controls={"keys": ["forward"]} if self.held else None)
+                return result
+
+            def act(self, name, args):
+                self.actions.append(args)
+                self.held = args.get("forward", False)
+                if self.held:
+                    self.pos = self.route[self.segments]
+                    self.segments += 1
+                    return {"held": ["forward"], "release_in_ms": args["ms"]}
+                return {"released": True}
+
+        api, world, executor = self.make_executor(Pursuit())
+        action = decision("control", forward=True, land_at=[1, 64, 0], escape_from=[[-2, 64, 0.5]],
+                          escape_route=[[2, 64, 0], [3, 64, 0], [3, 63, -1]])
+        result = executor.execute(action, world)
+        self.assertEqual(result["status"], "success")
+        self.assertEqual([hold["target"] for hold in result["result"]["holds"]],
+                         [[1, 64, 0], [3, 64, 0], [3, 63, -1]])
+        self.assertEqual([args.get("forward", False) for args in api.actions], [True, True, True, False])
+        self.assertLess(result["verification"]["pursuer_gain"], 0)
+        self.assertTrue(result["verification"]["escape_took_damage"])
+        self.assertFalse(result["verification"]["escape_clear"])
+
     def test_hot_floor_takes_priority_and_checks_the_dry_endpoint_before_moving(self):
         from mcagent.curriculum import CurriculumPlanner
         from mcagent.skills.navigation import waypoint_walk

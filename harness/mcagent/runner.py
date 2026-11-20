@@ -1251,6 +1251,10 @@ class Runner:
             })
             if route_origin:
                 self.recent[-1]["route_origin"] = route_origin[1]
+            if decision["reason"].startswith("evade "):
+                verification = execution.get("verification") or {}
+                self.recent[-1]["pursuit"] = {key: verification[key] for key in (
+                    "pursuer_gain", "escape_clear", "escape_took_damage") if key in verification}
             if name == "control" and valid_position(snapshot["world"]["status"].get("pos")):
                 pos = snapshot["world"]["status"]["pos"]
                 self.recent[-1].update(water_cell=water_cell(pos), swim_start=pos)

@@ -65,12 +65,13 @@ class CurriculumTest(TestCase):
         obs["world"]["status"].update(health=2.33, food=17)
         planner = CurriculumPlanner(goal_item="raw_iron")
         history = []
-        for _ in range(3):
+        for _ in range(4):
             decision = planner.decide(obs)
             self.assertIn(decision["action"], {"find_blocks", "get_entities"})
             history.append(decision)
             obs["recent"] = history
         self.assertTrue(history[0]["args"]["mature"])
+        self.assertEqual([step["args"]["radius"] for step in history[2:]], [8, 24])
         with self.assertRaisesRegex(PlanBlocked, "No safe food"):
             planner.decide(obs)
         record_observation(obs["world"], "find_blocks", {"blocks": [
@@ -80,6 +81,41 @@ class CurriculumTest(TestCase):
         self.assertEqual(planner.decide(obs), {"reason": "seek_food carrot", "action": "dig",
                                                "args": {"pos": [2, 64, 0], "collect": True,
                                                         "expected_item": "carrot"}})
+
+    def test_wider_food_search_stages_toward_a_chicken_on_dry_ground(self):
+        chicken = {"id": 41, "name": "chicken", "type": "animal", "pos": [22.5, 64, 0.5]}
+        obs = snapshot([0.5, 64, 0.5], blocks=[("stone", [5, 63, 0]), ("stone", [6, 63, 1]),
+                                               ("water", [6, 64, 1])],
+                       entities=[chicken])
+        obs["world"]["status"].update(health=5, food=17)
+        planner = CurriculumPlanner(goal_item="raw_iron")
+        obs["recent"] = [planner.decide(obs)]
+        for _ in range(3):
+            obs["recent"].append(planner.decide(obs))
+        wide = obs["recent"][-1]
+        self.assertEqual(wide["args"]["radius"], 24)
+        self.assertIn("chicken", wide["args"]["types"])
+        decision = planner.decide(obs)
+        self.assertEqual(decision["reason"], "seek_food chicken")
+        self.assertEqual(decision["args"]["pos"], [5, 64, 0])
+        self.assertTrue(decision["args"]["waypoint"])
+
+    def test_uses_existing_furnace_to_cook_chicken_before_eating(self):
+        pos = [1, 64, 0]
+        obs = snapshot([0.5, 64, 0.5], blocks=[("furnace", pos)], counts={"chicken": 1, "coal": 1})
+        obs["world"]["status"].update(health=5, food=17)
+        planner = CurriculumPlanner(goal_item="raw_iron")
+        inspect = planner.decide(obs)
+        self.assertEqual(inspect["action"], "window/view")
+        obs["recent"] = [{**inspect, "result": {"sections": {"input": [], "fuel": [], "output": []},
+                                                "info": {"burning": False}}}]
+        cook = planner.decide(obs)
+        self.assertEqual(cook["args"]["ops"][0], {"op": "put", "item": "chicken", "count": 1, "to": "input"})
+        obs["world"]["inventory"]["counts"] = {}
+        obs["recent"].append({**cook, "result": {"window": {
+            "sections": {"output": [{"name": "cooked_chicken", "count": 1}]}}}})
+        self.assertEqual(planner.decide(obs)["args"]["ops"],
+                         [{"op": "take", "from": "output", "item": "cooked_chicken", "count": 1}])
 
     def test_turns_existing_wheat_into_food_at_the_workbench(self):
         table = [1, 64, 0]

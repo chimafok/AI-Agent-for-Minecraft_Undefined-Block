@@ -5,7 +5,7 @@ from ..api import MinecraftError
 
 FOODS = {"bread", "apple", "baked_potato", "carrot", "cooked_beef", "cooked_porkchop",
          "cooked_chicken", "cooked_mutton", "cooked_rabbit", "cooked_cod", "cooked_salmon",
-         "golden_carrot", "melon_slice", "sweet_berries", "dried_kelp", "beef", "porkchop", "mutton"}
+         "golden_carrot", "melon_slice", "sweet_berries", "dried_kelp", "beef", "porkchop", "mutton", "chicken"}
 HEALING_FOODS = {"golden_apple", "enchanted_golden_apple"}
 FOODS |= HEALING_FOODS
 FOOD_PRIORITY = ("cooked_beef", "cooked_porkchop", "golden_carrot", "bread", "baked_potato",
@@ -15,7 +15,7 @@ CRITICAL_HEALTH = 6
 RECOVERED_HEALTH = 10
 REGENERATION_FOOD = 18
 FOOD_CROPS = {"carrots": ("carrot", 7), "sweet_berry_bush": ("sweet_berries", 3), "wheat": ("wheat", 7)}
-FOOD_ANIMALS = {"cow": "beef", "pig": "porkchop", "sheep": "mutton"}
+FOOD_ANIMALS = {"cow": "beef", "pig": "porkchop", "sheep": "mutton", "chicken": "chicken"}
 SOLID_FLOORS = {"stone", "cobblestone", "deepslate", "cobbled_deepslate", "grass_block", "dirt",
                 "coarse_dirt", "rooted_dirt", "podzol", "granite", "diorite", "andesite", "stone_bricks",
                 "mossy_cobblestone", "sandstone", "red_sandstone", "netherrack", "end_stone"}

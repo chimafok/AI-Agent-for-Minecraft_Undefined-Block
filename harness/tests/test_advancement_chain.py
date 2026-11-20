@@ -56,10 +56,11 @@ class AdvancementChainTest(TestCase):
         self.assertTrue(has_tool(inventory, "wooden_pickaxe"))
         self.assertFalse(has_tool(inventory, "stone_pickaxe"))
 
-    def test_noop_walk_is_rejected_and_unreachable_trees_stay_blocked(self):
+    def test_noop_walk_is_rejected_and_unreachable_tree_stances_stay_blocked(self):
         class UnreachableTrees(FakeAPI):
-            blocked_trees = [[x, 64, 0] for x in range(3, 12)]
-            wood_pos = [13, 64, 0]
+            blocked_stances = [[3, 64, 1], [4, 64, 1]]
+            open_stance = [5, 64, 1]
+            wood_pos = [5, 64, 0]
 
             def __init__(self):
                 super().__init__()
@@ -68,7 +69,10 @@ class AdvancementChainTest(TestCase):
                 self.walks = []
 
             def observe(self, name, args=None):
-                blocks = [("oak_log", pos) for pos in [*self.blocked_trees, self.wood_pos]]
+                blocks = [("dirt", [x, y - 1, z]) for x, y, z in [*self.blocked_stances, self.open_stance]]
+                blocks.append(("oak_log", [2, 72, 0]))
+                if self.has_wood:
+                    blocks.append(("oak_log", self.wood_pos))
                 if name == "find_blocks":
                     return {"blocks": [{"name": block, "pos": pos} for block, pos in blocks]}
                 if name == "get_block":
@@ -76,7 +80,7 @@ class AdvancementChainTest(TestCase):
                     return {"name": block, "pos": args["pos"]}
                 status = super().observe(name, args)
                 if name == "status":
-                    status["pos"] = self.pos
+                    status.update(pos=self.pos, on_ground=True)
                 return status
 
             def act(self, name, args):
@@ -85,26 +89,28 @@ class AdvancementChainTest(TestCase):
                     if "arrive_within" in args:
                         raise AssertionError("arrive_within is local to the harness")
                     self.walks.append(destination)
-                    if destination == self.blocked_trees[0]:
+                    if destination == self.blocked_stances[0]:
                         return {"pos": self.pos}
-                    if destination in self.blocked_trees:
+                    if destination in self.blocked_stances:
                         raise MinecraftError("path_not_found", "tree is unreachable")
-                    self.pos = [14, 64, 0]
+                    self.pos = [5.5, 64, 1.5]
                     return {"pos": self.pos}
                 return super().act(name, args)
 
         api = UnreachableTrees()
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "alternate-tree.jsonl"
-            Runner(api, CurriculumPlanner(), goal_advancements=(GOALS[-1],),
-                   max_steps=11, keep_connected=True, sleep=lambda _: None, log_file=path).run()
+            outcome = Runner(api, CurriculumPlanner(goal_item="oak_log"), goal_item="oak_log",
+                             max_steps=11, keep_connected=True, sleep=lambda _: None, log_file=path).run()
             rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
         first = next(row for row in rows if row["type"] == "trace")
+        self.assertEqual(outcome, "complete")
         self.assertEqual(first["error"]["code"], "postcondition_failed")
         self.assertGreater(first["execution"]["verification"]["distance"], 3)
-        self.assertEqual(first["error"]["details"]["required_distance"], 3)
-        self.assertEqual(first["error"]["details"]["actual_pos"], [0, 64, 0.9])
-        self.assertEqual(api.walks, [*api.blocked_trees, api.wood_pos])
+        self.assertEqual(first["error"]["details"]["target_pos"], api.blocked_stances[0])
+        self.assertEqual(first["error"]["details"]["actual_block"], [0, 64, 0])
+        self.assertEqual(first["execution"]["verification"]["actual_pos"], [0, 64, 0.9])
+        self.assertEqual(api.walks, [*api.blocked_stances, api.open_stance])
         self.assertEqual(api.actions, ["dig"])
         self.assertEqual(api.items["oak_log"], 1)
 

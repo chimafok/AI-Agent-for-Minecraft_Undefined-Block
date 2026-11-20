@@ -177,7 +177,7 @@ def escape_runs(pos, blocks, enemies):
     return [args for _, args in sorted(options, key=lambda option: option[0], reverse=True)]
 
 
-def escape_route(pos, blocks, enemies, allowed):
+def escape_route(pos, blocks, enemies, allowed, *, seek_cover=False):
     """Find a dry route away from threats, with turns and changes in height."""
     origin = tuple(map(floor, pos))
     initial_gap = enemy_gap(pos, enemies)
@@ -192,7 +192,10 @@ def escape_route(pos, blocks, enemies, allowed):
         visited.add(cell)
         gap = enemy_gap((cell[0] + 0.5, cell[1], cell[2] + 0.5), enemies)
         if path and gap >= initial_gap + 0.25:
-            score = gap - 0.15 * cost
+            cover = (sum(not clear_sight((cell[0] + 0.5, cell[1] + 1, cell[2] + 0.5),
+                                         (enemy[0], enemy[1] + 1, enemy[2]), blocks)
+                         for enemy in enemies) if seek_cover else 0)
+            score = gap + cover * 2 - 0.15 * cost
             if best is None or score > best[0]:
                 best = score, path
         if len(path) == LOCAL_ROUTE_LENGTH:
@@ -226,6 +229,19 @@ def escape_route(pos, blocks, enemies, allowed):
     if following:
         args["escape_route"] = [list(cell) for cell in following]
     return args
+
+
+def passed_escape_waypoint(start, landing, pos, on_ground):
+    """Catch a waypoint crossed between status samples, including sprint overshoot."""
+    if floor(pos[1]) != landing[1] or (floor(start[1]) != landing[1] and on_ground is False):
+        return False
+    axis = 0 if floor(start[0]) != landing[0] else 2
+    across = 2 - axis
+    if floor(pos[across]) != landing[across]:
+        return False
+    forward = landing[axis] > floor(start[axis])
+    advance = (floor(pos[axis]) - landing[axis]) * (1 if forward else -1)
+    return 0 <= advance <= 1
 
 
 def _terrain_step(landing, clearance, blocks, counts, allowed, *, clear, reserved=(), repair=False,
@@ -371,7 +387,7 @@ def _neighbors(cell, blocks, counts, reserved, *, clear=True):
                 yield landing, clearance, 1 + cost + abs(dy) * 0.4
 
 
-def _short_route(feet, blocks, counts, allowed, reaches, reserved, *, route=None):
+def _short_route(feet, blocks, counts, allowed, reaches, reserved, *, route=None, clear=True):
     """Compare short three-dimensional routes by movement, probes and digging."""
     order = count()
     frontier = [(0, 0, next(order), (feet,), None)]
@@ -388,10 +404,10 @@ def _short_route(feet, blocks, counts, allowed, reaches, reserved, *, route=None
             return first
         if length == LOCAL_ROUTE_LENGTH:
             continue
-        for landing, clearance, weight in _neighbors(cell, blocks, counts, reserved):
+        for landing, clearance, weight in _neighbors(cell, blocks, counts, reserved, clear=clear):
             if landing in path or (landing, length + 1) in visited:
                 continue
-            action = first or _terrain_step(landing, clearance, blocks, counts, allowed, clear=True,
+            action = first or _terrain_step(landing, clearance, blocks, counts, allowed, clear=clear,
                                             reserved=reserved, jump_from=feet,
                                             prefer_control=landing[1] == feet[1])
             if action:
@@ -399,26 +415,35 @@ def _short_route(feet, blocks, counts, allowed, reaches, reserved, *, route=None
     return None
 
 
-def mining_stance(feet, ore, blocks, counts, allowed, *, reserved=(), route=None):
-    """Move to a nearby dry position with an unobstructed view of the block."""
-    target = tuple(ore)
-    center = [axis + 0.5 for axis in target]
-
-    def reaches(cell):
-        feet_center = (cell[0] + 0.5, cell[1], cell[2] + 0.5)
-        if dist(feet_center, ore) > 3 or not dry_support(blocks.get((cell[0], cell[1] - 1, cell[2]), {})):
-            return False
-        eye = (feet_center[0], cell[1] + 1.62, feet_center[2])
-        for n in range(1, 15):
-            point = tuple(floor(a + (b - a) * n / 15) for a, b in zip(eye, center))
-            if point == target:
-                return True
-            if point not in {cell, (cell[0], cell[1] + 1, cell[2])} and blocks.get(point, {}).get("name") not in OPEN:
+def clear_sight(start, end, blocks, *, require_known=False):
+    first, last = tuple(map(floor, start)), tuple(map(floor, end))
+    samples = max(1, int(dist(start, end) * 6))
+    for n in range(1, samples):
+        cell = tuple(floor(a + (b - a) * n / samples) for a, b in zip(start, end))
+        if cell not in (first, last):
+            block = blocks.get(cell)
+            if (block is None and require_known) or (block and block["name"] not in OPEN):
                 return False
-        return True
+    return True
+
+
+def block_in_reach(cell, target, blocks, *, require_known=False):
+    x, y, z = cell
+    feet = (x + 0.5, y, z + 0.5)
+    support = (x, y - 1, z)
+    return (dist(feet, target) <= 3 and support != tuple(target) and dry_support(blocks.get(support, {}))
+            and clear_sight((feet[0], y + 1.62, feet[2]), [p + 0.5 for p in target],
+                            blocks, require_known=require_known))
+
+
+def mining_stance(feet, ore, blocks, counts, allowed, *, reserved=(), route=None, clear=True):
+    """Move to a nearby dry position with an unobstructed view of the block."""
+    def reaches(cell):
+        return block_in_reach(cell, ore, blocks, require_known=clear)
 
     if dist(feet, ore) <= LOCAL_ROUTE_LENGTH + 3 and not reaches(feet):
-        return _short_route(feet, blocks, counts, allowed, reaches, set(reserved) | {target}, route=route)
+        return _short_route(feet, blocks, counts, allowed, reaches, set(reserved) | {tuple(ore)}, route=route,
+                            clear=clear)
     return None
 
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from threading import Lock
@@ -18,7 +18,7 @@ from .skills.crafting import prepare_craft
 from .skills.mining import MINED_MATERIALS, drop_item
 from .skills.navigation import (ESCAPE_RUN_LENGTH, MAX_LOCAL_DROP, OPEN, SCOUT_RETURN_RADIUS, WAYPOINT_RADIUS,
                                 chunk_at, dry_support, enemy_gap, escape_runs, local_control, scout_destinations,
-                                step_clearance)
+                                passed_escape_waypoint, step_clearance)
 from .skills.swimming import in_water, swim_progress
 from .skills.survival import check_status, prepare_item_action
 from .task_graph import TOOL_FOR_BLOCK, has_tool
@@ -307,13 +307,13 @@ class ActionManager:
     def _hold_escape(self, world, args, spec, deadline):
         """Keep steering along verified waypoints while the API holds forward."""
         first_result = None
-        following = iter(spec.get("escape_route", ()))
+        following = deque(spec.get("escape_route", ()))
+        planned_segments = 1 + len(following)
         holds = []
-        for _ in range(1 + len(spec.get("escape_route", ()))):
+        for _ in range(planned_segments):
             target = spec["pos"]
-            pos = world["status"]["pos"]
-            flat = math.floor(pos[1]) == target[1]
-            across = 2 if math.floor(pos[0]) != target[0] else 0
+            start = world["status"]["pos"]
+            across = 2 if math.floor(start[0]) != target[0] else 0
             expires = self.clock() + args["ms"] / 1000
             result = self.api.act("control", args)
             if first_result is None:
@@ -322,11 +322,9 @@ class ActionManager:
                 return result
             holds.append({"target": target, "ms": args["ms"]})
             reached = False
-            for _ in range(math.ceil(args["ms"] / 75)):
-                remaining = expires - self.clock()
-                if remaining <= 0 or (deadline is not None and self.clock() >= deadline):
+            for _ in range(1 + math.ceil(args["ms"] / 50)):
+                if deadline is not None and self.clock() >= deadline:
                     break
-                self.sleep(min(0.075, remaining))
                 status = self._observe(world, "status")
                 pos = status.get("pos")
                 if (status.get("alive") is not True or status.get("ready") is not True
@@ -334,32 +332,50 @@ class ActionManager:
                         or in_water(status) or not valid_position(pos)
                         or math.floor(pos[across]) != target[across] or pos[1] < target[1] - 0.75):
                     break
-                reached = list(map(math.floor, pos)) == target and (flat or status.get("on_ground") is not False)
-                if reached or not status.get("held_controls"):
+                reached = passed_escape_waypoint(start, target, pos, status.get("on_ground"))
+                remaining = expires - self.clock()
+                if reached or remaining <= 0 or not status.get("held_controls"):
                     break
+                self.sleep(min(0.05, remaining))
             status = world["status"]
-            direction = next(following, None) if reached else None
-            if direction is not None and (deadline is None or self.clock() < deadline):
-                self._observe(world, "get_entities", {"radius": 10, "types": ["hostile"]})
-                enemies = [mob["pos"] for mob in nearby_hostiles(world)]
-                if enemies:
-                    try:
-                        landing = self._escape_landing(world, direction, enemies, linked=True)
-                    except MinecraftError as exc:
-                        if exc.code not in {"path_not_found", "local_step_changed", "not_loaded", "water_state_changed"}:
-                            raise
-                    else:
-                        if landing == direction:
-                            sprint = landing[1] == math.floor(pos[1]) and (status.get("food") or 0) > 6
-                            args = local_control(pos, landing, sprint=sprint)
-                            args.pop("land_at")
-                            args.update(wait=False, stop_on=["death"])
-                            spec["pos"] = landing
-                            continue
+            if reached:
+                while following and tuple(following[0]) == tuple(map(math.floor, pos)):
+                    following.popleft()
+            if reached and following and (deadline is None or self.clock() < deadline):
+                direction = following.popleft()
+                # Use the already observed pursuers during hand-off. A fresh
+                # entity request for the outcome runs after the held segments.
+                enemies = [mob["pos"] for mob in nearby_hostiles(world)] or spec["escape_from"]
+                try:
+                    landing = self._escape_landing(world, direction, enemies, linked=True)
+                except MinecraftError as exc:
+                    if exc.code not in {"path_not_found", "local_step_changed", "not_loaded", "water_state_changed"}:
+                        raise
+                else:
+                    if landing != direction:
+                        following.clear()
+                    sprint = (status.get("food") or 0) > 6 and landing[1] <= math.floor(pos[1])
+                    args = local_control(pos, landing, sprint=sprint)
+                    args.pop("land_at")
+                    args.update(wait=False, stop_on=["death"])
+                    spec["pos"] = landing
+                    continue
             if status.get("held_controls") and status.get("alive") is True and status.get("ready") is True:
                 self.api.act("control", {"wait": False})
             break
         return {**first_result, "holds": holds}
+
+    def _verify_pursuit(self, world, spec, verification):
+        self._observe(world, "get_entities", {"radius": 16, "types": ["hostile"]})
+        fresh = rank_targets(world, ["hostile"], radius=16, limit=40)
+        before = spec["pursuers"]
+        gains = [target["distance"] - before[target["id"]] for target in fresh if target["id"] in before]
+        health = world["status"].get("health")
+        took_damage = (type(health) in (int, float) and type(spec["escape_health"]) in (int, float)
+                       and health < spec["escape_health"])
+        closest = min((target["distance"] for target in fresh), default=None)
+        verification.update(pursuer_gain=min(gains, default=None), nearest_hostile_distance=closest,
+                            escape_took_damage=took_damage, escape_clear=not took_damage and (closest is None or closest >= 7))
 
     def _prepare(self, world, name, args):
         inventory = world["inventory"]
@@ -390,7 +406,7 @@ class ActionManager:
                     landing = checked
                 x, y, z = map(math.floor, status["pos"])
                 sx, sy, sz = landing
-                flat_escape = enemies is not None and sy == y
+                sprintable_escape = enemies is not None and sy <= y
                 dx, dz = sx - x, sz - z
                 stride = abs(dx) + abs(dz)
                 if not enemies and (in_water(status) or status.get("on_ground") is False
@@ -401,7 +417,7 @@ class ActionManager:
                     self._check_local_landing(world, (x, y, z), landing, stride, known={})
                 target = None if enemies else self._target(world, "move_to", {"pos": landing})
                 food = status.get("food")
-                sprint = flat_escape and (food is None or food > 6)
+                sprint = sprintable_escape and (food is None or food > 6)
                 controls = local_control(status["pos"], landing, sprint=sprint)
                 controls.pop("land_at")
                 args.pop("sprint", None)
@@ -746,6 +762,11 @@ class ActionManager:
                 elif server_move_timeout and ("busy" not in status or not valid_position(status.get("pos"))):
                     verification["error"] = {"code": "missing_movement_status"}
                 elif self._matches(world, context, verification):
+                    if context["spec"].get("escape_from"):
+                        try:
+                            self._verify_pursuit(world, context["spec"], verification)
+                        except (MinecraftError, TransportError):
+                            pass
                     verification.update(verified=True, resolved_after_uncertainty=context["uncertain"])
                     return self._outcome("success", result=context["result"], verification=verification)
                 else:
@@ -847,6 +868,9 @@ class ActionManager:
                 args["stop_on"] = ["hurt", "death"]
             if spec["kind"] == "position":
                 spec["start_pos"] = deepcopy(world["status"].get("pos"))
+                if spec.get("escape_from"):
+                    spec["pursuers"] = {mob["id"]: mob["distance"] for mob in nearby_hostiles(world)}
+                    spec["escape_health"] = world["status"].get("health")
             context = {"decision": deepcopy(decision), "spec": spec,
                        "before": deepcopy(world["inventory"]["counts"]), "target": target,
                        "dimension": world["status"].get("dimension"), "result": None, "uncertain": False}

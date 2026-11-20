@@ -13,8 +13,9 @@ from .recovery import local_route, movement_cell, spatial_attempt
 from .skills.combat import DEFENSE_REACH, defense_attack, has_weapon, nearby_hostiles, nearby_threat, weapon_recipe
 from .skills.memory import SkillMemory
 from .skills.mining import MINED_MATERIALS, ORE_APPROACH_TIMEOUT_MS, ORE_MATERIALS, drop_item, failed_ore_route, in_blocked_vein
-from .skills.navigation import (HAZARD_BLOCKS, MAX_DESCENT, MAX_ORE_DESCENT, SCOUT_RETURN_RADIUS, WALK_SUPPORT, WATER_BLOCKS,
-                                WAYPOINT_RADIUS, can_descend, chunk_at, crosses_water, descent_step,
+from .skills.navigation import (HAZARD_BLOCKS, MAX_DESCENT, MAX_LOCAL_DROP, MAX_ORE_DESCENT, SCOUT_RETURN_RADIUS,
+                                WALK_SUPPORT, WATER_BLOCKS,
+                                WAYPOINT_RADIUS, block_in_reach, can_descend, chunk_at, crosses_water, descent_step,
                                 enemy_gap, escape_route, escape_runs, frontier_distance, local_exits,
                                 mining_floor, mining_route_step, mining_stance, ore_approach_cost, pickup_step, return_step,
                                 scout_destinations, terrain_damage, waypoint_cells, waypoint_walk)
@@ -222,6 +223,7 @@ class SkillLibrary:
         resource = "log" if any(item == prefix + "_log" for prefix in task_graph.WOOD_PREFIXES) else item
         types = RESOURCES.get(resource, (item,))
         pickup, reachable, approaches, lower_drops, blocked_ores, floors, distant = [], [], [], [], [], [], []
+        logs = []
         failed = self.failed_ore_routes.get(item, ())
         wet = self.wet_ores.get(item, ())
         liquids = self.liquids
@@ -294,6 +296,9 @@ class SkillLibrary:
                     distant.append(target["pos"])
                 continue
             else:
+                if resource == "log":
+                    logs.append(target["pos"])
+                    continue
                 if crosses_water(self.world["status"]["pos"], target["pos"], liquids):
                     continue
                 if item in MINED_MATERIALS and self.feet and self.world["status"].get("on_ground") is True:
@@ -331,6 +336,8 @@ class SkillLibrary:
             return [step]
         if approaches:
             return approaches[:6]
+        if logs and (step := self.approach_logs(item, logs)):
+            return [step]
         if distant and (step := self.seek_ore(item, distant)):
             return [step]
         attempted = {radius for scanned, radius in self.surveys if scanned == types}
@@ -343,7 +350,7 @@ class SkillLibrary:
                 return [SkillStep("survey", item, "find_blocks", {"types": list(types), "radius": radius, "limit": 24})]
         if self.access_parent and (step := self.terrain_route("backtrack", item, [self.access_parent])):
             return [step]
-        return self.scout(item, distant)
+        return self.scout(item, distant or logs)
 
     @staticmethod
     def wet_mining_face(target, liquids):
@@ -369,6 +376,43 @@ class SkillLibrary:
             if block["name"] in HAZARD_BLOCKS:
                 cells.update(((x, y, z), (x, y + 1, z)))
         return cells
+
+    @cached_property
+    def dry_waypoints(self):
+        pos = self.world["status"].get("pos")
+        if not self.feet or self.world["status"].get("on_ground") is False:
+            return []
+        hostiles = rank_targets(self.world, ["hostile"], radius=WAYPOINT_RADIUS + 6, limit=16)
+        choices = []
+        for landing, missing in waypoint_cells(pos, self.waypoint_blocks, self.hazardous_footing | self.liquids):
+            center = (landing[0] + 0.5, landing[1], landing[2] + 0.5)
+            if (-MAX_LOCAL_DROP <= landing[1] - self.feet[1] <= 4 and not crosses_water(pos, center, self.liquids)
+                    and all(dist(center, enemy["pos"]) >= 6 for enemy in hostiles)):
+                choices.append((landing, center, dist(pos, center) * 0.25 + missing * 0.8))
+        return choices
+
+    def approach_logs(self, item, logs):
+        if not self.feet or self.world["status"].get("on_ground") is False:
+            return None
+        pos = self.world["status"]["pos"]
+        logs = sorted(logs, key=lambda log: dist(pos, log) + max(0, log[1] - pos[1] - RESOURCE_REACH))
+        for log in logs[:4]:
+            if action := mining_stance(self.feet, log, self.waypoint_blocks, self.counts,
+                                       lambda a, k: self.terrain_allowed("approach_log", item, a, k), clear=False):
+                return SkillStep("approach_log", item, *action)
+        choices = []
+        for landing, center, cost in self.dry_waypoints:
+            step = SkillStep("approach_log", item, "move_to", waypoint_walk(landing))
+            if not self.allowed(step):
+                continue
+            if any(block_in_reach(landing, log, self.waypoint_blocks) for log in logs):
+                choices.append((0, cost, step))
+                continue
+            remaining = min((dist(center, log) + max(0, log[1] - center[1] - RESOURCE_REACH) + cost
+                             for log in logs if dist(center, log) < dist(pos, log) - 1), default=None)
+            if remaining is not None:
+                choices.append((1, remaining, step))
+        return min(choices, key=lambda candidate: candidate[:2])[2] if choices else None
 
     def seek_ore(self, item, ores):
         if not self.feet or self.world["status"].get("on_ground") is False:
@@ -552,8 +596,15 @@ class SkillLibrary:
             current = self.world["status"].get("pos")
             enemies = [mob["pos"] for mob in hostiles]
             if valid_position(current):
+                previous_evades = [row.get("pursuit", {}) for row in self.recent[-3:]
+                                   if row.get("reason", "").startswith("evade ")]
+                seek_cover = (any(row.get("escape_took_damage") for row in previous_evades)
+                              or any(event.get("type") == "hurt" for event in self.world.get("events", {}).get("events", []))
+                              or sum(not row.get("escape_clear") and row.get("pursuer_gain") is not None
+                                     and row["pursuer_gain"] < 0.25 for row in previous_evades) >= 2)
                 linked = escape_route(current, self.terrain_blocks, enemies,
-                                      lambda a, args: self.terrain_allowed("evade", target["name"], a, args))
+                                      lambda a, args: self.terrain_allowed("evade", target["name"], a, args),
+                                      seek_cover=seek_cover)
                 if linked:
                     run = SkillStep("evade", target["name"], "control", linked)
                     if self.allowed(run):
@@ -636,7 +687,33 @@ class SkillLibrary:
                 for mob in rank_targets(self.world, [target], radius=24, limit=3)
                 if mob["kind"] == "entity"]
 
+    def cook_chicken(self):
+        if not self.counts.get("chicken") and not any(
+                row.get("reason") == "cook_food cooked_chicken" for row in self.recent):
+            return None
+        if furnace := self.nearby_station(FURNACE):
+            action = smelt("cooked_chicken", furnace["pos"], self.counts, self.recent,
+                           known_empty=tuple(furnace["pos"]) in self.empty_furnaces)
+            if action:
+                return SkillStep("cook_food", "cooked_chicken", action["action"], action["args"])
+        elif self.counts.get(FURNACE) and any(self.counts.get(fuel) for fuel in task_graph.FURNACE_FUELS):
+            return next((step for step in self.ensure_station(FURNACE) if step.skill == "prepare_station"), None)
+        return None
+
+    def approach_food(self, target, item):
+        pos = self.world["status"]["pos"]
+        dest = target["pos"]
+        choices = []
+        for landing, center, cost in self.dry_waypoints:
+            if dist(center, dest) < dist(pos, dest) - 1:
+                step = SkillStep("seek_food", item, "move_to", {**waypoint_walk(landing), "timeout": 3500})
+                if self.allowed(step):
+                    choices.append((dist(center, dest) + cost, step))
+        return min(choices, key=lambda candidate: candidate[0])[1] if choices else None
+
     def seek_food(self):
+        if cooking := self.cook_chicken():
+            return cooking
         if self.counts.get("wheat", 0) >= task_graph.RECIPES["bread"]["inputs"]["wheat"]:
             if plan := self.plan("bread"):
                 for step in self.options(plan):
@@ -645,6 +722,10 @@ class SkillLibrary:
         pos = self.world["status"].get("pos")
         plants = [*FOOD_CROPS, "melon"]
         footing = self.hazardous_footing
+        scan_args = [{"types": list(FOOD_ANIMALS), "radius": radius} for radius in (8, 24)]
+        scanned = [args for args in scan_args if any(
+            row.get("action") == "get_entities" and row.get("args") == args for row in self.recent)]
+        distant = []
         for target in rank_targets(self.world, ["item", *plants, *FOOD_ANIMALS], radius=24, limit=40):
             name, destination = target["name"], target["pos"]
             cell = tuple(map(floor, destination))
@@ -662,9 +743,12 @@ class SkillLibrary:
                     step = SkillStep("seek_food", item, "move_to",
                                      {"pos": destination, "range": 1, "arrive_within": RESOURCE_REACH})
             elif name in FOOD_ANIMALS:
-                if target["distance"] > 8 or target.get("type") != "animal":
+                if target.get("type") != "animal" or (name == "chicken" and self.counts.get("chicken")):
                     continue
                 item = FOOD_ANIMALS[name]
+                if target["distance"] > 8:
+                    distant.append((target, item))
+                    continue
                 step = (SkillStep("seek_food", item, "attack",
                                   {"entity_id": target["id"], "max_hits": 3, "timeout": 2500})
                         if target["distance"] <= 3 else
@@ -683,14 +767,22 @@ class SkillLibrary:
             if self.allowed(step) and not any(row.get("action") == step.action and row.get("args") == step.args
                                               and row.get("error") for row in self.recent[-4:]):
                 return step
+        if self.counts.get("chicken") and not any(
+                row.get("action") == "use_item" and row.get("args") == {"item": "chicken"} and row.get("error")
+                for row in self.recent[-4:]):
+            return SkillStep("recover_health", "chicken", "use_item", {"item": "chicken"})
+        if scan_args[-1] in scanned:
+            for target, item in distant:
+                if step := self.approach_food(target, item):
+                    return step
         for types, extra in ((list(FOOD_CROPS), {"mature": True}), (["melon"], {})):
             args = {"types": types, "radius": 24, "limit": 16, **extra}
             if (tuple(types), args["radius"]) not in self.surveys and not any(
                     row.get("action") == "find_blocks" and row.get("args") == args for row in self.recent):
                 return SkillStep("seek_food", "crops", "find_blocks", args)
-        args = {"types": list(FOOD_ANIMALS), "radius": 8}
-        if not any(row.get("action") == "get_entities" and row.get("args") == args for row in self.recent):
-            return SkillStep("seek_food", "animals", "get_entities", args)
+        for args in scan_args:
+            if args not in scanned:
+                return SkillStep("seek_food", "animals", "get_entities", args)
         return None
 
 

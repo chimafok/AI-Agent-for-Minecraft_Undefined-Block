@@ -55,6 +55,8 @@ RECIPES = {
                    "station": "furnace", "kind": "smelt"},
     "copper_ingot": {"inputs": {"raw_copper": 1, "coal": 1}, "output": 1,
                      "station": "furnace", "kind": "smelt"},
+    "cooked_chicken": {"inputs": {"chicken": 1, "coal": 1}, "output": 1,
+                       "station": "furnace", "kind": "smelt"},
     "furnace": {"inputs": {"cobblestone": 8}, "output": 1, "station": "crafting_table"},
     "chest": {"inputs": {"planks": 8}, "output": 1, "station": "crafting_table"},
     "torch": {"inputs": {"stick": 1, "coal": 1}, "output": 4, "station": None},
