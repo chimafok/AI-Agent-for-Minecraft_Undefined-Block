@@ -173,10 +173,11 @@ def gather_candidates(snapshot) -> list[Candidate]:
     return out
 
 
-def candidates(snapshot) -> list[Candidate]:
-    """All candidates, sorted by priority."""
+def candidates(snapshot, board=None) -> list[Candidate]:
+    """All candidates, sorted by priority (board supplies the scan cache)."""
     if snapshot is None:
         return []
+    setattr(snapshot, "board", board)
     items = []
     items.extend(supply_candidates(snapshot))
     items.extend(tool_candidates(snapshot))

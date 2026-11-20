@@ -118,7 +118,7 @@ class Engine:
             return None
 
         task = thinking.plan(snap, goal_item=self.goal_item)
-        candidates = resource.candidates(snap)
+        candidates = resource.candidates(snap, board=self.board)
         chosen = candidates[0] if candidates else None
         if chosen is None:
             work = self._work_step(snap, task)
