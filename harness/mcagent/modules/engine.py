@@ -51,6 +51,13 @@ class Engine:
         self.events_seq = 0
         self.model = None
         self.resources = state_mod.ResourceCache(api)
+        # Any of these change the bag, so the next decision must not trust the
+        # cached counts (a stale cache made the agent craft planks it already
+        # had 20 of).
+        self._inv_changing_actions = {"craft", "craft_manual", "dig", "place",
+                                      "smelt", "use_item", "equip", "drop",
+                                      "window/act", "attack", "interact"}
+        self._inv_dirty = True
         self._bunker_failures = 0
         self._bunker_disabled_until = 0.0
         if planner is not None:
@@ -164,7 +171,8 @@ class Engine:
         # action that consumes items.  This replaces the per-tick inventory
         # read that kept swinging between stale values.
         try:
-            snap.data["inventory"] = self.resources.get()
+            snap.data["inventory"] = self.resources.get(force=self._inv_dirty)
+            self._inv_dirty = False
             counts = snap.data["inventory"].get("counts") or {}
         except Exception:  # noqa: BLE001
             pass
@@ -329,6 +337,8 @@ class Engine:
                                  if error else None))
         finally:
             timer.cancel()
+            if action in self._inv_changing_actions:
+                self._inv_dirty = True
             self.lock.release(kind)
 
     def _watchdog(self, action: str) -> None:
