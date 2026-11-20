@@ -20,6 +20,13 @@ from .action_lock import ActionLock
 from .blackboard import Blackboard
 
 
+def liquify(value):
+    """Render a number without a trailing .0."""
+    if isinstance(value, float):
+        return f"{value:.1f}".rstrip("0").rstrip(".")
+    return "-" if value is None else str(value)
+
+
 class Engine:
     def __init__(self, api, planner=None, *, goal_item: str | None = None,
                  goal_count: int = 1, max_steps: int = 10000,
@@ -116,25 +123,30 @@ class Engine:
                     counts[key] = counts.get(key, 0) + int(item.get("count") or 0)
         key_items = {k: v for k, v in list(counts.items())[:8] if v}
         status_block = world.get("status") or {}
-        # Display in the old "B strategy / C action" style so a human can read
-        # the run: [S] world state, [B] what the planner decided, [C] what the
-        # executor actually did.
-        self._show("S", pos=status_block.get("pos"),
-                   hp=status_block.get("health"),
-                   food=status_block.get("food"),
-                   bag=key_items or None,
-                   threat=(f"{threat.level}({threat.score:.0f})"
-                           if threat.level != "none" else "none"),
-                   mobs=threat.count or None)
+        # Readable columns for a human watching the run:
+        #   [A] what the perception layer sees
+        #   [B] what the planner decided to do and why
+        #   [C] what the executor actually did
+        pos = status_block.get("pos")
+        if isinstance(pos, (list, tuple)) and len(pos) == 3:
+            pos_text = "(%d, %d, %d)" % tuple(int(v) for v in pos)
+        else:
+            pos_text = "?"
+        bag_text = "、".join(f"{k}x{v}" for k, v in (key_items or {}).items()) or "空"
+        threat_text = (f"{threat.level}（{threat.score:.0f} 分，{threat.count} 只怪）"
+                       if threat.level != "none" else "安全")
+        self._show("A", 观察=f"位置{pos_text} 血{liquify(status_block.get('health'))} "
+                            f"饥饿{liquify(status_block.get('food'))} "
+                            f"背包[{bag_text}] 威胁={threat_text}",
+                   原因=threat.reason or None)
         self.record({"type": "trace", "step": self.step, "threat": {
             "level": threat.level, "score": threat.score, "code": threat.code,
             "reason": threat.reason}})
 
         if threat.level == "high":
             action = self._combat_step(snap, threat)
-            self._show("B", tactic="fight/flee", action=action[0],
-                       why=threat.reason,
-                       args=action[1] if len(action) > 1 else None)
+            self._show("B", 计划=f"应对威胁：{action[0]}", 理由=threat.reason,
+                       参数=action[1] if len(action) > 1 else None)
             self._run_locked("combat", action)
             return None
 
@@ -155,14 +167,12 @@ class Engine:
         chosen = candidates[0] if candidates else None
         if chosen is None:
             work = self._work_step(snap, task)
-            self._show("B", tactic="mine/explore", action=work[0],
-                       why=task.reason or task.objective,
-                       args=work[1] if len(work) > 1 else None)
+            self._show("B", 计划=f"{work[0]}", 理由=task.reason or task.objective,
+                       参数=work[1] if len(work) > 1 else None)
             self._run_locked("action", work)
             return None
-        self._show("B", tactic="resource", action=chosen.action,
-                   why=chosen.reason or task.reason,
-                   prio=round(chosen.priority), args=chosen.args)
+        self._show("B", 计划=f"{chosen.action}", 理由=chosen.reason or task.reason,
+                   优先级=round(chosen.priority), 参数=chosen.args)
         self._run_locked("action", (chosen.action, chosen.args))
         return None
 
@@ -180,9 +190,15 @@ class Engine:
         if not self.pretty:
             return
         import json as _json
+        row = {"type": label, **fields}
+        # Mirror the human line into the trajectory log: the console window is
+        # not always visible, and the log is what gets analysed afterwards.
         try:
-            print(_json.dumps({"type": label, **fields}, ensure_ascii=False),
-                  flush=True)
+            self.record({"type": "console", **row})
+        except Exception:
+            pass
+        try:
+            print(_json.dumps(row, ensure_ascii=False), flush=True)
         except Exception:
             pass
 
@@ -219,9 +235,21 @@ class Engine:
     def _work_step(self, snap, task):
         """No candidate from the resource module: fall back to mining/digging."""
         home = (snap.data.get("status") or {}).get("pos")
+        counts = (snap.data.get("inventory") or {}).get("counts") or {}
         if isinstance(home, list) and home[1] > 16:
             under = [int(home[0]), int(home[1] - 1), int(home[2])]
-            return ("dig", {"pos": under, "collect": True})
+            try:
+                block = self.api.observe("get_block", {"pos": under}) or {}
+                name = str(block.get("name") or "")
+            except (MinecraftError, TransportError, ValueError):
+                name = ""
+            if not name or resource.can_mine(name, counts):
+                return ("dig", {"pos": under, "collect": True})
+            # Cannot dig the ground: the fallback used to issue that dig anyway
+            # and the loop lived on wrong_tool.  Gather wood for a pickaxe.
+            return ("find_blocks",
+                    {"types": list(resource.BLOCKS_FOR["log"]),
+                     "radius": 48, "limit": 8})
         return ("find_blocks", {"types": ["stone", "dirt"], "radius": 32,
                                 "limit": 8})
 
@@ -269,10 +297,11 @@ class Engine:
                          "status": outcome.get("status"),
                          "error": outcome.get("error")})
             error = outcome.get("error") or {}
-            self._show("C", action=action, args=args,
-                       result=outcome.get("status"),
-                       error=(f"{error.get('code')}: {error.get('message')}"
-                              if error else None))
+            result = outcome.get("status")
+            self._show("C", 执行=action, 参数=args,
+                       结果=("成功" if result == "success" else "失败"),
+                       失败原因=(f"{error.get('code')}: {error.get('message')}"
+                                 if error else None))
         finally:
             timer.cancel()
             self.lock.release(kind)
