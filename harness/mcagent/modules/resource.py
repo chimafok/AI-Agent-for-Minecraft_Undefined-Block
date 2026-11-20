@@ -313,21 +313,23 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
                 blocks = BLOCKS_FOR.get(material)
                 if not blocks:
                     continue
+                found_cached = False
                 if board is not None:
                     for block in board.drops()[:2]:
                         if str(block.get("name") or "") in blocks:
+                            found_cached = True
                             out.append(Candidate("dig",
                                                  {"pos": block["pos"],
                                                   "collect": True},
-                                                 87.0,
+                                                 90.0,
                                                  f"route: dig for {material}",
                                                  "route"))
+                # A cached hit means the material is already known: digging it
+                # must outrank another search, otherwise find_blocks (89) keeps
+                # winning and the agent never digs the block it just located.
                 empty = (board is not None
                          and board.failure("find_blocks", (0, 0, 0)) == "empty")
-                if not empty:
-                    # Collecting the material for a craft comes BEFORE more
-                    # mining: without the tool the mining cannot succeed anyway
-                    # (wrong_tool) and the loop would alternate forever.
+                if not found_cached and not empty:
                     out.append(Candidate("find_blocks",
                                          {"types": list(blocks),
                                           "radius": 48, "limit": 8},
