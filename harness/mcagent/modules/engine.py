@@ -379,8 +379,54 @@ class Engine:
             return ("find_blocks",
                     {"types": list(resource.BLOCKS_FOR["log"]),
                      "radius": 48, "limit": 8})
-        return ("find_blocks", {"types": ["stone", "dirt"], "radius": 32,
-                                "limit": 8})
+        return self._wander(snap)
+
+    # ---- wandering (old strategy.wander_decision) -------------------------
+
+    WANDER_STRIDE = 16
+
+    def _wander(self, snap):
+        """Nothing to do nearby: head out and load new terrain.
+
+        The old strategy had exactly this fallback; without it the loop sat in
+        place re-asking find_blocks until the empty backoff expired.  It walks
+        away from the origin so the trip grows instead of doubling back, and
+        after three failures it digs out instead of walking into a wall again.
+        """
+        home = (snap.data.get("status") or {}).get("pos")
+        if not isinstance(home, list) or len(home) != 3:
+            return ("find_blocks", {"types": ["stone", "dirt"], "radius": 32,
+                                    "limit": 8})
+        failures = 0
+        with self.board._lock:
+            failures = int(self.board.cache.get("wander_failures") or 0)
+        if failures >= 3:
+            # Every heading blocked: break out upward instead of resting.
+            under = [int(home[0]), int(home[1]) - 1, int(home[2])]
+            return ("dig", {"pos": under, "collect": True})
+        step = self.WANDER_STRIDE
+        ax = step if home[0] >= 0 else -step
+        az = step if home[2] >= 0 else -step
+        offsets = ((ax, az), (ax, 0), (0, az))
+        dx, dz = offsets[failures % len(offsets)]
+        target = [int(home[0]) + dx, int(home[1]), int(home[2]) + dz]
+        self.record({"type": "wander", "step": self.step, "target": target,
+                     "failures": failures})
+        self._show("B", 计划=f"探索 {dx:+d}/{dz:+d}", 理由="附近没有可用目标",
+                   参数={"target": target})
+        return ("move_to", {"pos": target, "range": 2})
+
+    def _note_wander_result(self, action: str, outcome) -> None:
+        """Count failed wanders so the fallback eventually digs out."""
+        if action != "move_to":
+            return
+        ok = outcome.get("status") == "success"
+        with self.board._lock:
+            failures = int(self.board.cache.get("wander_failures") or 0)
+            if ok:
+                self.board.cache["wander_failures"] = 0
+            else:
+                self.board.cache["wander_failures"] = failures + 1
 
     # ---- position hygiene ------------------------------------------------
 
@@ -516,6 +562,7 @@ class Engine:
                     # instead of querying the same spot forever.
                     self.board.remember_failure("find_blocks", (0, 0, 0), "empty")
                     self.board.remember_loop(action, "empty")
+            self._note_wander_result(action, outcome)
             if action == "dig":
                 # Either we broke it or it was not there any more; in both
                 # cases the cached coordinate is useless now and keeping it
