@@ -77,6 +77,8 @@ class ActionRunner:
             return self._smelt(args)
         if action == "descend":
             return self._descend(args)
+        if action == "craft_manual":
+            return self._craft_manual(args)
         if action == "attack" and isinstance(args.get("then"), dict):
             first = self._call("attack", {k: v for k, v in args.items()
                                           if k != "then"})
@@ -92,6 +94,83 @@ class ActionRunner:
         self.last_result = outcome.get("result")
         self.last_error = outcome.get("error")
         return outcome
+
+    # ---- composite: craft_manual ------------------------------------------
+
+    # Grid layouts in the 3x3 crafting table (slot = row*3 + col).  The server
+    # craft endpoint always picks the FIRST recipe among the wood variants
+    # (mineflayer recipesFor()[0]), which on this world is cherry, so crafting
+    # a table with acacia planks failed forever.  Placing the ingredients by
+    # hand through window/act sidesteps that entirely.
+    MANUAL_GRID = {
+        "crafting_table": {"planks": [0, 1, 3, 4]},
+        "stick": {"planks": [0, 3]},
+        "wooden_pickaxe": {"planks": [0, 1, 2], "stick": [4, 7]},
+        "stone_pickaxe": {"cobblestone": [0, 1, 2], "stick": [4, 7]},
+        "iron_pickaxe": {"iron_ingot": [0, 1, 2], "stick": [4, 7]},
+        "furnace": {"cobblestone": list(range(9))},
+    }
+    _PLANKS = ("oak_planks", "birch_planks", "spruce_planks", "jungle_planks",
+               "acacia_planks", "dark_oak_planks", "mangrove_planks",
+               "cherry_planks", "pale_oak_planks")
+
+    def _craft_manual(self, args: dict) -> dict:
+        """Craft inside a real crafting table by placing the grid by hand."""
+        item = str(args.get("item") or "")
+        layout = self.MANUAL_GRID.get(item)
+        if not layout:
+            return _failed("no_recipe", f"no manual grid for {item}")
+        try:
+            inv = self.api.observe("inventory", None) or {}
+        except (MinecraftError, TransportError, ValueError):
+            return _failed("observe_failed", "cannot read the inventory")
+        counts = inv.get("counts") or {}
+        if not counts:
+            counts = {}
+            for entry in inv.get("items") or []:
+                if isinstance(entry, dict) and entry.get("name"):
+                    key = str(entry["name"])
+                    counts[key] = counts.get(key, 0) + int(entry.get("count") or 0)
+
+        table = args.get("table_pos")
+        if not isinstance(table, list) or len(table) != 3:
+            try:
+                found = self.api.observe("find_blocks",
+                                         {"types": ["crafting_table"],
+                                          "radius": 24, "limit": 1}) or {}
+                blocks = found.get("blocks") or []
+            except (MinecraftError, TransportError, ValueError):
+                blocks = []
+            if not blocks or not blocks[0].get("pos"):
+                return _failed("need_crafting_table",
+                               "no crafting table within reach")
+            table = blocks[0]["pos"]
+
+        def concrete(material: str):
+            if material == "planks":
+                return next((n for n in self._PLANKS if counts.get(n, 0) > 0),
+                            None)
+            if counts.get(material, 0) > 0:
+                return material
+            return None
+
+        ops = [{"op": "take", "from": "output"}]
+        for material, slots in layout.items():
+            name = concrete(material)
+            if name is None or counts.get(name, 0) < len(slots):
+                return _failed("missing_ingredients",
+                               f"need {len(slots)} {material} for {item}")
+            for slot in slots:
+                ops.append({"op": "put", "item": name, "count": 1,
+                            "to": "grid", "slot": slot})
+        out = self._call("window/act", {"target": {"pos": table}, "ops": ops})
+        if out.get("status") != "success":
+            return out
+        result = out.get("result") or {}
+        return {"status": "success",
+                "result": {"crafted": item, "method": "manual",
+                           "done": result.get("done")},
+                "error": None}
 
     # ---- composite: descend -----------------------------------------------
 

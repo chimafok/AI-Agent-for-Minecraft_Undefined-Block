@@ -222,6 +222,9 @@ def affordable(counts: dict, item: str) -> bool:
 
 CRAFTABLE = ("crafting_table", "wooden_pickaxe", "stone_pickaxe",
              "iron_pickaxe", "furnace", "stick", "wooden_sword")
+MANUAL_GRID_NAMES = {"crafting_table": True, "stick": True,
+                     "wooden_pickaxe": True, "stone_pickaxe": True,
+                     "iron_pickaxe": True, "furnace": True}
 
 
 # Rough y of each ore layer; the agent walks down before searching.
@@ -260,6 +263,23 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
                                  89.0, "place the crafting table", "route"))
 
     if nxt in CRAFTABLE:
+        # A crafting table within reach means we can place the grid ourselves;
+        # that path is reliable, the server craft endpoint is not (it locks onto
+        # the first wood variant).
+        stations = board.stations() if board is not None else {}
+        table_pos = None
+        for entry in stations.get("crafting_table") or []:
+            if isinstance(entry, list) and len(entry) == 3:
+                table_pos = entry
+                break
+        if table_pos is not None:
+            layout = MANUAL_GRID_NAMES.get(nxt)
+            if layout is not None:
+                out.append(Candidate("craft_manual",
+                                     {"item": nxt, "table_pos": table_pos},
+                                     92.0, f"route: manual craft {nxt}",
+                                     "route"))
+                return out
         # Intermediate items first: planks, then sticks, then the craft itself.
         planks_need = PLANKS_NEED.get(nxt, 0)
         if planks_need and material_count(counts, "planks") < planks_need:

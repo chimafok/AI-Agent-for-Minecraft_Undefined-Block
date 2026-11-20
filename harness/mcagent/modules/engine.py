@@ -13,7 +13,7 @@ import time
 import traceback
 
 from ..api import MinecraftError, TransportError
-from . import (api_action, combat, failure, resource, safety,
+from . import (api_action, combat, failure, probe, resource, safety,
                status as state_mod, thinking)
 from .action_lock import ActionLock
 from .blackboard import Blackboard
@@ -93,12 +93,25 @@ class Engine:
                          "goal_item": self.goal_item})
             return "complete"
 
+        if self.step % 5 == 1:
+            try:
+                stations = probe.nearby_stations(self.api)
+                self.board.set_stations(stations)
+            except (MinecraftError, TransportError, ValueError):
+                pass
+
         threat = safety.evaluate(snap)
         counts = (world.get("inventory") or {}).get("counts") or {}
-        key_items = {k: counts[k] for k in
-                     ("wooden_pickaxe", "stone_pickaxe", "iron_pickaxe",
-                      "iron_ingot", "furnace", "crafting_table", "torch")
-                     if counts.get(k)}
+        # Show whatever actually matters right now; a fixed key list hid the
+        # logs and planks that the route was waiting for.
+        if not counts:
+            inventory = world.get("inventory") or {}
+            counts = {}
+            for item in inventory.get("items") or []:
+                if isinstance(item, dict) and item.get("name"):
+                    key = str(item["name"])
+                    counts[key] = counts.get(key, 0) + int(item.get("count") or 0)
+        key_items = {k: v for k, v in list(counts.items())[:8] if v}
         status_block = world.get("status") or {}
         self._show("状态", 位置=status_block.get("pos"),
                    血=status_block.get("health"),

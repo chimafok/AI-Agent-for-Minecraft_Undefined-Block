@@ -160,6 +160,15 @@ class Blackboard:
         with self._lock:
             return list(self.cache["known_drops"])
 
+    def set_stations(self, stations) -> None:
+        """Remember where the nearby crafting tables / furnaces / chests are."""
+        with self._lock:
+            self.cache["known_stations"] = dict(stations or {})
+
+    def stations(self) -> dict:
+        with self._lock:
+            return dict(self.cache["known_stations"])
+
     def remember_loop(self, action, error_code) -> None:
         with self._lock:
             history = self.cache["loop_history"]
