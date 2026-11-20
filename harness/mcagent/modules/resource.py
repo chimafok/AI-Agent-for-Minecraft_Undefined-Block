@@ -152,6 +152,12 @@ def tool_candidates(snapshot) -> list[Candidate]:
                                     "diamond_pickaxe")):
         out.append(Candidate("craft", {"item": "stone_pickaxe", "count": 1},
                              70.0, "stone pickaxe affordable", "tool"))
+    # An axe chops the wood buffer far cheaper than bare hands.
+    if (counts.get("cobblestone", 0) >= 3 and counts.get("stick", 0) >= 2
+            and not any(counts.get(t) for t in
+                        ("stone_axe", "iron_axe", "diamond_axe"))):
+        out.append(Candidate("craft", {"item": "stone_axe", "count": 1},
+                             66.0, "stone axe affordable", "tool"))
     return out
 
 
