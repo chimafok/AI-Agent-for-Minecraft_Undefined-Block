@@ -326,10 +326,13 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
                 empty = (board is not None
                          and board.failure("find_blocks", (0, 0, 0)) == "empty")
                 if not empty:
+                    # Collecting the material for a craft comes BEFORE more
+                    # mining: without the tool the mining cannot succeed anyway
+                    # (wrong_tool) and the loop would alternate forever.
                     out.append(Candidate("find_blocks",
                                          {"types": list(blocks),
                                           "radius": 48, "limit": 8},
-                                         84.0,
+                                         89.0,
                                          f"route: find {material}", "route"))
 
     if nxt in BLOCKS_FOR:
@@ -375,10 +378,12 @@ def cached_gather_candidates(snapshot) -> list[Candidate]:
     out = []
     # drops() is already ordered bottom-up; two candidates are enough because
     # each dig re-reads the cache and the list shrinks as hits are consumed.
-    for block in board.drops()[:2]:
+    for block in board.drops()[:3]:
         pos = block.get("pos")
         if not pos:
             continue
+        if board.failure("dig", pos):
+            continue          # this spot already refused a dig recently
         name = str(block.get("name") or "block")
         out.append(Candidate("dig", {"pos": pos, "collect": True},
                              75.0, f"dig remembered {name}", "gather"))

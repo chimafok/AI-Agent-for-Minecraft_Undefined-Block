@@ -14,6 +14,11 @@ import time
 from ..api import MinecraftError, TransportError
 
 
+RETARGET_CODES = {
+    # The dig was refused because the pickaxe tier is too low: do not repeat
+    # the same dig, switch to crafting/another target instead.
+    "wrong_tool", "nothing_to_dig", "not_diggable", "invalid_target",
+}
 RETRYABLE = {
     "busy", "timeout", "transport_error", "not_ready", "not_loaded",
     "interrupted", "temporarily_unavailable", "server_error",
@@ -47,6 +52,9 @@ class FailureHandler:
             return {"kind": "model", "reason": f"loop detected on {code}"}
         if code in FATAL_ENV:
             return {"kind": "relogin", "reason": code}
+        if code in RETARGET_CODES:
+            return {"kind": "retarget", "pause_s": 0,
+                    "reason": f"retarget after {code}"}
         if code in RETRYABLE:
             self.retries += 1
             if self.retries <= self.max_retries:
