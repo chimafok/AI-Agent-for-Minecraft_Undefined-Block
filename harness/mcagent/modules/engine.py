@@ -412,6 +412,7 @@ class Engine:
         if not isinstance(action_tuple, tuple) or len(action_tuple) != 2:
             return
         action, args = action_tuple
+        err = None
         if action in ("observe", "done"):
             return
         if not self.lock.acquire(kind, timeout=10.0):
@@ -487,6 +488,11 @@ class Engine:
                 if isinstance(cell, list) and len(cell) == 3:
                     try:
                         if action == "dig" and outcome.get("status") == "success":
+                            self.world.update(cell, "air", source="action")
+                        elif (action == "dig" and err in ("nothing_to_dig",
+                                                          "not_diggable")):
+                            # The cell is air: cache that, otherwise the model
+                            # keeps proposing a dig that can never work.
                             self.world.update(cell, "air", source="action")
                         elif action == "place" and outcome.get("status") == "success":
                             item = str((args or {}).get("item") or "block")

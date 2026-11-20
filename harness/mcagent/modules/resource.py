@@ -455,14 +455,20 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
                                      85.0, f"route: cached {hit['name']}",
                                      "route"))
         if board is not None:
+            model = getattr(snapshot, "world_model", None)
             for block in board.drops()[:2]:
                 name = str(block.get("name") or "")
-                if (name in wanted and block.get("pos")
+                if not (name in wanted and block.get("pos")
                         and can_mine(name, counts)
                         and not board.failure("dig", block["pos"])):
-                    out.append(Candidate("dig",
-                                         {"pos": block["pos"], "collect": True},
-                                         86.0, f"route: dig {name}", "route"))
+                    continue
+                if model is not None:
+                    known = model.get(block["pos"])
+                    if known in ("air", "cave_air", "void_air"):
+                        continue      # already dug out
+                out.append(Candidate("dig",
+                                     {"pos": block["pos"], "collect": True},
+                                     86.0, f"route: dig {name}", "route"))
         # Honour the empty-result backoff here too: with no exposed block the
         # route would otherwise re-issue the same find_blocks forever.  After
         # the backoff no candidate is left, so the engine digs down instead
@@ -497,6 +503,7 @@ def cached_gather_candidates(snapshot) -> list[Candidate]:
     # drops() is already ordered bottom-up; two candidates are enough because
     # each dig re-reads the cache and the list shrinks as hits are consumed.
     counts = (snapshot.data.get("inventory") or {}).get("counts") or {}
+    model = getattr(snapshot, "world_model", None)
     for block in board.drops()[:3]:
         pos = block.get("pos")
         if not pos:
@@ -507,6 +514,9 @@ def cached_gather_candidates(snapshot) -> list[Candidate]:
         if not can_mine(name, counts):
             # Wrong pickaxe tier: proposing this dig only produced wrong_tool
             # loops.  Let the route craft the tool first.
+            continue
+        if model is not None and model.get(pos) in ("air", "cave_air",
+                                                    "void_air"):
             continue
         out.append(Candidate("dig", {"pos": pos, "collect": True},
                              75.0, f"dig remembered {name}", "gather"))
