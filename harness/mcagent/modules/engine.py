@@ -155,6 +155,10 @@ class Engine:
             if decision:
                 action = decision.get("action")
                 model_args = decision.get("args") or {}
+                # "wait" is the model's way of saying "no idea": executing it
+                # just burns steps, so fall through to the normal planner.
+                if action == "wait":
+                    action = None
                 if action:
                     self.record({"type": "model_decision", "step": self.step,
                                  "action": action, "args": model_args})
@@ -444,7 +448,8 @@ class Engine:
                 err = (outcome.get("error") or {}).get("code")
                 if (outcome.get("status") == "success"
                         or err in ("nothing_to_dig", "out_of_reach",
-                                   "invalid_target", "not_diggable")):
+                                   "invalid_target", "not_diggable",
+                                   "not_loaded", "too_far")):
                     pos = (args or {}).get("pos")
                     self.board.forget_drop(pos)
                     if err:
