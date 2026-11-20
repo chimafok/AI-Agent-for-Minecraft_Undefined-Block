@@ -338,10 +338,20 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
     if nxt in ("wooden_pickaxe", "stone_pickaxe", "iron_pickaxe",
                "furnace", "stick", "wooden_sword"):
         if counts.get("crafting_table"):
-            # No explicit position: the server picks a free neighbouring cell
-            # itself, while a fixed spot kept failing with "occupied".
-            out.append(Candidate("place", {"item": "crafting_table"},
-                                 89.0, "place the crafting table", "route"))
+            # Do not litter the world with tables: if one is already within
+            # reach (cached block, known station or the model), just use it.
+            model = getattr(snapshot, "world_model", None)
+            near_table = None
+            if model is not None and isinstance(pos, list):
+                near_table = model.find(("crafting_table",), origin=pos,
+                                        max_dist=12)
+            stations = board.stations() if board is not None else {}
+            known = bool(stations.get("crafting_table")) or near_table is not None
+            if not known:
+                # No explicit position: the server picks a free neighbouring
+                # cell itself, while a fixed spot kept failing with "occupied".
+                out.append(Candidate("place", {"item": "crafting_table"},
+                                     89.0, "place the crafting table", "route"))
 
     if nxt in CRAFTABLE:
         # A crafting table within reach means we can place the grid ourselves;

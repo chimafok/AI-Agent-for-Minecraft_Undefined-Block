@@ -284,12 +284,34 @@ class ActionRunner:
                 return _failed("no_support", f"nothing under {pos}")
         return None
 
+    def _ensure_table_reach(self) -> None:
+        """Walk to a far crafting table before crafting on it."""
+        try:
+            found = self.api.observe("find_blocks",
+                                     {"types": ["crafting_table"],
+                                      "radius": 32, "limit": 1}) or {}
+            blocks = found.get("blocks") or []
+            if not blocks or not blocks[0].get("pos"):
+                return
+            pos = blocks[0]["pos"]
+            dist = blocks[0].get("dist")
+            if isinstance(dist, (int, float)) and dist > 4:
+                self._call("move_to", {"pos": pos, "range": 2})
+        except (MinecraftError, TransportError, ValueError):
+            return
+
     def _check_craft(self, args: dict) -> dict | None:
         item = str(args.get("item") or "")
         if not item:
             return _failed("bad_args", "craft needs an item")
         counts = self._live_counts()
         from . import resource
+        # 3x3 recipes need to stand at the table; walking there first avoids
+        # "no_window: table did not open" from 16 blocks away.
+        if item in ("wooden_pickaxe", "stone_pickaxe", "iron_pickaxe",
+                    "furnace", "stone_axe", "wooden_axe", "stone_sword"):
+            self._ensure_table_reach()
+            counts = self._live_counts()
         need = resource.RECIPES.get(item)
         if need and not resource.affordable(counts, item):
             return _failed("missing_ingredients",
