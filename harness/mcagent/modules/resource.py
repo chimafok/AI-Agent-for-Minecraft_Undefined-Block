@@ -155,6 +155,27 @@ def tool_candidates(snapshot) -> list[Candidate]:
     return out
 
 
+def cached_gather_candidates(snapshot) -> list[Candidate]:
+    """Turn a remembered find_blocks hit into a dig.
+
+    Without this the planner kept re-issuing find_blocks forever: the query
+    succeeded, but nothing consumed the returned coordinates, so the bot never
+    moved toward the wood it had just located.
+    """
+    board = getattr(snapshot, "board", None)
+    if board is None:
+        return []
+    out = []
+    for block in board.drops()[:3]:
+        pos = block.get("pos")
+        if not pos:
+            continue
+        name = str(block.get("name") or "block")
+        out.append(Candidate("dig", {"pos": pos, "collect": True},
+                             75.0, f"dig remembered {name}", "gather"))
+    return out
+
+
 def gather_candidates(snapshot) -> list[Candidate]:
     """Objective materials, wood first because it gates every tier."""
     counts = (snapshot.data.get("inventory") or {}).get("counts") or {}
