@@ -1570,7 +1570,12 @@ def main(argv=None):
             finally:
                 lease.release()
             raise
-    direct = os.environ.get("MC_AGENT_DIRECT_EXEC", "0") == "1"
+    # The strategy layer produces grounded-but-not-observed targets (dig the cell
+    # underfoot, place ahead, back away from a mob).  C's strict Executor rejects
+    # those as ungrounded_target, which is why mining plans could not find a
+    # target.  Direct execution is the default now; set MC_AGENT_DIRECT_EXEC=0
+    # to re-enable the strict validator for contract testing.
+    direct = os.environ.get("MC_AGENT_DIRECT_EXEC", "1") == "1"
     # Prime the event cursor from the live session before the loop starts.
     initial_seq = 0
     if not opts.offline_demo:

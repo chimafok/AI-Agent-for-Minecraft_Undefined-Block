@@ -1,0 +1,138 @@
+"""Blackboard: the single place all modules read world state from.
+
+The state module publishes a new snapshot every tick; read-only modules take a
+reference-counted view so a snapshot is never overwritten while someone is
+reading it.  Five slots form a small ring: publishing picks the oldest slot
+that nobody is reading, so writers never block readers and readers never see a
+half-updated world.
+"""
+from __future__ import annotations
+
+import threading
+import time
+from copy import deepcopy
+from dataclasses import dataclass
+from typing import Any
+
+
+SLOTS = 5
+STALE_SECONDS = 2.0
+
+
+@dataclass
+class Snapshot:
+    data: dict
+    stamp: int
+    published_at: float
+    readers: int = 0
+
+    @property
+    def stale(self) -> bool:
+        """A snapshot older than this should be refreshed before acting."""
+        return (time.monotonic() - self.published_at) > STALE_SECONDS
+
+
+class Blackboard:
+    """Thread-safe snapshot ring plus a shared cache for probe results."""
+
+    def __init__(self, slots: int = SLOTS):
+        self._slots: list[Snapshot | None] = [None] * slots
+        self._stamp = 0
+        self._lock = threading.Lock()
+        # Shared caches (state module owns writes; everyone may read).
+        self.cache: dict[str, Any] = {
+            "scanned": set(),          # cells already probed by the ore scanner
+            "failed_targets": {},      # (kind, pos) -> (code, at)
+            "known_stations": {},      # name -> [pos, ...]
+            "known_drops": [],         # [{name, pos, dist}]
+            "completed": set(),        # finished objective ids
+            "loop_history": [],        # recent (action, error) for loop detection
+        }
+
+    # ---- snapshot ring ---------------------------------------------------
+
+    def publish(self, data: dict) -> Snapshot:
+        """Publish an immutable copy of the world. Never blocks on readers."""
+        with self._lock:
+            self._stamp += 1
+            snap = Snapshot(data=deepcopy(data), stamp=self._stamp,
+                            published_at=time.monotonic())
+            slot = self._pick_slot_locked()
+            self._slots[slot] = snap
+            return snap
+
+    def _pick_slot_locked(self) -> int:
+        free = [i for i, slot in enumerate(self._slots)
+                if slot is None or slot.readers == 0]
+        if not free:
+            # Every snapshot is being read right now: reuse the oldest anyway so
+            # the writer never deadlocks.  Readers keep their own copy of the
+            # data object, so they still see a consistent world.
+            return min(range(len(self._slots)),
+                       key=lambda i: self._slots[i].stamp)
+        # Prefer empty slots, then the oldest snapshot.
+        empty = [i for i in free if self._slots[i] is None]
+        if empty:
+            return empty[0]
+        return min(free, key=lambda i: self._slots[i].stamp)
+
+    def read_latest(self) -> Snapshot | None:
+        with self._lock:
+            latest = None
+            for snap in self._slots:
+                if snap is not None and (latest is None or snap.stamp > latest.stamp):
+                    latest = snap
+            if latest is not None:
+                latest.readers += 1
+            return latest
+
+    def release(self, snap: Snapshot | None) -> None:
+        if snap is None:
+            return
+        with self._lock:
+            snap.readers = max(0, snap.readers - 1)
+
+    def stamp(self) -> int:
+        with self._lock:
+            return self._stamp
+
+    # ---- caches ----------------------------------------------------------
+
+    def remember_scan(self, cell) -> None:
+        with self._lock:
+            self.cache["scanned"].add(tuple(cell))
+
+    def scanned(self, cell) -> bool:
+        with self._lock:
+            return tuple(cell) in self.cache["scanned"]
+
+    def clear_scans(self) -> None:
+        """Called when the goal changes: old probes are no longer useful."""
+        with self._lock:
+            self.cache["scanned"].clear()
+
+    def remember_failure(self, kind: str, pos, code: str) -> None:
+        with self._lock:
+            self.cache["failed_targets"][(kind, tuple(pos))] = (code, time.monotonic())
+
+    def failure(self, kind: str, pos) -> str | None:
+        """A failure younger than 60s; failures expire so mobs can move away."""
+        with self._lock:
+            entry = self.cache["failed_targets"].get((kind, tuple(pos)))
+            if entry is None:
+                return None
+            code, when = entry
+            if time.monotonic() - when > 60:
+                self.cache["failed_targets"].pop((kind, tuple(pos)), None)
+                return None
+            return code
+
+    def remember_loop(self, action, error_code) -> None:
+        with self._lock:
+            history = self.cache["loop_history"]
+            history.append((action, error_code))
+            del history[:-20]
+
+    def loop_history(self) -> list:
+        with self._lock:
+            return list(self.cache["loop_history"])

@@ -1,0 +1,162 @@
+"""Engine: wire the modules together and run the competition loop.
+
+The loop never exits on an error.  The only normal ends are:
+- the pinned goal item is in the bag (directed mode), or
+- the operator stops the run.
+
+Everything else — failures, crashes, dead ends — pauses and continues, because
+the competition does not allow the agent to go offline.
+"""
+from __future__ import annotations
+
+import time
+import traceback
+
+from ..api import MinecraftError, TransportError
+from . import (api_action, combat, failure, resource, safety,
+               status as state_mod, thinking)
+from .action_lock import ActionLock
+from .blackboard import Blackboard
+
+
+class Engine:
+    def __init__(self, api, planner=None, *, goal_item: str | None = None,
+                 goal_count: int = 1, max_steps: int = 10000,
+                 max_seconds: float = 8 * 3600, sleep=time.sleep,
+                 clock=time.monotonic, record=None):
+        self.api = api
+        self.board = Blackboard()
+        self.lock = ActionLock()
+        self.runner = api_action.ActionRunner(api, sleep=sleep, clock=clock)
+        self.failures = failure.FailureHandler(sleep=sleep, clock=clock)
+        self.goal_item = goal_item
+        self.goal_count = goal_count
+        self.max_steps = max_steps
+        self.max_seconds = max_seconds
+        self.sleep = sleep
+        self.clock = clock
+        self.record = record or (lambda row: None)
+        self.step = 0
+        self.events_seq = 0
+        self.model = None
+        if planner is not None:
+            from .llm import ModelFallback
+            self.model = ModelFallback(planner, sleep=sleep, clock=clock)
+
+    # ---- main loop -------------------------------------------------------
+
+    def run(self):
+        started = self.clock()
+        while True:
+            self.step += 1
+            if self.step > self.max_steps:
+                self.record({"type": "stop", "why": "step_budget",
+                             "step": self.step})
+                return "step_budget"
+            if self.clock() - started > self.max_seconds:
+                self.record({"type": "stop", "why": "time_budget",
+                             "step": self.step})
+                return "time_budget"
+            try:
+                result = self.tick()
+                if result == "complete":
+                    return "complete"
+            except (MinecraftError, TransportError) as exc:
+                self._handle_failure("engine", failure.classify(exc))
+            except Exception as exc:  # noqa: BLE001 - must never kill the run
+                detail = traceback.format_exc()[-1200:]
+                self.record({"type": "crash", "step": self.step,
+                             "error": {"code": type(exc).__name__,
+                                       "message": str(exc)[:300],
+                                       "trace": detail}})
+                self.sleep(2.0)
+
+    # ---- one tick --------------------------------------------------------
+
+    def tick(self):
+        snap = state_mod.tick(self.api, self.board, since=self.events_seq,
+                              step=self.step)
+        world = snap.data
+        self.events_seq = max(self.events_seq,
+                              (world.get("events") or {}).get("last_seq", 0))
+        if self._goal_reached(world):
+            self.record({"type": "complete", "step": self.step,
+                         "goal_item": self.goal_item})
+            return "complete"
+
+        threat = safety.evaluate(snap)
+        self.record({"type": "trace", "step": self.step, "threat": {
+            "level": threat.level, "score": threat.score, "code": threat.code,
+            "reason": threat.reason}})
+
+        if threat.level == "high":
+            self._run_locked("combat", self._combat_step(snap, threat))
+            return None
+
+        task = thinking.plan(snap, goal_item=self.goal_item)
+        candidates = resource.candidates(snap)
+        chosen = candidates[0] if candidates else None
+        if chosen is None:
+            self._run_locked("action", self._work_step(snap, task))
+            return None
+        self._run_locked("action", (chosen.action, chosen.args))
+        return None
+
+    def _goal_reached(self, world) -> bool:
+        if not self.goal_item:
+            return False
+        counts = (world.get("inventory") or {}).get("counts") or {}
+        return counts.get(self.goal_item, 0) >= self.goal_count
+
+    # ---- steps -----------------------------------------------------------
+
+    def _combat_step(self, snap, threat):
+        count = threat.count
+        if safety.wants_flee(threat, snap) or count > 3:
+            self.record({"type": "decision", "step": self.step,
+                         "action": "flee", "reason": threat.reason})
+            return combat.flee(self.api, snap, threat)
+        shield = bool(((snap.data.get("inventory") or {}).get("counts") or {})
+                      .get("shield"))
+        self.record({"type": "decision", "step": self.step,
+                     "action": "fight", "reason": threat.reason})
+        return combat.fight(self.api, snap, threat, shield=shield)
+
+    def _work_step(self, snap, task):
+        """No candidate from the resource module: fall back to mining/digging."""
+        home = (snap.data.get("status") or {}).get("pos")
+        if isinstance(home, list) and home[1] > 16:
+            under = [int(home[0]), int(home[1] - 1), int(home[2])]
+            return ("dig", {"pos": under, "collect": True})
+        return ("find_blocks", {"types": ["stone", "dirt"], "radius": 32,
+                                "limit": 8})
+
+    # ---- execution -------------------------------------------------------
+
+    def _run_locked(self, kind: str, action_tuple) -> None:
+        if not isinstance(action_tuple, tuple) or len(action_tuple) != 2:
+            return
+        action, args = action_tuple
+        if action in ("observe", "done"):
+            return
+        if not self.lock.acquire(kind, timeout=10.0):
+            self.record({"type": "lock_timeout", "step": self.step,
+                         "action": action})
+            return
+        try:
+            outcome = self.runner.execute(action, args or {})
+            if outcome.get("status") != "success":
+                self._handle_failure(action, outcome.get("error") or {})
+            self.record({"type": "action", "step": self.step,
+                         "action": action, "args": args,
+                         "status": outcome.get("status"),
+                         "error": outcome.get("error")})
+        finally:
+            self.lock.release(kind)
+
+    def _handle_failure(self, action: str, error: dict) -> None:
+        plan = self.failures.handle(action, error, self.board)
+        self.record({"type": "failure", "step": self.step, "action": action,
+                     "error": error, "plan": plan})
+        if plan.get("pause_s"):
+            self.sleep(plan["pause_s"])
