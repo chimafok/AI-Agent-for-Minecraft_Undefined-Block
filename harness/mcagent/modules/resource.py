@@ -347,13 +347,15 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
         if board is not None:
             for block in board.drops()[:2]:
                 name = str(block.get("name") or "")
-                if name in wanted and block.get("pos"):
+                if (name in wanted and block.get("pos")
+                        and can_mine(name, counts)):
                     out.append(Candidate("dig",
                                          {"pos": block["pos"], "collect": True},
                                          86.0, f"route: dig {name}", "route"))
-        empty = (board is not None
-                 and board.failure("find_blocks", (0, 0, 0)) == "empty")
-        if not empty:
+        # The route knows exactly what it needs, so it ignores the generic
+        # "empty find_blocks" backoff (that backoff is for opportunistic
+        # gathering, not for the objective's own material).
+        if True:
             out.append(Candidate("find_blocks",
                                  {"types": list(BLOCKS_FOR[nxt]),
                                   "radius": 48, "limit": 8},
@@ -378,6 +380,7 @@ def cached_gather_candidates(snapshot) -> list[Candidate]:
     out = []
     # drops() is already ordered bottom-up; two candidates are enough because
     # each dig re-reads the cache and the list shrinks as hits are consumed.
+    counts = (snapshot.data.get("inventory") or {}).get("counts") or {}
     for block in board.drops()[:3]:
         pos = block.get("pos")
         if not pos:
@@ -385,6 +388,10 @@ def cached_gather_candidates(snapshot) -> list[Candidate]:
         if board.failure("dig", pos):
             continue          # this spot already refused a dig recently
         name = str(block.get("name") or "block")
+        if not can_mine(name, counts):
+            # Wrong pickaxe tier: proposing this dig only produced wrong_tool
+            # loops.  Let the route craft the tool first.
+            continue
         out.append(Candidate("dig", {"pos": pos, "collect": True},
                              75.0, f"dig remembered {name}", "gather"))
     return out

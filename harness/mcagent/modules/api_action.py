@@ -27,6 +27,27 @@ class ActionRunner:
 
     # ---- public ----------------------------------------------------------
 
+    def _live_counts(self) -> dict:
+        """Item counts straight from the server.
+
+        The API returns ``inventory.counts`` as null on this build, so every
+        caller that read counts alone saw an empty bag (this is what made the
+        agent think it had no pickaxe while carrying two).
+        """
+        try:
+            inv = self.api.observe("inventory", None) or {}
+        except (MinecraftError, TransportError, ValueError):
+            return {}
+        counts = inv.get("counts") or {}
+        if counts:
+            return dict(counts)
+        rebuilt = {}
+        for item in inv.get("items") or []:
+            if isinstance(item, dict) and item.get("name"):
+                key = str(item["name"])
+                rebuilt[key] = rebuilt.get(key, 0) + int(item.get("count") or 0)
+        return rebuilt
+
     def _tool_ok(self, args) -> dict | None:
         """Make sure the right pickaxe is in hand before a dig.
 
@@ -41,7 +62,7 @@ class ActionRunner:
             return None
         try:
             inv = self.api.observe("inventory") or {}
-            counts = inv.get("counts") or {}
+            counts = self._live_counts()
             block = self.api.observe("get_block", {"pos": pos})
         except Exception:
             return None
@@ -120,17 +141,9 @@ class ActionRunner:
         layout = self.MANUAL_GRID.get(item)
         if not layout:
             return _failed("no_recipe", f"no manual grid for {item}")
-        try:
-            inv = self.api.observe("inventory", None) or {}
-        except (MinecraftError, TransportError, ValueError):
-            return _failed("observe_failed", "cannot read the inventory")
-        counts = inv.get("counts") or {}
+        counts = self._live_counts()
         if not counts:
-            counts = {}
-            for entry in inv.get("items") or []:
-                if isinstance(entry, dict) and entry.get("name"):
-                    key = str(entry["name"])
-                    counts[key] = counts.get(key, 0) + int(entry.get("count") or 0)
+            return _failed("observe_failed", "cannot read the inventory")
 
         table = args.get("table_pos")
         if not isinstance(table, list) or len(table) != 3:
@@ -354,10 +367,7 @@ class ActionRunner:
             return {"name": "unknown"}
 
     def _cap_block(self) -> str | None:
-        try:
-            counts = (self.api.observe("inventory", None) or {}).get("counts") or {}
-        except (MinecraftError, TransportError, ValueError):
-            return None
+        counts = self._live_counts()
         for name in ("dirt", "cobblestone", "cobbled_deepslate", "stone",
                      "andesite", "gravel", "sand", "netherrack"):
             if counts.get(name, 0) > 0:
