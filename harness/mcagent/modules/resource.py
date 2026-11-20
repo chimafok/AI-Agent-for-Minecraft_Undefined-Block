@@ -255,11 +255,10 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
     # 2x2 can be crafted; place it first, from the bag.
     if nxt in ("wooden_pickaxe", "stone_pickaxe", "iron_pickaxe",
                "furnace", "stick", "wooden_sword"):
-        if counts.get("crafting_table") and isinstance(pos, list):
-            px, py, pz = (int(v) for v in pos)
-            out.append(Candidate("place",
-                                 {"item": "crafting_table",
-                                  "pos": [px + 1, py, pz]},
+        if counts.get("crafting_table"):
+            # No explicit position: the server picks a free neighbouring cell
+            # itself, while a fixed spot kept failing with "occupied".
+            out.append(Candidate("place", {"item": "crafting_table"},
                                  89.0, "place the crafting table", "route"))
 
     if nxt in CRAFTABLE:
