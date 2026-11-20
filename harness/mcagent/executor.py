@@ -13,10 +13,11 @@ from .api import (ACTIONS, OBSERVE, QUERY_POST, MinecraftError, TransportError,
 from .exploration import invalidate_target, rank_targets
 from .perception import normalize_inventory, parse_time, record_observation, utc_now
 from .recovery import sanitize
-from .skills.combat import attacker_ids, within_defense_reach
+from .skills.combat import attacker_ids, nearby_hostiles, within_defense_reach
 from .skills.crafting import prepare_craft
 from .skills.mining import MINED_MATERIALS, drop_item
-from .skills.navigation import ESCAPE_RUN_LENGTH, OPEN, dry_support, enemy_gap, escape_runs, local_control, scout_destinations
+from .skills.navigation import (ESCAPE_RUN_LENGTH, MAX_LOCAL_DROP, OPEN, dry_support, enemy_gap, escape_runs,
+                                local_control, scout_destinations, step_clearance)
 from .skills.swimming import in_water, swim_progress
 from .skills.survival import check_status, prepare_item_action
 from .task_graph import TOOL_FOR_BLOCK, has_tool
@@ -37,7 +38,7 @@ _ARGUMENTS = {
     "move_to": {"pos", "x", "y", "z", "range", "timeout", "entity_id", "arrive_within", "scout",
                 "land_on_block", "retreat", "escape_from"},
     "control": {"forward", "jump", "sprint", "yaw", "ms", "land_at", "shore_at", "swim_search",
-                "check_landing", "escape_from"},
+                "check_landing", "escape_from", "escape_route"},
     "place": {"item", "pos", "x", "y", "z", "timeout"},
     "equip": {"item", "slot"},
     "use_item": {"item"},
@@ -254,11 +255,7 @@ class ActionManager:
         for step in range(1, stride + 1):
             bx, bz = x + step * dx, z + step * dz
             floors.append((bx, sy - 1, bz))
-            clearance.extend(((bx, sy, bz), (bx, sy + 1, bz)))
-            if sy > y:
-                clearance.append((x, y + 2, z))
-            if sy < y:
-                clearance.append((bx, sy + 2, bz))
+            clearance.extend(step_clearance(origin, (bx, sy, bz)))
         missing = [cell for cell in dict.fromkeys(floors + clearance) if cell not in known]
         if parallel and len(missing) > 1:
             requests = [{"pos": list(cell)} for cell in missing]
@@ -274,7 +271,7 @@ class ActionManager:
         if any(block_at(cell).get("name") not in OPEN for cell in clearance):
             raise MinecraftError("path_not_found", "撤退方向沒有足夠的空間")
 
-    def _escape_landing(self, world, wanted, enemies):
+    def _escape_landing(self, world, wanted, enemies, *, linked=False):
         pos = world["status"]["pos"]
         origin = tuple(map(math.floor, pos))
         if in_water(world["status"]):
@@ -286,9 +283,10 @@ class ActionManager:
         for landing in dict.fromkeys((tuple(wanted), *alternatives)):
             dx, dy, dz = (target - start for target, start in zip(landing, origin))
             stride = abs(dx) + abs(dz)
-            if (dx and dz or abs(dy) > 1 or not 1 <= stride <= (1 if dy else ESCAPE_RUN_LENGTH)
+            gain = enemy_gap((landing[0] + 0.5, landing[1], landing[2] + 0.5), enemies) - enemy_gap(pos, enemies)
+            if (dx and dz or not -MAX_LOCAL_DROP <= dy <= 1 or not 1 <= stride <= (1 if dy else ESCAPE_RUN_LENGTH)
                     or (dy and world["status"].get("on_ground") is False)
-                    or enemy_gap((landing[0] + 0.5, landing[1], landing[2] + 0.5), enemies) <= enemy_gap(pos, enemies)):
+                    or gain < (-0.2 if linked and landing == tuple(wanted) else 0.01)):
                 continue
             try:
                 self._check_local_landing(world, origin, landing, stride, known=blocks, parallel=True)
@@ -302,31 +300,62 @@ class ActionManager:
             raise blocked
         raise MinecraftError("local_step_changed", "目前位置找不到可遠離敵怪的乾燥路段")
 
-    def _hold_escape(self, world, args, spec):
-        """Observe while a checked lane is traversed with forward and sprint held down."""
-        expires = self.clock() + args["ms"] / 1000
-        result = self.api.act("control", args)
-        if not isinstance(result, dict) or not result.get("held"):
-            return result
-        target = spec["pos"]
-        start = list(map(math.floor, spec["start_pos"]))
-        across = 2 if start[0] != target[0] else 0
-        # The server also releases the keys when this hold expires.
-        for _ in range(math.ceil(args["ms"] / 75)):
-            remaining = expires - self.clock()
-            if remaining <= 0:
-                break
-            self.sleep(min(0.075, remaining))
-            status = self._observe(world, "status")
-            pos = status.get("pos")
-            if (not status.get("held_controls") or status.get("alive") is not True
-                    or status.get("dimension") != spec["dimension"] or in_water(status) or not valid_position(pos)
-                    or math.floor(pos[across]) != target[across] or pos[1] < target[1] - 0.75
-                    or list(map(math.floor, pos)) == target):
-                if status.get("held_controls") and status.get("alive") is True and status.get("ready") is True:
-                    self.api.act("control", {"wait": False})
-                break
-        return result
+    def _hold_escape(self, world, args, spec, deadline):
+        """Keep steering along verified waypoints while the API holds forward."""
+        first_result = None
+        following = iter(spec.get("escape_route", ()))
+        holds = []
+        for _ in range(1 + len(spec.get("escape_route", ()))):
+            target = spec["pos"]
+            pos = world["status"]["pos"]
+            flat = math.floor(pos[1]) == target[1]
+            across = 2 if math.floor(pos[0]) != target[0] else 0
+            expires = self.clock() + args["ms"] / 1000
+            result = self.api.act("control", args)
+            if first_result is None:
+                first_result = result
+            if not isinstance(result, dict) or not result.get("held"):
+                return result
+            holds.append({"target": target, "ms": args["ms"]})
+            reached = False
+            for _ in range(math.ceil(args["ms"] / 75)):
+                remaining = expires - self.clock()
+                if remaining <= 0 or (deadline is not None and self.clock() >= deadline):
+                    break
+                self.sleep(min(0.075, remaining))
+                status = self._observe(world, "status")
+                pos = status.get("pos")
+                if (status.get("alive") is not True or status.get("ready") is not True
+                        or status.get("dimension") != spec["dimension"]
+                        or in_water(status) or not valid_position(pos)
+                        or math.floor(pos[across]) != target[across] or pos[1] < target[1] - 0.75):
+                    break
+                reached = list(map(math.floor, pos)) == target and (flat or status.get("on_ground") is not False)
+                if reached or not status.get("held_controls"):
+                    break
+            status = world["status"]
+            direction = next(following, None) if reached else None
+            if direction is not None and (deadline is None or self.clock() < deadline):
+                self._observe(world, "get_entities", {"radius": 10, "types": ["hostile"]})
+                enemies = [mob["pos"] for mob in nearby_hostiles(world)]
+                if enemies:
+                    try:
+                        landing = self._escape_landing(world, direction, enemies, linked=True)
+                    except MinecraftError as exc:
+                        if exc.code not in {"path_not_found", "local_step_changed", "not_loaded", "water_state_changed"}:
+                            raise
+                    else:
+                        if landing == direction:
+                            sprint = landing[1] == math.floor(pos[1]) and (status.get("food") or 0) > 6
+                            args = local_control(pos, landing, sprint=sprint)
+                            args.pop("land_at")
+                            args.update(wait=False, stop_on=["death"])
+                            spec["pos"] = landing
+                            continue
+            if status.get("held_controls") and status.get("alive") is True and status.get("ready") is True:
+                self.api.act("control", {"wait": False})
+            break
+        return {**first_result, "holds": holds}
 
     def _prepare(self, world, name, args):
         inventory = world["inventory"]
@@ -340,12 +369,21 @@ class ActionManager:
             args.pop("swim_search", None)
             check_landing = args.pop("check_landing", False)
             landing = args.pop("land_at", None)
+            following = args.pop("escape_route", [])
+            if (not isinstance(following, list) or len(following) > 4
+                    or not all(valid_position(point, block=True) for point in following)
+                    or following and not enemies):
+                raise ValueError("撤退路线需要附近的有效落腳座標")
+            following = [list(map(int, point)) for point in following]
             if landing is not None:
                 if not valid_position(landing, block=True) or not valid_position(status.get("pos")):
                     raise ValueError("局部跳跃需要有效的位置")
                 landing = list(map(int, landing))
                 if enemies:
-                    landing = self._escape_landing(world, landing, enemies)
+                    checked = self._escape_landing(world, landing, enemies, linked=bool(following))
+                    if checked != landing:
+                        following = []
+                    landing = checked
                 x, y, z = map(math.floor, status["pos"])
                 sx, sy, sz = landing
                 flat_escape = enemies is not None and sy == y
@@ -366,11 +404,11 @@ class ActionManager:
                 args.update(controls)
                 if enemies:
                     args["stop_on"] = ["death"]
-                if sprint and stride >= 2 and "held_controls" in status:
+                if (sprint and stride >= 2 or following) and "held_controls" in status:
                     args["wait"] = False
                 return {"kind": "position", "pos": landing, "horizontal": False,
                         "arrive_within": 0.9, "land_on_block": True, "escape_from": enemies,
-                        "dimension": status.get("dimension")}, target
+                        "dimension": status.get("dimension"), "escape_route": following}, target
             if enemies:
                 raise ValueError("撤退控制需要落腳座標")
             if not in_water(status) and (status.get("on_ground") is not False or status.get("in_vehicle")):
@@ -383,6 +421,14 @@ class ActionManager:
         retreat = args.pop("retreat", False) if name == "move_to" else False
         arrive_within = args.pop("arrive_within", None) if name == "move_to" else None
         land_on_block = args.pop("land_on_block", False) if name == "move_to" else False
+        if land_on_block and valid_position(args.get("pos"), block=True) and valid_position(world["status"].get("pos")):
+            origin = tuple(map(math.floor, world["status"]["pos"]))
+            landing = args["pos"]
+            if origin[1] - landing[1] > 1:
+                if (origin[1] - landing[1] > MAX_LOCAL_DROP or in_water(world["status"])
+                        or abs(origin[0] - landing[0]) + abs(origin[2] - landing[2]) != 1):
+                    raise MinecraftError("local_step_changed", "已不在預定下階位置")
+                self._check_local_landing(world, origin, landing, 1, known={}, parallel=True)
         if retreat:
             anchor = [args.get(axis) for axis in ("x", "y", "z")]
             current = world["status"].get("pos")
@@ -777,7 +823,7 @@ class ActionManager:
                 raise MinecraftError("time_budget", "前置检查后时间预算已耗尽")
             try:
                 if name == "control" and args.get("wait") is False:
-                    context["result"] = self._hold_escape(world, args, spec)
+                    context["result"] = self._hold_escape(world, args, spec, deadline)
                 elif name == "window/view":
                     context["result"] = self.api.observe(name, args)
                 else:

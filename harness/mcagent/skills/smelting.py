@@ -1,7 +1,7 @@
 """Choose one furnace operation from an observed window and the current bag."""
 import json
 
-from ..task_graph import RECIPES
+from ..task_graph import FURNACE_FUELS, RECIPES
 
 
 def _last_window(recent, pos):
@@ -48,13 +48,14 @@ def smelt(product, pos, counts, recent):
         needs_fuel = not fuel_slot and not burning
         if (input_slot and not matching_input) or (not matching_input and counts.get(raw, 0) < inputs[raw]):
             return None
-        if needs_fuel and counts.get("coal", 0) < inputs["coal"]:
+        fuel = next((name for name in FURNACE_FUELS if counts.get(name, 0) >= inputs["coal"]), None)
+        if needs_fuel and not fuel:
             return None
         ops = []
         if not matching_input:
             ops.append({"op": "put", "item": raw, "count": inputs[raw], "to": "input"})
         if needs_fuel:
-            ops.append({"op": "put", "item": "coal", "count": inputs["coal"], "to": "fuel"})
+            ops.append({"op": "put", "item": fuel, "count": inputs["coal"], "to": "fuel"})
         if not ops:
             return inspect
     return {"reason": f"operate the furnace for {product}", "action": "window/act",

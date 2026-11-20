@@ -469,6 +469,41 @@ class ExecutorTest(TestCase):
         self.assertEqual(api.actions[0]["ms"], 740)
         self.assertEqual(api.actions[1], {"wait": False})
 
+    def test_escape_turns_and_steps_down_without_releasing_between_segments(self):
+        class Turn(FakeAPI):
+            pos = [0.5, 64, 0.5]
+            held = False
+            route = {(1, 63, 0): "stone", (1, 62, -1): "stone"}
+
+            def observe(self, name, args=None):
+                if name == "get_block":
+                    pos = args["pos"]
+                    return {"pos": pos, "name": self.route.get(tuple(pos), "air")}
+                if name == "get_entities":
+                    return {"entities": [{"id": 9, "name": "zombie", "type": "hostile", "pos": [-2, 64, 0.5]}]}
+                result = super().observe(name, args)
+                if name == "status":
+                    result.update(pos=self.pos, food=20, on_ground=True,
+                                  held_controls={"keys": ["forward"]} if self.held else None)
+                return result
+
+            def act(self, name, args):
+                self.actions.append(args)
+                self.held = args.get("forward", False)
+                if not self.held:
+                    return {"released": True}
+                self.pos = [1.5, 64, 0.5] if len(self.actions) == 1 else [1.5, 63, -0.5]
+                return {"held": ["forward"], "release_in_ms": args["ms"]}
+
+        api, world, executor = self.make_executor(Turn())
+        step = decision("control", forward=True, land_at=[1, 64, 0], escape_from=[[-2, 64, 0.5]],
+                        escape_route=[[1, 63, -1]])
+        result = executor.execute(step, world)
+        self.assertEqual(result["status"], "success")
+        self.assertEqual([hold["target"] for hold in result["result"]["holds"]], [[1, 64, 0], [1, 63, -1]])
+        self.assertEqual(result["verification"]["actual_pos"], [1.5, 63, -0.5])
+        self.assertEqual([args.get("forward", False) for args in api.actions], [True, True, False])
+
     def test_entity_pickup_target_is_refreshed_by_id(self):
         class DropAPI(FakeAPI):
             entity_pos = [2, 64, 0]

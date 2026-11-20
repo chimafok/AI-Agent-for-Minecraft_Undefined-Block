@@ -23,6 +23,7 @@ WOOD_PREFIXES = (
 )
 DEFAULT_WOOD = "oak"
 CRAFTING_TABLE_REACH = 5
+FURNACE_FUELS = ("coal", "charcoal", *(prefix + "_planks" for prefix in WOOD_PREFIXES))
 
 # abstract product -> {"inputs": {abstract: count}, "output": count,
 #                      "station": None | "crafting_table" | "furnace"}
@@ -225,9 +226,8 @@ def craft_batches(item, need):
     return math.ceil(need / recipe["output"])
 
 
-PICKAXE_TIERS = ("wooden_pickaxe", "stone_pickaxe", "iron_pickaxe",
-                 "golden_pickaxe", "diamond_pickaxe", "netherite_pickaxe")
-PICKAXES = PICKAXE_TIERS
+PICKAXE_TIERS = {"wooden_pickaxe": 0, "golden_pickaxe": 0, "stone_pickaxe": 1,
+                 "iron_pickaxe": 2, "diamond_pickaxe": 3, "netherite_pickaxe": 4}
 
 
 def has_tool(counts, tool):
@@ -239,10 +239,9 @@ def has_tool(counts, tool):
     if not tool:
         return True
     if tool in PICKAXE_TIERS:
-        required = PICKAXE_TIERS.index(tool)
-        owned = [PICKAXE_TIERS.index(p) for p in PICKAXE_TIERS
-                 if int(counts.get(p, 0) or 0) > 0]
-        return bool(owned) and max(owned) >= required
+        required = PICKAXE_TIERS[tool]
+        return any(rank >= required and int(counts.get(pickaxe, 0) or 0) > 0
+                   for pickaxe, rank in PICKAXE_TIERS.items())
     return int(counts.get(tool, 0) or 0) > 0
 
 
@@ -322,7 +321,16 @@ def plan_materials(goal, need=1, counts=None, wood=None, stations_placed=None):
         batches = math.ceil(want / recipe["output"])
         produced = batches * recipe["output"]
         for ingredient, per_batch in recipe["inputs"].items():
-            solve(ingredient, per_batch * batches, stack + (item,))
+            needed = per_batch * batches
+            # The furnace can use fuel already in the bag. Otherwise gather coal.
+            if recipe.get("kind") == "smelt" and ingredient == "coal":
+                for fuel in FURNACE_FUELS:
+                    used = min(needed, count_of(remaining, fuel))
+                    _consume(remaining, fuel, used)
+                    needed -= used
+                    if not needed:
+                        break
+            solve(ingredient, needed, stack + (item,))
         craft_name = concrete_name(item, wood)
         if not any(c["item"] == craft_name for c in crafts):
             crafts.append({"item": craft_name, "count": produced,

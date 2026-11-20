@@ -8,6 +8,7 @@ from mcagent.api import MinecraftError
 from mcagent.runner import FakeAPI, Runner
 from mcagent.curriculum import CurriculumPlanner
 from mcagent.simulation import GOALS, StorySimulation
+from mcagent.task_graph import has_tool, plan_materials
 
 
 class AdvancementChainTest(TestCase):
@@ -38,11 +39,22 @@ class AdvancementChainTest(TestCase):
         self.assertEqual(api.iron_observations, 2)
         self.assertEqual(api.window_batches, [
             [{"op": "put", "item": "raw_iron", "count": 1, "to": "input"},
-             {"op": "put", "item": "coal", "count": 1, "to": "fuel"}],
+             {"op": "put", "item": "oak_planks", "count": 1, "to": "fuel"}],
             [{"op": "take", "from": "output", "item": "iron_ingot", "count": 1}],
         ])
         self.assertTrue(all(row["execution"]["verification"]["verified"] for row in traces
                             if row["decision"]["action"] in {"dig", "craft", "window/act"}))
+
+    def test_furnace_gathers_coal_only_if_existing_fuel_is_insufficient(self):
+        supplies = {"raw_iron": 2, "charcoal": 1, "birch_planks": 1, "stone_pickaxe": 1}
+        self.assertEqual(plan_materials("iron_ingot", 2, supplies, stations_placed={"furnace"})["gather"], {})
+        del supplies["charcoal"]
+        self.assertEqual(plan_materials("iron_ingot", 2, supplies, stations_placed={"furnace"})["gather"], {"coal": 1})
+
+    def test_gold_pickaxe_has_wooden_harvest_level(self):
+        inventory = {"golden_pickaxe": 1}
+        self.assertTrue(has_tool(inventory, "wooden_pickaxe"))
+        self.assertFalse(has_tool(inventory, "stone_pickaxe"))
 
     def test_noop_walk_is_rejected_and_unreachable_trees_stay_blocked(self):
         class UnreachableTrees(FakeAPI):

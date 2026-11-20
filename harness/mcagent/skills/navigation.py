@@ -11,6 +11,7 @@ from .survival import SOLID_FLOORS
 
 MAX_DESCENT = 16
 MAX_ORE_DESCENT = 36
+MAX_LOCAL_DROP = 3
 LOCAL_ROUTE_LENGTH = 5
 ESCAPE_RUN_LENGTH = 4
 OPEN = {"air", "cave_air"}
@@ -76,6 +77,16 @@ def dry_support(block):
             and (block.get("properties") or {}).get("waterlogged") not in (True, "true"))
 
 
+def step_clearance(origin, landing):
+    x, y, z = landing
+    if y < origin[1]:
+        return [(x, height, z) for height in range(origin[1] + 1, y - 1, -1)]
+    cells = [(x, y, z), (x, y + 1, z)]
+    if y > origin[1]:
+        cells.append((origin[0], y + 1, origin[2]))
+    return cells
+
+
 def enemy_gap(pos, enemies):
     return min(dist(pos, enemy) for enemy in enemies)
 
@@ -105,6 +116,57 @@ def escape_runs(pos, blocks, enemies):
     return [args for _, args in sorted(options, key=lambda option: option[0], reverse=True)]
 
 
+def escape_route(pos, blocks, enemies, allowed):
+    """Find a dry route away from threats, with turns and changes in height."""
+    origin = tuple(map(floor, pos))
+    initial_gap = enemy_gap(pos, enemies)
+    order = count()
+    frontier = [(0, next(order), origin, ())]
+    visited = set()
+    best = None
+    while frontier:
+        cost, _, cell, path = heappop(frontier)
+        if cell in visited:
+            continue
+        visited.add(cell)
+        gap = enemy_gap((cell[0] + 0.5, cell[1], cell[2] + 0.5), enemies)
+        if path and gap >= initial_gap + 0.25:
+            score = gap - 0.15 * cost
+            if best is None or score > best[0]:
+                best = score, path
+        if len(path) == LOCAL_ROUTE_LENGTH:
+            continue
+        for landing, _, weight in _neighbors(cell, blocks, {}, (), clear=False):
+            gap = enemy_gap((landing[0] + 0.5, landing[1], landing[2] + 0.5), enemies)
+            args = {"land_at": list(landing)}
+            if (landing in visited or gap < max(1, initial_gap - 0.2)
+                    or (not path and not allowed("control", args))):
+                continue
+            heappush(frontier, (cost + weight, next(order), landing, (*path, landing)))
+    if best is None:
+        return None
+    waypoints = []
+    start = previous = origin
+    for cell in best[1]:
+        dx, dy, dz = (a - b for a, b in zip(cell, previous))
+        run_x, run_z = previous[0] - start[0], previous[2] - start[2]
+        can_extend = (waypoints and dy == 0 and cell[1] == start[1]
+                      and dx * run_x + dz * run_z == abs(run_x) + abs(run_z)
+                      and dist(start, cell) <= ESCAPE_RUN_LENGTH)
+        if can_extend:
+            waypoints[-1] = cell
+        else:
+            waypoints.append(cell)
+            start = previous
+        previous = cell
+    landing, *following = waypoints
+    args = local_control(pos, landing, sprint=landing[1] == origin[1])
+    args["escape_from"] = enemies
+    if following:
+        args["escape_route"] = [list(cell) for cell in following]
+    return args
+
+
 def _terrain_step(landing, clearance, blocks, counts, allowed, *, clear, reserved=(), repair=False,
                   jump_from=None, prefer_control=False):
     x, y, z = landing
@@ -117,7 +179,7 @@ def _terrain_step(landing, clearance, blocks, counts, allowed, *, clear, reserve
                 or not has_tool(counts, TOOL_FOR_BLOCK.get(block["name"]))):
             return None
     moves = [("move_to", local_walk(landing))]
-    if jump_from is not None:
+    if jump_from is not None and landing[1] >= jump_from[1] - 1:
         origin = [jump_from[0] + 0.5, jump_from[1], jump_from[2] + 0.5]
         control = ("control", local_control(origin, landing))
         moves.insert(0 if prefer_control or y == jump_from[1] else 1, control)
@@ -178,43 +240,77 @@ def mining_floor(target, blocks, counts, expected, allowed):
     return None
 
 
-def descent_step(feet, goal, blocks, counts, allowed, *, reserved=(), max_depth=MAX_DESCENT):
-    """Inspect, open or descend one adjacent step toward a block or an entity."""
+def descent_step(feet, goal, blocks, counts, allowed, *, reserved=(), max_depth=MAX_DESCENT, repair=False):
+    """Find a way around a ledge or confirm a lower landing before opening it."""
     if not can_descend(feet, goal, max_depth=max_depth):
         return None
+    def closer_below(cell):
+        return cell[1] < feet[1] and dist(cell, goal) < dist(feet, goal)
+
+    if action := _short_route(feet, blocks, counts, allowed, closer_below, reserved):
+        return action
     x, y, z = feet
     gx, _, gz = goal
     sides = sorted(SIDES, key=lambda side: dist((x + side[0], z + side[1]), (gx, gz)))
+    # Probe one column at a time. Air under the first step can still have a
+    # lower floor, as in Mineflayer Pathfinder's getLandingBlock.
     for dx, dz in sides:
         sx, sz = x + dx, z + dz
-        clearance = [(sx, height, sz) for height in (y + 1, y, y - 1)]
-        action = _terrain_step((sx, y - 1, sz), clearance, blocks, counts, allowed, clear=True, reserved=reserved,
-                               jump_from=feet)
-        if action:
-            return action
+        for drop in range(1, MAX_LOCAL_DROP + 1):
+            landing = (sx, y - drop, sz)
+            support = blocks.get((sx, y - drop - 1, sz), {})
+            clearance = step_clearance(feet, landing)
+            if _clearance_cost(clearance, blocks, counts, reserved) is None:
+                break
+            if support.get("name") not in OPEN:
+                action = _terrain_step(landing, clearance, blocks, counts, allowed, clear=True, reserved=reserved,
+                                       jump_from=feet)
+                if action:
+                    return action
+                break
+    if repair:
+        for dx, dz in sides:
+            landing = (x + dx, y - 1, z + dz)
+            action = _terrain_step(landing, step_clearance(feet, landing), blocks, counts, allowed,
+                                   clear=True, reserved=reserved, repair=True, jump_from=feet)
+            if action:
+                return action
     return None
 
 
-def _walk_cost(landing, blocks, counts, reserved):
-    x, y, z = landing
-    support = blocks.get((x, y - 1, z))
-    if support is not None and not dry_support(support):
-        return None
-    cost = 1 + (3 if support is None else 0)
-    for cell in (landing, (x, y + 1, z)):
+def _clearance_cost(clearance, blocks, counts, reserved, *, clear=True):
+    cost = 0
+    for cell in clearance:
         block = blocks.get(cell)
         if block is None:
             cost += 1
         elif block["name"] not in OPEN:
-            if (cell in reserved or block["name"] not in TERRAIN or "dig" not in block
+            if (not clear or cell in reserved or block["name"] not in TERRAIN or "dig" not in block
                     or not has_tool(counts, TOOL_FOR_BLOCK.get(block["name"]))):
                 return None
             cost += 3
     return cost
 
 
+def _neighbors(cell, blocks, counts, reserved, *, clear=True):
+    x, y, z = cell
+    for dx, dz in SIDES:
+        sx, sz = x + dx, z + dz
+        for dy in (0, 1, -1, -2, -3):
+            landing = (sx, y + dy, sz)
+            if dy < -1 and any(blocks.get((sx, height, sz), {}).get("name") not in OPEN
+                               for height in range(y + dy, y - 1)):
+                continue
+            if not dry_support(blocks.get((sx, y + dy - 1, sz), {})):
+                continue
+            clearance = step_clearance(cell, landing)
+            cost = _clearance_cost(clearance, blocks, counts, reserved, clear=clear)
+            if cost is not None:
+                yield landing, clearance, 1 + cost + abs(dy) * 0.4
+
+
 def _short_route(feet, blocks, counts, allowed, reaches, reserved):
-    """Choose a short level route, executing only its next verified step."""
+    """Compare short three-dimensional routes by movement, probes and digging."""
     order = count()
     frontier = [(0, 0, next(order), feet, None)]
     visited = set()
@@ -227,17 +323,12 @@ def _short_route(feet, blocks, counts, allowed, reaches, reserved):
             return first
         if length == LOCAL_ROUTE_LENGTH:
             continue
-        x, y, z = cell
-        for dx, dz in SIDES:
-            landing = (x + dx, y, z + dz)
+        for landing, clearance, weight in _neighbors(cell, blocks, counts, reserved):
             if landing == feet or (landing, length + 1) in visited:
                 continue
-            weight = _walk_cost(landing, blocks, counts, reserved)
-            if weight is None:
-                continue
-            action = first or _terrain_step(landing, [landing, (landing[0], y + 1, landing[2])],
-                                            blocks, counts, allowed, clear=True, reserved=reserved,
-                                            jump_from=feet, prefer_control=True)
+            action = first or _terrain_step(landing, clearance, blocks, counts, allowed, clear=True,
+                                            reserved=reserved, jump_from=feet,
+                                            prefer_control=landing[1] == feet[1])
             if action:
                 heappush(frontier, (cost + weight, length + 1, next(order), landing, action))
     return None
@@ -279,22 +370,21 @@ def pickup_step(feet, goal, blocks, counts, allowed, *, reserved=()):
         if action := _terrain_step(dest, clearance, blocks, counts, allowed, clear=True, reserved=reserved,
                                    jump_from=feet, prefer_control=True):
             return action
-    if 0 == dest[1] - feet[1] and dist(dest, feet) <= LOCAL_ROUTE_LENGTH:
+    if dist(dest, feet) <= LOCAL_ROUTE_LENGTH:
         def reaches(cell):
-            return dist((cell[0] + 0.5, cell[2] + 0.5), (goal[0], goal[2])) <= 0.8
+            return cell[1] == dest[1] and dist((cell[0] + 0.5, cell[2] + 0.5), (goal[0], goal[2])) <= 0.8
 
         if not reaches(feet):
             action = _short_route(feet, blocks, counts, allowed, reaches, reserved)
             if action:
                 return action
-    return descent_step(feet, goal, blocks, counts, allowed, reserved=reserved)
+    return descent_step(feet, goal, blocks, counts, allowed, reserved=reserved, repair=True)
 
 
 def return_step(feet, landing, blocks, counts, allowed):
-    """Recheck the landing and jumping clearance before returning up a known step."""
-    x, y, z = landing
-    clearance = [(x, y, z), (x, y + 1, z), (feet[0], feet[1] + 2, feet[2])]
-    return _terrain_step(landing, clearance, blocks, counts, allowed, clear=False, repair=True, jump_from=feet)
+    """Recheck a known adjacent step before returning to a fork."""
+    return _terrain_step(landing, step_clearance(feet, landing), blocks, counts, allowed,
+                         clear=False, repair=True, jump_from=feet)
 
 
 def local_exits(feet, blocks, counts, allowed, reserved, *, away=None):
@@ -329,10 +419,22 @@ def walk_edge(decision, execution, status):
     if not proof.get("verified") or not valid_position(start) or not valid_position(end):
         return None
     source, target = tuple(map(floor, start)), tuple(map(floor, end))
-    if abs(source[1] - target[1]) != 1 or abs(source[0] - target[0]) + abs(source[2] - target[2]) != 1:
+    if abs(source[1] - target[1]) > 1 or abs(source[0] - target[0]) + abs(source[2] - target[2]) != 1:
         return None
     key = (status.get("username"), proof.get("dimension", status.get("dimension")))
     return key, source, target
+
+
+def remember_access_step(parents, source, target):
+    if source[1] < target[1] or target in parents:
+        return False
+    ancestor = source
+    while ancestor in parents and ancestor != target:
+        ancestor = parents[ancestor]
+    if ancestor == target:
+        return False
+    parents[target] = source
+    return True
 
 
 def load_access_parents(path):
@@ -352,6 +454,5 @@ def load_access_parents(path):
             edge = walk_edge(decision, row["execution"], status)
             if edge:
                 key, source, target = edge
-                if source[1] == target[1] + 1:
-                    parents.setdefault(key, {})[target] = source
+                remember_access_step(parents.setdefault(key, {}), source, target)
     return parents

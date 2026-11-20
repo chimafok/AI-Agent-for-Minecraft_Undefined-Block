@@ -9,6 +9,7 @@ import sqlite3
 import sys
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime, timezone
 from math import dist, floor
@@ -31,7 +32,7 @@ from .skills.combat import nearby_hostiles, nearby_threat
 from .skills.crafting import LOGS
 from .skills.memory import SkillMemory
 from .skills.mining import MINED_MATERIALS, drop_item, failed_ore_route, ore_route
-from .skills.navigation import ACCESS_SKILLS, chunk_at, load_access_parents, local_walk, walk_edge
+from .skills.navigation import ACCESS_SKILLS, chunk_at, load_access_parents, local_walk, remember_access_step, walk_edge
 from .skills.swimming import SwimRoute, in_water, on_dry_ground, water_cell
 from .skills.workstations import failed_crafting_table
 from .simulation import FakeAPI, StorySimulation
@@ -448,7 +449,7 @@ class Runner:
         exhausted = [attempt[1:] for attempt in self._exhausted_targets if attempt[0] == dimension]
         local_failures = self._failed_skill_routes.get(self._route_origin(status), ())
         if local_failures:
-            snapshot["navigation_failures"] = len(local_failures)
+            snapshot["navigation_failures"] = len({target for _, target, _ in local_failures})
             exhausted.extend(local_failures)
         if exhausted:
             snapshot["exhausted_targets"] = exhausted
@@ -508,22 +509,21 @@ class Runner:
     def _top_up_sparse_blocks(self, world, *, combat=False):
         if not self.block_types:
             return
-        missing = {block.get("name") for block in world.get("blocks") or []}
-        for types in (() if combat else self.SPARSE_FAMILIES.values()):
-            if any(name in missing for name in types):
-                continue
-            args = {"types": list(types), "radius": OBSERVE_RADIUS, "limit": 8}
+        visible = {block.get("name") for block in world.get("blocks") or []}
+        queries = [{"types": list(types), "radius": OBSERVE_RADIUS, "limit": 8}
+                   for types in self.SPARSE_FAMILIES.values() if not combat and visible.isdisjoint(types)]
+        queries.append({"types": list(WATER_BLOCKS), "radius": 12, "limit": 32})
+
+        def find(args):
             try:
-                found = self.api.observe("find_blocks", args)
-                record_observation(world, "find_blocks", found, args=args)
+                return self.api.observe("find_blocks", args), datetime.now(timezone.utc)
             except (MinecraftError, TransportError, ValueError):
-                continue
-        args = {"types": list(WATER_BLOCKS), "radius": 12, "limit": 32}
-        try:
-            found = self.api.observe("find_blocks", args)
-            record_observation(world, "find_blocks", found, args=args)
-        except (MinecraftError, TransportError, ValueError):
-            pass
+                return None, None
+
+        with ThreadPoolExecutor(max_workers=len(queries)) as workers:
+            for args, (result, observed_at) in zip(queries, workers.map(find, queries)):
+                if isinstance(result, dict):
+                    record_observation(world, "find_blocks", result, args=args, observed_at=observed_at)
 
     def _grounded(self, name, args):
         if name not in {"dig", "get_block", "interact", "window/view", "window/act"}:
@@ -854,15 +854,32 @@ class Runner:
             self._route_visits.clear()
             self._route_cell = self._cycle_cell = None
         if skill in ACCESS_SKILLS or skill == "backtrack":
+            proof = execution.get("verification", {})
+            progressed = proof.get("verified") and proof.get("kind") in {"block_cleared", "block_placed"}
             edge = walk_edge(decision, execution, self.world["status"])
             if edge:
                 key, source, target = edge
                 parents = self._access_parents.setdefault(key, {})
-                if skill in ACCESS_SKILLS and source[1] == target[1] + 1:
-                    parents[target] = source
+                if skill in ACCESS_SKILLS:
+                    progressed = remember_access_step(parents, source, target)
                 elif skill == "backtrack" and parents.get(source) == target:
                     down = {"action": "move_to", "args": local_walk(source)}
-                    self._failed_skill_routes.setdefault((key[1], target), set()).add(spatial_attempt(down))
+                    route = self._failed_skill_routes.setdefault((key[1], target), set())
+                    route.update((spatial_attempt(down), ("control", source, None)))
+            if skill == "open_ore_access" and self._gathering and self._gathering["phase"] == "ore":
+                ore = self._gathering["pos"]
+                start, end = proof.get("start_pos"), proof.get("actual_pos")
+                if proof.get("verified") and valid_position(start) and valid_position(end):
+                    previous = self._gathering.get("best_distance", dist(start, ore))
+                    distance = dist(end, ore)
+                    if distance < previous - 0.5:
+                        self._gathering["best_distance"] = distance
+                        progressed = True
+            if progressed:
+                self._route_visits.clear()
+                self._cycle_cell = None
+                if self._gathering:
+                    self._gathering.update(attempts=0, expires=self.clock() + 90)
         learn = getattr(self.planner, "record_effect", None)
         if learn is not None:
             try:

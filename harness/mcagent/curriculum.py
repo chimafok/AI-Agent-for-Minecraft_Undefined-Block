@@ -14,7 +14,7 @@ from .skills.combat import DEFENSE_REACH, defense_attack, has_weapon, nearby_hos
 from .skills.memory import SkillMemory
 from .skills.mining import MINED_MATERIALS, ORE_APPROACH_TIMEOUT_MS, ORE_MATERIALS, drop_item, failed_ore_route, in_blocked_vein
 from .skills.navigation import (MAX_DESCENT, MAX_ORE_DESCENT, WALK_SUPPORT, WATER_BLOCKS, can_descend, chunk_at, crosses_water, descent_step,
-                                enemy_gap, escape_runs, local_exits, mining_floor, mining_stance, pickup_step, return_step,
+                                enemy_gap, escape_route, escape_runs, local_exits, mining_floor, mining_stance, pickup_step, return_step,
                                 scout_destinations)
 from .skills.smelting import smelt
 from .skills.swimming import in_water, shore_probe, swim_control, swim_obstruction
@@ -170,7 +170,10 @@ class SkillLibrary:
                         return [step]
             # A planned batch can include resources still missing. Do one full
             # recipe with the inventory we actually have and then replan.
-            if not all(task_graph.count_of(self.counts, item) >= amount for item, amount in recipe["inputs"].items()):
+            if not all((any(self.counts.get(fuel, 0) >= amount for fuel in task_graph.FURNACE_FUELS)
+                        if job["kind"] == "smelt" and item == "coal" else
+                        task_graph.count_of(self.counts, item) >= amount)
+                       for item, amount in recipe["inputs"].items()):
                 continue
             if station and nearby is None:
                 preparation = self.ensure_station(station)
@@ -290,17 +293,21 @@ class SkillLibrary:
             return pickup[:6]
         if lower_drops and (step := self.terrain_route("open_item_access", item, lower_drops)):
             return [step]
+        if reachable:
+            active_pos = tuple(self.gathering.get("pos", ()))
+            chosen = next((step for step in reachable if step.ore == active_pos), None)
+            return [chosen] if chosen else reachable[:6]
         if self.gathering.get("phase") == "ore" and self.gathering.get("item") == item:
             ore = tuple(self.gathering["pos"])
-            active = next((step for step in (*reachable, *floors, *approaches) if step.ore == ore), None)
+            active = next((step for step in (*floors, *approaches) if step.ore == ore), None)
             if active or (ore in map(tuple, blocked_ores)
                           and (active := self.terrain_route("open_ore_access", item, [ore]))):
                 return [active]
-        if reachable:
-            return reachable[:6]
         if floors:
             return floors[:1]
         if blocked_ores and (step := self.terrain_route("open_ore_access", item, blocked_ores)):
+            return [step]
+        if blocked_ores and self.access_parent and (step := self.terrain_route("backtrack", item, [self.access_parent])):
             return [step]
         if approaches:
             return approaches[:6]
@@ -387,7 +394,7 @@ class SkillLibrary:
                 if stance := self.ore_stance(item, destination):
                     return [stance]
                 action = descent_step(self.feet, destination, blocks, self.counts, allowed,
-                                      reserved=self.reserved_supports, max_depth=MAX_ORE_DESCENT)
+                                      reserved=self.reserved_supports, max_depth=MAX_ORE_DESCENT, repair=True)
             if action:
                 return [SkillStep(skill, item, *action, ore=tuple(destination) if skill == "open_ore_access" else None)]
         return []
@@ -397,9 +404,15 @@ class SkillLibrary:
         return steps[0] if steps else None
 
     def navigation_recovery(self, goal):
-        continuing = bool(self.recent) and self.recent[-1].get("reason", "").startswith("backtrack ")
-        if self.navigation_failures < NAVIGATION_FAILURE_LIMIT and not continuing and not self.navigation_cycle:
+        if self.navigation_failures < NAVIGATION_FAILURE_LIMIT and not self.navigation_cycle:
             return []
+        if self.navigation_cycle and self.gathering.get("phase") == "ore":
+            # A revisited cell can be a useful junction. Try an available mining
+            # step here before committing to another climb toward the surface.
+            options = self.collect(self.gathering["item"])
+            mining = [step for step in options if step.skill in {"collect", "prepare_mining", "open_ore_access"}]
+            if mining:
+                return mining
         returning = self.terrain_options("backtrack", goal, [self.access_parent]) if self.access_parent else []
         return returning or self.terrain_options("escape_terrain", goal)
 
@@ -420,6 +433,12 @@ class SkillLibrary:
             current = self.world["status"].get("pos")
             enemies = [mob["pos"] for mob in hostiles]
             if valid_position(current):
+                linked = escape_route(current, self.terrain_blocks, enemies,
+                                      lambda a, args: self.terrain_allowed("evade", target["name"], a, args))
+                if linked:
+                    run = SkillStep("evade", target["name"], "control", linked)
+                    if self.allowed(run):
+                        return [run]
                 for args in escape_runs(current, self.terrain_blocks, enemies):
                     run = SkillStep("evade", target["name"], "control", args)
                     if self.allowed(run):

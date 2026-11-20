@@ -65,6 +65,19 @@ class TerrainRouteTest(TestCase):
         self.assertIsNotNone(action)
         self.assertNotEqual(action[1]["pos"][0], 0)
 
+    def test_revisited_junction_tries_the_open_mining_route_before_backtracking(self):
+        ore = [2, 48, 0]
+        obs = snapshot([0.5, 52, 0.5], counts={"stone_pickaxe": 1},
+                       blocks=[("iron_ore", ore), ("stone", [1, 49, 0]), ("stone", [-1, 52, 0]),
+                               ("air", [2, 50, 0]), ("air", [2, 49, 0]),
+                               *(("air", [1, y, 0]) for y in range(50, 54))])
+        obs.update(navigation_cycle=True, access_parent=[-1, 53, 0],
+                   gathering={"phase": "ore", "item": "raw_iron", "pos": ore})
+        obs["world"]["status"]["on_ground"] = True
+        result = CurriculumPlanner(goal_item="raw_iron").decide(obs)
+        self.assertEqual(result["reason"], "open_ore_access raw_iron")
+        self.assertEqual(result["args"]["pos"], [1, 50, 0])
+
     def test_mining_skips_the_face_next_to_observed_water(self):
         obs = snapshot([0.5, 64, 0.5], counts={"stone_pickaxe": 1},
                        blocks=[("iron_ore", [0, 63, 0]), ("water", [0, 63, 1]),

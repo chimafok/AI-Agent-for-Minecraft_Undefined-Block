@@ -49,7 +49,7 @@ class BuriedOre(FakeAPI):
                 self.busy_reads = self.busy_after_error
                 raise MinecraftError(self.route_error, "The direct ore route stopped above the vein",
                                      {"pos": self.pos, "http_status": 200})
-            if (pos[0], pos[1] - 1, pos[2]) not in self.terrain or pos in self.terrain:
+            if (pos[0], pos[1] - 1, pos[2]) not in self.terrain or self.terrain.get(pos, "air") != "air":
                 raise AssertionError(f"Unusable landing {pos}")
             self.pos = [pos[0] + 0.5, pos[1], pos[2] + 0.5]
             return {"pos": self.pos}
@@ -139,6 +139,26 @@ class MiningAccessTest(TestCase):
         decision = CurriculumPlanner(goal_item="raw_iron").decide(obs)
         self.assertEqual(decision, {"reason": "open_ore_access raw_iron", "action": "get_block",
                                     "args": {"pos": [1, 62, 0]}})
+
+    def test_opens_a_short_drop_then_collects_the_same_ore(self):
+        class CaveLedge(BuriedOre):
+            ore = (2, 48, 0)
+
+            def __init__(self):
+                super().__init__()
+                self.pos = [0.5, 52, 0.5]
+                self.terrain = {self.ore: "iron_ore", (0, 51, 0): "stone", (1, 49, 0): "stone",
+                                (2, 47, 0): "stone", (2, 49, 0): "air", (2, 50, 0): "air",
+                                **{(1, y, 0): "air" for y in range(50, 54)}}
+
+        api = CaveLedge()
+        with tempfile.TemporaryDirectory() as directory:
+            runner = Runner(api, CurriculumPlanner(goal_item="raw_iron"), goal_item="raw_iron", max_steps=10,
+                            sleep=lambda _: None, log_file=Path(directory) / "cave.jsonl")
+            self.assertEqual(runner.run(), "complete")
+        self.assertEqual([(name, args["pos"]) for name, args in api.writes],
+                         [("move_to", [1, 50, 0]), ("dig", list(api.ore))])
+        self.assertEqual(api.items["raw_iron"], 1)
 
     def test_resumes_tracking_the_mined_drop_and_walks_around_a_same_level_wall(self):
         class DroppedOre(BuriedOre):
