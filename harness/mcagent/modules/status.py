@@ -17,7 +17,8 @@ OBSERVE_BLOCK_LIMIT = 80
 
 def tick(api, board: Blackboard, *, since: int = 0, step: int = 1,
          block_types=None, radius: int | None = None,
-         include_blocks: bool = True) -> Snapshot:
+         include_blocks: bool = True, resources=None,
+         force_inventory: bool = False) -> Snapshot:
     """Observe the world and publish a snapshot."""
     world = observe_world(
         api,
@@ -30,6 +31,13 @@ def tick(api, board: Blackboard, *, since: int = 0, step: int = 1,
         include_advancements=step % 5 == 1,
     )
     _normalize_inventory(world)
+    if resources is not None:
+        # Single writer: the state module decides what the published inventory
+        # is, sourced from the shared resource cache when one is provided.
+        try:
+            world["inventory"] = resources.get(force=force_inventory)
+        except Exception:  # noqa: BLE001
+            pass
     return board.publish(world)
 
 

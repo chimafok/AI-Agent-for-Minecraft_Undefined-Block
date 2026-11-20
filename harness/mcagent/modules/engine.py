@@ -113,7 +113,8 @@ class Engine:
 
     def tick(self):
         snap = state_mod.tick(self.api, self.board, since=self.events_seq,
-                              step=self.step)
+                              step=self.step, resources=self.resources,
+                              force_inventory=self._inv_dirty)
         world = snap.data
         self.events_seq = max(self.events_seq,
                               (world.get("events") or {}).get("last_seq", 0))
@@ -215,12 +216,10 @@ class Engine:
         # Resource cache: refreshed every 30s, or on demand right before an
         # action that consumes items.  This replaces the per-tick inventory
         # read that kept swinging between stale values.
-        try:
-            snap.data["inventory"] = self.resources.get(force=self._inv_dirty)
-            self._inv_dirty = False
-            counts = snap.data["inventory"].get("counts") or {}
-        except Exception:  # noqa: BLE001
-            pass
+        # The state module owns the snapshot: it fills the inventory from the
+        # resource cache itself, so the engine never mutates a published one.
+        self._inv_dirty = False
+        counts = (snap.data.get("inventory") or {}).get("counts") or {}
 
         task = thinking.plan(snap, goal_item=self.goal_item)
         self._watch_ore_scanner(snap, task)
@@ -443,10 +442,20 @@ class Engine:
                          "error": outcome.get("error")})
             error = outcome.get("error") or {}
             result = outcome.get("status")
+            reason = None
+            if error:
+                code = str(error.get("code") or "")
+                message = str(error.get("message") or "")
+                # The server already prefixes its own messages with the code
+                # ("missing_ingredients: could not craft ..."); do not print it
+                # twice.
+                if message.startswith(code + ":"):
+                    reason = message
+                else:
+                    reason = f"{code}: {message}" if message else code
             self._show("C", 执行=action, 参数=args,
                        结果=("成功" if result == "success" else "失败"),
-                       失败原因=(f"{error.get('code')}: {error.get('message')}"
-                                 if error else None))
+                       失败原因=reason)
         finally:
             timer.cancel()
             if action in self._inv_changing_actions:

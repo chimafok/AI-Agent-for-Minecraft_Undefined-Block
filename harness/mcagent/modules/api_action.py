@@ -281,7 +281,8 @@ class ActionRunner:
         counts = self._live_counts()
         if int(counts.get(item, 0) or 0) <= 0:
             return _failed("missing_ingredients", f"no {item} to smelt")
-        if not any(int(counts.get(f, 0) or 0) > 0 for f in self._FUELS):
+        fuels = getattr(self, "_FUELS", ())
+        if not any(int(counts.get(f, 0) or 0) > 0 for f in fuels):
             return _failed("no_fuel", "nothing to burn")
         if int(counts.get("furnace", 0) or 0) <= 0:
             try:
