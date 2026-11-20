@@ -152,14 +152,19 @@ class Engine:
             except (MinecraftError, TransportError, ValueError):
                 pass
         ents = world.get("entities")
+        if isinstance(ents, dict):
+            ents = ents.get("entities") or []
         ent_count = len(ents) if isinstance(ents, list) else "?"
+        hostile_count = sum(1 for e in (ents or [])
+                            if isinstance(e, dict)
+                            and e.get("type") == "hostile")
         errors = world.get("errors") or {}
         err_text = (" 观察失败：" + "、".join(f"{k}" for k in errors)
                     if errors else "")
         self._show("A", 观察=f"位置{pos_text} 血{liquify(status_block.get('health'))} "
                             f"饥饿{liquify(status_block.get('food'))} "
                             f"背包[{bag_text}] 威胁={threat_text} "
-                            f"实体{ent_count}个{err_text}"
+                            f"实体{ent_count}个(敌对{hostile_count}){err_text}"
                             + (f" 危险：{lava_text}" if lava_text else ""),
                    原因=threat.reason or None)
         self.record({"type": "trace", "step": self.step, "threat": {
@@ -335,7 +340,12 @@ class Engine:
                 if (outcome.get("status") == "success"
                         or err in ("nothing_to_dig", "out_of_reach",
                                    "invalid_target", "not_diggable")):
-                    self.board.forget_drop((args or {}).get("pos"))
+                    pos = (args or {}).get("pos")
+                    self.board.forget_drop(pos)
+                    if err:
+                        # Remember the spot too: forget_drop only cleans the
+                        # scan cache, a fresh find_blocks would re-add it.
+                        self.board.remember_failure("dig", pos, err)
             if outcome.get("status") != "success":
                 self._handle_failure(action, outcome.get("error") or {})
             self.record({"type": "action", "step": self.step,

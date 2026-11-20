@@ -316,7 +316,8 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
                 found_cached = False
                 if board is not None:
                     for block in board.drops()[:2]:
-                        if str(block.get("name") or "") in blocks:
+                        if (str(block.get("name") or "") in blocks
+                                and not board.failure("dig", block["pos"])):
                             found_cached = True
                             out.append(Candidate("dig",
                                                  {"pos": block["pos"],
@@ -352,7 +353,8 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
             for block in board.drops()[:2]:
                 name = str(block.get("name") or "")
                 if (name in wanted and block.get("pos")
-                        and can_mine(name, counts)):
+                        and can_mine(name, counts)
+                        and not board.failure("dig", block["pos"])):
                     out.append(Candidate("dig",
                                          {"pos": block["pos"], "collect": True},
                                          86.0, f"route: dig {name}", "route"))
