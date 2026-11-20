@@ -366,6 +366,11 @@ class Engine:
         if action == "bunker":
             self._bunker_failures += 1
             self._bunker_disabled_until = self.clock() + 60.0
+        if action == "smelt":
+            # No point re-running the furnace trip when the bag disagrees with
+            # the plan; back off and let the planner go mine some ore.
+            self.board.remember_failure("smelt", (0, 0, 0),
+                                        (error or {}).get("code") or "failed")
         if action == "descend":
             # Fixed key on purpose: the backoff is about "descending is not
             # working right now", not about one exact coordinate.

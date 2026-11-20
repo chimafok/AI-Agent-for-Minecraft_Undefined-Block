@@ -369,8 +369,10 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
                                  82.0, f"route: find {nxt}", "route"))
 
     if nxt in ("iron_ingot",):
-        out.append(Candidate("smelt", {"item": "raw_iron", "count": 1}, 86.0,
-                             "route: smelt raw iron", "route"))
+        stuck = (board is not None and board.failure("smelt", (0, 0, 0)))
+        if not stuck:
+            out.append(Candidate("smelt", {"item": "raw_iron", "count": 1},
+                                 86.0, "route: smelt raw iron", "route"))
     return out
 
 
