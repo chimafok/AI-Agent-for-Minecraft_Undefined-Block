@@ -367,9 +367,9 @@ class Engine:
             self._bunker_failures += 1
             self._bunker_disabled_until = self.clock() + 60.0
         if action == "descend":
-            home = (self.board.read_latest().data.get("status") or {}).get("pos") \
-                if self.board.read_latest() else None
-            self.board.remember_failure("descend", home or (0, 0, 0),
+            # Fixed key on purpose: the backoff is about "descending is not
+            # working right now", not about one exact coordinate.
+            self.board.remember_failure("descend", (0, 0, 0),
                                         (error or {}).get("code") or "failed")
         plan = self.failures.handle(action, error, self.board)
         self.record({"type": "failure", "step": self.step, "action": action,

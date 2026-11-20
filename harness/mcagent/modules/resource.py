@@ -341,7 +341,7 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
         layer = ORE_Y.get(nxt)
         if layer is not None and isinstance(pos, list) and pos[1] > layer + 6:
             stuck = (board is not None
-                     and board.failure("descend", [int(v) for v in pos]))
+                     and board.failure("descend", (0, 0, 0)))
             if not stuck:
                 out.append(Candidate("descend", {"target_y": layer + 2,
                                                  "max_steps": 10},
