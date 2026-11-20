@@ -128,9 +128,33 @@ class Blackboard:
             return code
 
     def remember_drops(self, blocks) -> None:
-        """Keep the newest find_blocks / get_entities hits for the planner."""
+        """Merge scan hits into the drop cache.
+
+        Deduplicated by position and ordered bottom-up: for a tree trunk the
+        lowest log has to be dug first, otherwise the rest of the trunk drops
+        above the bot and is never picked up.  Hits that turn out to be gone
+        are removed through forget_drop().
+        """
         with self._lock:
-            self.cache["known_drops"] = list(blocks)[:32]
+            merged = {}
+            for block in list(blocks) + list(self.cache["known_drops"]):
+                pos = block.get("pos")
+                if not pos or len(pos) != 3:
+                    continue
+                merged[tuple(int(v) for v in pos)] = block
+            ordered = sorted(merged.values(),
+                             key=lambda b: (b["pos"][1], b.get("dist") or 99))
+            self.cache["known_drops"] = ordered[:32]
+
+    def forget_drop(self, pos) -> None:
+        """Drop a remembered hit that is already gone (air / already dug)."""
+        if not pos or len(pos) != 3:
+            return
+        key = tuple(int(v) for v in pos)
+        with self._lock:
+            self.cache["known_drops"] = [
+                b for b in self.cache["known_drops"]
+                if tuple(b.get("pos") or ()) != key]
 
     def drops(self) -> list:
         with self._lock:

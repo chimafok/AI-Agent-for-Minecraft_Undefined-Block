@@ -218,6 +218,15 @@ class Engine:
                                          (args.get("types") or ["any"])))
                     self.board.remember_failure("find_blocks", (0, 0, 0), "empty")
                     self.board.remember_loop(action, "empty")
+            if action == "dig":
+                # Either we broke it or it was not there any more; in both
+                # cases the cached coordinate is useless now and keeping it
+                # makes the planner dig the same air block forever.
+                err = (outcome.get("error") or {}).get("code")
+                if (outcome.get("status") == "success"
+                        or err in ("nothing_to_dig", "out_of_reach",
+                                   "invalid_target", "not_diggable")):
+                    self.board.forget_drop((args or {}).get("pos"))
             if outcome.get("status") != "success":
                 self._handle_failure(action, outcome.get("error") or {})
             self.record({"type": "action", "step": self.step,

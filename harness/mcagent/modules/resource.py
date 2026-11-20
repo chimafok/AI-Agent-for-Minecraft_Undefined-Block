@@ -166,7 +166,9 @@ def cached_gather_candidates(snapshot) -> list[Candidate]:
     if board is None:
         return []
     out = []
-    for block in board.drops()[:3]:
+    # drops() is already ordered bottom-up; two candidates are enough because
+    # each dig re-reads the cache and the list shrinks as hits are consumed.
+    for block in board.drops()[:2]:
         pos = block.get("pos")
         if not pos:
             continue
