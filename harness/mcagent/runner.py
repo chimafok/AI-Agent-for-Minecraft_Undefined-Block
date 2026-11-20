@@ -1468,6 +1468,15 @@ class ScriptedPlanner:
                 "args": {"types": ["oak_log"], "radius": 16, "limit": 5}}
 
 
+def _engine_record(row, opts):
+    """Append one engine event to the trajectory log."""
+    try:
+        with open(opts.log, "a", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
 def main(argv=None):
     configure_output()
     parser = argparse.ArgumentParser(description="NMO Minecraft Agent reference harness")
@@ -1478,8 +1487,9 @@ def main(argv=None):
     parser.add_argument("--goal-item", default=None,
                         help="Inventory item that determines success; empty disables completion check")
     parser.add_argument("--max-steps", type=int, default=60)
-    parser.add_argument("--planning-mode", choices=("hybrid", "llm"), default="llm",
-                        help="默认 llm 逐轮规划；工作台目标可选 hybrid 连续执行技能")
+    parser.add_argument("--planning-mode", choices=("hybrid", "llm", "modules"),
+                        default="llm",
+                        help="llm 逐轮规划；hybrid 规则优先；modules 走新多模块框架")
     parser.add_argument("--model-timeout", type=float, default=None,
                         help="Optional model request timeout; defaults to the model client's setting")
     parser.add_argument("--goal-count", type=int, default=1,
@@ -1584,6 +1594,24 @@ def main(argv=None):
         except (MinecraftError, TransportError):
             initial_seq = 0
     try:
+        if opts.planning_mode == "modules":
+            from .modules import Engine
+            engine = Engine(api, None if opts.offline_demo else planner,
+                            goal_item=opts.goal_item, goal_count=opts.goal_count,
+                            max_steps=opts.max_steps, max_seconds=opts.max_seconds,
+                            record=lambda row: _engine_record(row, opts))
+            crashes = 0
+            while True:
+                result = engine.run()
+                if result != "crash" or crashes >= 3:
+                    break
+                crashes += 1
+                print(json.dumps({"type": "crash_retry", "attempt": crashes,
+                                  "wait_s": 5}, ensure_ascii=False), flush=True)
+                time.sleep(5)
+            print(json.dumps({"outcome": result, "trace": opts.log,
+                              "crash_retries": crashes}, ensure_ascii=False))
+            return 0 if result == "complete" else 2
         runner = Runner(api, planner, pretty=opts.pretty, goal=opts.goal, goal_item=opts.goal_item,
                         initial_events_seq=initial_seq,
                         max_steps=opts.max_steps, max_seconds=opts.max_seconds,
