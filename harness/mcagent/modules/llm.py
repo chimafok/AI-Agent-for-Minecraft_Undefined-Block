@@ -11,8 +11,8 @@ import time
 
 
 class ModelFallback:
-    def __init__(self, planner, *, min_interval_s: float = 60.0,
-                 max_calls: int = 20, timeout_s: float = 3.0,
+    def __init__(self, planner, *, min_interval_s: float = 30.0,
+                 max_calls: int = 0, timeout_s: float = 3.0,
                  sleep=time.sleep, clock=time.monotonic):
         self.planner = planner
         self.min_interval_s = min_interval_s
@@ -25,7 +25,9 @@ class ModelFallback:
 
     @property
     def available(self) -> bool:
-        if self.calls >= self.max_calls:
+        # max_calls = 0 means unlimited: the model is the fallback of last
+        # resort, so capping its total calls just leaves the agent stuck.
+        if self.max_calls and self.calls >= self.max_calls:
             return False
         return (self.clock() - self.last_call) >= self.min_interval_s
 
