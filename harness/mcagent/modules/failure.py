@@ -15,6 +15,10 @@ from ..api import MinecraftError, TransportError
 
 
 RETARGET_CODES = {
+    # Terrain hazards (water/lava under the target) are not "unknown": forget
+    # the coordinate and pick another, do not waste a model call on them.
+    "unsafe_floor", "hazard_below", "lava_nearby", "hazard_ahead",
+    "cave_ahead", "blocked",
     # The table click was ignored because we stand too far from it; retrying
     # the same craft just burns steps, so retarget and let the loop walk there.
     "no_window", "need_move", "need_crafting_table",
