@@ -206,6 +206,10 @@ class Engine:
             return
         try:
             outcome = self.runner.execute(action, args or {})
+            if action == "find_blocks" and outcome.get("status") == "success":
+                blocks = (outcome.get("result") or {}).get("blocks") or []
+                if blocks:
+                    self.board.remember_drops(blocks)
             if outcome.get("status") != "success":
                 self._handle_failure(action, outcome.get("error") or {})
             self.record({"type": "action", "step": self.step,
