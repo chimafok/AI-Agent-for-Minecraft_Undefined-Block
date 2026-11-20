@@ -10,6 +10,7 @@ from ..task_graph import RECIPES, count_of
 DEFENSE_REACH = 3.5
 RETALIATE_REACH = 6
 CREEPER_REACH = 5
+RETREAT_DISTANCE = 7
 
 
 def has_weapon(counts):
@@ -35,10 +36,14 @@ def within_defense_reach(target, attackers):
     return target.get("type") == "hostile" and target["distance"] <= reach
 
 
-def nearby_threat(world):
+def nearby_hostiles(world):
+    return [target for target in rank_targets(world, ["hostile"], radius=RETREAT_DISTANCE, limit=16)
+            if target.get("type") == "hostile"]
+
+
+def nearby_threat(world, hostiles):
     attackers = attacker_ids(world)
-    threats = [target for target in rank_targets(world, ["hostile"], radius=RETALIATE_REACH, limit=12)
-               if within_defense_reach(target, attackers)]
+    threats = [target for target in hostiles if within_defense_reach(target, attackers)]
     return min(threats, key=lambda target: target["distance"], default=None)
 
 

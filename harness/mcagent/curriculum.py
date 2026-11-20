@@ -10,11 +10,11 @@ from . import advancements, task_graph
 from .api import valid_position
 from .exploration import rank_targets
 from .recovery import local_route, spatial_attempt
-from .skills.combat import defense_attack, has_weapon, nearby_threat, weapon_recipe
+from .skills.combat import DEFENSE_REACH, defense_attack, has_weapon, nearby_hostiles, nearby_threat, weapon_recipe
 from .skills.memory import SkillMemory
 from .skills.mining import MINED_MATERIALS, ORE_APPROACH_TIMEOUT_MS, ORE_MATERIALS, failed_ore_route, in_blocked_vein
 from .skills.navigation import (MAX_DESCENT, WALK_SUPPORT, WATER_BLOCKS, can_descend, chunk_at, crosses_water, descent_step,
-                                local_exits, mining_floor, pickup_step, return_step, scout_destinations)
+                                enemy_gap, escape_runs, local_exits, mining_floor, pickup_step, return_step, scout_destinations)
 from .skills.smelting import smelt
 from .skills.swimming import in_water, shore_probe, swim_control, swim_obstruction
 from .skills.workstations import WORKSTATION_REACH, failed_crafting_table, placement, stations, within_reach
@@ -356,7 +356,10 @@ class SkillLibrary:
         returning = self.terrain_options("backtrack", goal, [self.access_parent]) if self.access_parent else []
         return returning or self.terrain_options("escape_terrain", goal)
 
-    def defend(self, target):
+    def defend(self, target, hostiles):
+        continuing = any(row.get("reason", "").startswith("evade ") for row in self.recent[-3:])
+        if target is None and continuing:
+            target = min(hostiles, key=lambda mob: mob["distance"], default=None)
         if not target:
             return []
         missed = any(row.get("action") == "attack" and row.get("error")
@@ -364,24 +367,39 @@ class SkillLibrary:
         attacks = [row for row in self.recent[-3:] if row.get("action") == "attack"
                    and row.get("args", {}).get("entity_id") == target["id"]]
         health = self.world["status"].get("health") or 0
-        retreat = not has_weapon(self.counts) or health <= 6 or len(attacks) >= 2
+        crowded = sum(mob["distance"] <= 5 for mob in hostiles) >= 2
+        retreat = continuing or not has_weapon(self.counts) or health <= 10 or crowded or len(attacks) >= 2
         if missed or retreat or target["name"] == "creeper":
+            current = self.world["status"].get("pos")
+            enemies = [mob["pos"] for mob in hostiles]
+            if valid_position(current):
+                for args in escape_runs(current, self.terrain_blocks, enemies):
+                    run = SkillStep("evade", target["name"], "control", args)
+                    if self.allowed(run):
+                        return [run]
             evasion = self.terrain_options("evade", target["name"], [target["pos"]])
-            moving = [step for step in evasion if step.action != "get_block"]
+            moving = []
+            for step in evasion:
+                landing = step.args.get("land_at")
+                if landing and enemy_gap([landing[0] + 0.5, landing[1], landing[2] + 0.5], enemies) >= enemy_gap(current, enemies) + 0.25:
+                    moving.append(SkillStep("evade", target["name"], "control", {**step.args, "escape_from": enemies}))
             if moving:
                 return moving
-            current = self.world["status"].get("pos")
             if (valid_position(current) and valid_position(self.dry_retreat)
                     and 0.5 <= dist(current, self.dry_retreat) <= 4
-                    and dist(self.dry_retreat, target["pos"]) >= target["distance"] + 0.5):
+                    and enemy_gap(self.dry_retreat, enemies) >= enemy_gap(current, enemies) + 0.5):
                 x, y, z = self.dry_retreat
                 move = SkillStep("evade", target["name"], "move_to",
-                                 {"x": x, "y": y, "z": z, "range": 0.5, "retreat": True, "timeout": 2000})
+                                 {"x": x, "y": y, "z": z, "range": 0.5, "retreat": True,
+                                  "timeout": 2000, "escape_from": enemies})
                 if self.allowed(move):
                     return [move]
-            if evasion and not any(row.get("reason", "").startswith("evade ") for row in self.recent[-2:]):
-                return evasion[:1]
-            if missed:
+            probe = next((step for step in evasion if step.action == "get_block"
+                          and not any(row.get("action") == "get_block" and row.get("args") == step.args
+                                      for row in self.recent[-3:])), None)
+            if probe and (target["distance"] > DEFENSE_REACH or not continuing):
+                return [probe]
+            if missed or target["distance"] > DEFENSE_REACH:
                 return []
         return [SkillStep("defend", target["name"], "attack", defense_attack(target))]
 
@@ -441,7 +459,8 @@ class CurriculumPlanner:
     def decide(self, observation, *, request_model=False):
         skills = SkillLibrary(observation)
         goal = observation.get("goal_advancement") or self.goal_item
-        threat = nearby_threat(skills.world)
+        hostiles = nearby_hostiles(skills.world)
+        threat = nearby_threat(skills.world, hostiles)
         if in_water(skills.world["status"]) or observation.get("leaving_water"):
             objective = goal or self.active_objective or "exploration"
             route = observation.get("swim_route", {})
@@ -465,7 +484,7 @@ class CurriculumPlanner:
                               "model_calls": self.model_calls}
             raise PlanBlocked("No direction made progress out of the water")
         objective = goal or self.active_objective or "exploration"
-        if defense := skills.defend(threat):
+        if defense := skills.defend(threat, hostiles):
             task = Task(objective, "defend", defense)
             return self._choose(goal, [(task, step) for step in defense], False, skills.recent)
         if recovery := skills.navigation_recovery(objective):

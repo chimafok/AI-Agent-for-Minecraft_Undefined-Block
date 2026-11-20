@@ -55,12 +55,49 @@ def local_walk(landing):
     return {"pos": list(landing), "range": 0.5, "arrive_within": 0.9, "land_on_block": True}
 
 
-def local_control(origin, landing):
+def local_control(origin, landing, *, sprint=False):
     dx, dz = origin[0] - (landing[0] + 0.5), origin[2] - (landing[2] + 0.5)
     jump = landing[1] > floor(origin[1])
-    duration = round(dist((dx, dz), (0, 0)) * 230)
-    return {"forward": True, "jump": jump, "yaw": atan2(dx, dz), "ms": max(100, min(400, duration)),
+    duration = round(dist((dx, dz), (0, 0)) * (185 if sprint else 230))
+    args = {"forward": True, "jump": jump, "yaw": atan2(dx, dz), "ms": max(100, min(500 if sprint else 400, duration)),
             "land_at": list(landing)}
+    if sprint:
+        args["sprint"] = True
+    return args
+
+
+def dry_support(block):
+    return (block.get("name") in WALK_SUPPORT
+            and (block.get("properties") or {}).get("waterlogged") not in (True, "true"))
+
+
+def enemy_gap(pos, enemies):
+    return min(dist(pos, enemy) for enemy in enemies)
+
+
+def escape_runs(pos, blocks, enemies):
+    """Prefer a clear straight run that increases distance from nearby mobs."""
+    x, y, z = map(floor, pos)
+    start_gap = enemy_gap(pos, enemies)
+    options = []
+    for dx, dz in SIDES:
+        missing = 0
+        for stride in (1, 2):
+            sx, sz = x + dx * stride, z + dz * stride
+            if not dry_support(blocks.get((sx, y - 1, sz), {})):
+                break
+            clearance = [blocks.get((sx, height, sz)) for height in (y, y + 1)]
+            if any(block and block["name"] not in OPEN for block in clearance):
+                break
+            missing += clearance.count(None)
+            gap = enemy_gap((sx + 0.5, y, sz + 0.5), enemies)
+            if gap < start_gap - 0.1:
+                break
+            if gap >= start_gap + 0.25:
+                args = local_control(pos, (sx, y, sz), sprint=True)
+                args.update(escape_from=enemies, check_landing=bool(missing))
+                options.append((gap - 0.2 * missing, args))
+    return [args for _, args in sorted(options, key=lambda option: option[0], reverse=True)]
 
 
 def _terrain_step(landing, clearance, blocks, counts, allowed, *, clear, reserved=(), repair=False,
@@ -82,8 +119,7 @@ def _terrain_step(landing, clearance, blocks, counts, allowed, *, clear, reserve
     move = next((move for move in moves if allowed(*move)), None)
     if move is None:
         return None
-    if floor_block is not None and (floor_block["name"] not in WALK_SUPPORT
-                                    or (floor_block.get("properties") or {}).get("waterlogged") in (True, "true")):
+    if floor_block is not None and not dry_support(floor_block):
         if repair and floor_block["name"] in OPEN:
             return _repair_support(support, blocks, counts, allowed)
         return None
@@ -182,7 +218,7 @@ def local_exits(feet, blocks, counts, allowed, reserved, *, away=None):
     x, y, z = feet
     sides = SIDES if away is None else sorted(SIDES, key=lambda side: dist((x + side[0], z + side[1]),
                                                                           (away[0], away[2])), reverse=True)
-    for height in (y + 1, y):
+    for height in ((y, y - 1, y + 1) if away is not None else (y + 1, y)):
         for dx, dz in sides:
             sx, sz = x + dx, z + dz
             if away is not None and dist((sx, sz), (away[0], away[2])) <= dist((x, z), (away[0], away[2])):
@@ -190,6 +226,8 @@ def local_exits(feet, blocks, counts, allowed, reserved, *, away=None):
             clearance = [(sx, height + 1, sz), (sx, height, sz)]
             if height > y:
                 clearance.insert(0, (x, y + 2, z))
+            elif height < y:
+                clearance.append((sx, height + 2, sz))
             action = _terrain_step((sx, height, sz), clearance, blocks, counts, allowed,
                                    clear=away is None, reserved=reserved, jump_from=feet,
                                    prefer_control=away is not None)

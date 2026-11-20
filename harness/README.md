@@ -19,7 +19,7 @@ python -B -m mcagent.runner --offline-demo --goal-advancement minecraft:story/mi
 
 工作站由规划器和动作管理器共用证据与 4.5 格距离判断。需要部署时优先寻找有支撑的邻近空位。清理位置时若收到 `nothing_to_dig`，废弃旧证据并重新查询该格，位置不可用时继续检查下一格。陆上的寻路、采集、合成和工作站操作启用官方 API 的 `stop_on: ["hurt", "death"]`。动作被打断时，仍以背包和世界变化核验已产生的效果。服务器报告死亡后，Runner 等待重生并根据当前背包重新规划。
 
-陆上有近身敌怪时沿用 Mindcraft 的退步和短打流程。无剑斧、血量低、敌人过近或连续攻击时优先寻找退路，用官方 `control` 移向确认的落脚点，也可退回最近的陆地站位。必须接战时用官方 `attack` 短打一次后重新观察。附近有怪且工作台和材料齐备时先制作石剑或木剑。[Mindcraft 战斗技能](https://github.com/mindcraft-bots/mindcraft/blob/develop/src/agent/library/skills.js#L2801-L2862)
+陆上有近身敌怪时沿用 Mindcraft 的退步和短打流程。无剑斧、血量低、被多只怪物夹击或连续攻击时优先撤退。优先沿确认有支撑及净空的平路使用官方 `control` 疾跑，也可退回最近的陆地站位。撤退时用实际位移和与附近敌怪的距离变化核验，脱离追击范围后再恢复采集。必须接战时用官方 `attack` 短打一次后重新观察。附近有怪且工作台和材料齐备时先制作石剑或木剑。[Mindcraft 战斗技能](https://github.com/mindcraft-bots/mindcraft/blob/develop/src/agent/library/skills.js#L2801-L2862)
 
 当前区块找不到所需材料时，先做逐级扩大的方块查询，再用官方 `move_to` 向尚未到访的相邻区块探索。避开已观察到的水路，只有确认角色落在陆地上才算到达。把角色带入水里的矿脉和探索方向会记入 `wet_ores` 与 `wet_scouts`。所有候选方向都走不通时，轨迹记录 `plan_blocked`。
 

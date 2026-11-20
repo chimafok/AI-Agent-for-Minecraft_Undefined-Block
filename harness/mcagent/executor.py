@@ -14,7 +14,7 @@ from .perception import normalize_inventory, parse_time, record_observation, utc
 from .recovery import sanitize
 from .skills.combat import attacker_ids, within_defense_reach
 from .skills.crafting import prepare_craft
-from .skills.navigation import OPEN, WALK_SUPPORT, local_control, scout_destinations
+from .skills.navigation import OPEN, dry_support, enemy_gap, local_control, scout_destinations
 from .skills.swimming import in_water, swim_progress
 from .skills.survival import check_status, prepare_item_action
 from .task_graph import TOOL_FOR_BLOCK, has_tool
@@ -33,8 +33,9 @@ _ARGUMENTS = {
     "craft": {"item", "count", "station_pos"},
     "dig": {"pos", "x", "y", "z", "collect", "timeout", "expected_item"},
     "move_to": {"pos", "x", "y", "z", "range", "timeout", "entity_id", "arrive_within", "scout",
-                "land_on_block", "retreat"},
-    "control": {"forward", "jump", "yaw", "ms", "land_at", "shore_at", "swim_search", "check_landing"},
+                "land_on_block", "retreat", "escape_from"},
+    "control": {"forward", "jump", "sprint", "yaw", "ms", "land_at", "shore_at", "swim_search",
+                "check_landing", "escape_from"},
     "place": {"item", "pos", "x", "y", "z", "timeout"},
     "equip": {"item", "slot"},
     "use_item": {"item"},
@@ -249,8 +250,35 @@ class ActionManager:
                     args["timeout"] = timeout
         return target
 
+    def _check_local_landing(self, world, origin, landing, stride, *, reuse):
+        evidence = (rank_targets(world, radius=5, limit=256, max_age_seconds=5, include_open_cells=True)
+                    if reuse else ())
+        known = {tuple(block["pos"]): block for block in evidence if block["kind"] == "block"}
+
+        def block_at(cell):
+            return known.get(tuple(cell)) or self._observe(world, "get_block", {"pos": list(cell)})
+
+        x, y, z = origin
+        sx, sy, sz = landing
+        dx, dz = (sx - x) // stride, (sz - z) // stride
+        for step in range(1, stride + 1):
+            bx, bz = x + step * dx, z + step * dz
+            if not dry_support(block_at((bx, sy - 1, bz))):
+                raise MinecraftError("path_not_found", "撤退方向缺少乾燥的落腳支撐")
+            clearance = [(bx, sy, bz), (bx, sy + 1, bz)]
+            if sy > y:
+                clearance.append((x, y + 2, z))
+            if sy < y:
+                clearance.append((bx, sy + 2, bz))
+            if any(block_at(cell).get("name") not in OPEN for cell in clearance):
+                raise MinecraftError("path_not_found", "撤退方向沒有足夠的空間")
+
     def _prepare(self, world, name, args):
         inventory = world["inventory"]
+        enemies = args.pop("escape_from", None) if name in {"control", "move_to"} else None
+        if enemies is not None and (not isinstance(enemies, list) or not enemies or len(enemies) > 16
+                                    or not all(valid_position(pos) for pos in enemies)):
+            raise ValueError("escape_from 要求附近敌怪的有效坐标")
         if name == "control":
             status = world["status"]
             shore = args.pop("shore_at", None)
@@ -260,29 +288,31 @@ class ActionManager:
             if landing is not None:
                 if not valid_position(landing, block=True) or not valid_position(status.get("pos")):
                     raise ValueError("局部跳跃需要有效的位置")
-                landing = list(landing)
+                landing = list(map(int, landing))
                 x, y, z = map(math.floor, status["pos"])
-                if (in_water(status) or status.get("on_ground") is False or abs(x - landing[0]) + abs(z - landing[2]) != 1
-                        or landing[1] not in (y - 1, y, y + 1)):
+                sx, sy, sz = landing
+                flat_escape = enemies is not None and sy == y
+                dx, dz = sx - x, sz - z
+                stride = abs(dx) + abs(dz)
+                if (in_water(status) or (status.get("on_ground") is False and not flat_escape)
+                        or stride not in ((1, 2) if flat_escape else (1,)) or (dx and dz)
+                        or sy not in (y - 1, y, y + 1)):
                     raise MinecraftError("local_step_changed", "局部跳跃的起点已改变，请重新规划")
-                if check_landing:
-                    sx, sy, sz = landing
-                    support = self._observe(world, "get_block", {"pos": [sx, sy - 1, sz]})
-                    if (support.get("name") not in WALK_SUPPORT
-                            or (support.get("properties") or {}).get("waterlogged") in (True, "true")):
-                        raise MinecraftError("path_not_found", "撤退方向缺少乾燥的落腳支撐")
-                    clearance = [landing, [sx, sy + 1, sz]]
-                    if sy > y:
-                        clearance.append([x, y + 2, z])
-                    for cell in clearance:
-                        if self._observe(world, "get_block", {"pos": cell}).get("name") not in OPEN:
-                            raise MinecraftError("path_not_found", "撤退方向没有足够的空間")
+                if check_landing or enemies:
+                    self._check_local_landing(world, (x, y, z), landing, stride, reuse=bool(enemies))
                 target = self._target(world, "move_to", {"pos": landing})
-                controls = local_control(status["pos"], landing)
+                if enemies and enemy_gap([sx + 0.5, sy, sz + 0.5], enemies) <= enemy_gap(status["pos"], enemies):
+                    raise MinecraftError("local_step_changed", "撤退方向已不再遠離敵怪")
+                food = status.get("food")
+                sprint = flat_escape and (food is None or food > 6)
+                controls = local_control(status["pos"], landing, sprint=sprint)
                 controls.pop("land_at")
+                args.pop("sprint", None)
                 args.update(controls)
                 return {"kind": "position", "pos": landing, "horizontal": False,
-                        "arrive_within": 0.9, "land_on_block": True}, target
+                        "arrive_within": 0.9, "land_on_block": True, "escape_from": enemies}, target
+            if enemies:
+                raise ValueError("撤退控制需要落腳座標")
             if not in_water(status) and (status.get("on_ground") is not False or status.get("in_vehicle")):
                 raise MinecraftError("water_state_changed", "角色已离开水域，请重新规划")
             if args.get("jump") is not True or not valid_position(status.get("pos")):
@@ -300,7 +330,10 @@ class ActionManager:
                     or math.dist(current, anchor) > 4 or in_water(world["status"])
                     or {"pos", "entity_id"} & args.keys()):
                 raise MinecraftError("local_step_changed", "撤退落脚点已改变，请重新规划")
-            return {"kind": "position", "pos": anchor, "horizontal": False, "arrive_within": 0.75}, None
+            return {"kind": "position", "pos": anchor, "horizontal": False, "arrive_within": 0.75,
+                    "escape_from": enemies}, None
+        if enemies:
+            raise ValueError("只有撤退移動可以指定敵怪座標")
         if arrive_within is not None and (
                 type(arrive_within) not in (int, float) or not math.isfinite(arrive_within)
                 or arrive_within <= 0 or ("pos" not in args and not scout)):
@@ -476,6 +509,14 @@ class ActionManager:
                 if verification is not None:
                     verification.update(distance=distance, required_distance=reach, actual_pos=pos, target_pos=target,
                                         start_pos=spec["start_pos"], dimension=context["dimension"])
+                if enemies := spec.get("escape_from"):
+                    start = spec["start_pos"]
+                    gain = enemy_gap(pos, enemies) - enemy_gap(start, enemies)
+                    wet = in_water(world["status"])
+                    if verification is not None:
+                        verification.update(escape_gain=gain, arrived_in_water=wet)
+                    moved = math.dist((start[0], start[2]), (pos[0], pos[2])) >= 0.35
+                    return not wet and moved and gain >= 0.25 and pos[1] >= min(start[1], target[1]) - 0.75
                 if spec.get("dry_arrival") and in_water(world["status"]):
                     if verification is not None:
                         verification["arrived_in_water"] = True

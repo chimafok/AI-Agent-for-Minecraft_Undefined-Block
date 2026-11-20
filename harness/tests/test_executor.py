@@ -396,6 +396,44 @@ class ExecutorTest(TestCase):
                     self.assertNotEqual(api.actions[0]["yaw"], 0)
                     self.assertLess(api.actions[0]["ms"], 400)
 
+    def test_escape_continues_during_knockback_and_counts_distance_gained(self):
+        class Corridor(FakeAPI):
+            pos = [0.5, 64.3, 0.5]
+            blocked = False
+
+            def observe(self, name, args=None):
+                if name == "get_block":
+                    pos = args["pos"]
+                    block = "stone" if pos[1] == 63 or (self.blocked and pos == [1, 64, 0]) else "air"
+                    return {"name": block, "pos": pos}
+                reply = super().observe(name, args)
+                if name == "status":
+                    reply.update(pos=self.pos, on_ground=False, in_water=False)
+                return reply
+
+            def act(self, name, args):
+                self.actions.append(args)
+                self.pos = [1.8, 64.2, 0.5]
+                return {"pos": self.pos}
+
+        for blocked in (False, True):
+            with self.subTest(blocked=blocked):
+                api = Corridor()
+                api.has_wood = False
+                api, world, executor = self.make_executor(api)
+                api.blocked = blocked
+                move = decision("control", forward=True, jump=False, yaw=0, ms=400, sprint=True,
+                                land_at=[2, 64, 0], escape_from=[[-1, 64, 0.5]])
+                result = executor.execute(move, world)
+                if blocked:
+                    self.assertEqual(result["error"]["code"], "path_not_found")
+                    self.assertEqual(api.actions, [])
+                else:
+                    self.assertEqual(result["status"], "success")
+                    self.assertGreater(result["verification"]["escape_gain"], 1)
+                    self.assertTrue(api.actions[0]["sprint"])
+                    self.assertNotIn("escape_from", api.actions[0])
+
     def test_entity_pickup_target_is_refreshed_by_id(self):
         class DropAPI(FakeAPI):
             entity_pos = [2, 64, 0]

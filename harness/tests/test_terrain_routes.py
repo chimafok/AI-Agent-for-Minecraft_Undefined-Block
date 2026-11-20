@@ -92,6 +92,27 @@ class TerrainRouteTest(TestCase):
         self.assertTrue(result["args"]["retreat"])
         self.assertEqual(result["args"]["x"], -1.5)
 
+    def test_evade_continues_beyond_melee_range_and_prefers_the_longer_run(self):
+        blocks = [("stone", [-1, 63, 0]), ("stone", [-2, 63, 0]),
+                  ("air", [-1, 64, 0]), ("air", [-1, 65, 0]),
+                  ("air", [-2, 64, 0]), ("air", [-2, 65, 0])]
+        obs = snapshot([0.5, 64, 0.5], blocks=blocks, counts={"stone_sword": 1},
+                       entities=[{"id": 42, "name": "zombie", "type": "hostile", "pos": [5, 64, 0.5]}],
+                       recent=[{"reason": "evade zombie", "action": "control", "args": {}}])
+        result = CurriculumPlanner(goal_item="raw_iron").decide(obs)
+        self.assertEqual(result["reason"], "evade zombie")
+        self.assertEqual(result["args"]["land_at"], [-2, 64, 0])
+        self.assertTrue(result["args"]["sprint"])
+
+    def test_nearby_second_mob_blocks_the_path_away_from_the_first(self):
+        blocks = [("stone", [-1, 63, 0]), ("stone", [0, 63, -1]), ("stone", [0, 63, -2])]
+        threats = [{"id": 42, "name": "zombie", "type": "hostile", "pos": [2, 64, 0.5]},
+                   {"id": 43, "name": "spider", "type": "hostile", "pos": [-2, 64, 0.5]}]
+        obs = snapshot([0.5, 64, 0.5], blocks=blocks, counts={"stone_sword": 1}, entities=threats)
+        result = CurriculumPlanner(goal_item="raw_iron").decide(obs)
+        self.assertEqual(result["reason"], "evade zombie")
+        self.assertEqual(result["args"]["land_at"], [0, 64, -2])
+
     def test_crafts_an_affordable_sword_before_work_near_enemies(self):
         obs = snapshot([0.5, 64, 0.5], blocks=[("crafting_table", [1, 64, 0])],
                        counts={"oak_planks": 2, "stick": 1},
