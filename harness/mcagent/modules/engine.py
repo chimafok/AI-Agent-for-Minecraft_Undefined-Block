@@ -113,20 +113,25 @@ class Engine:
                     counts[key] = counts.get(key, 0) + int(item.get("count") or 0)
         key_items = {k: v for k, v in list(counts.items())[:8] if v}
         status_block = world.get("status") or {}
-        self._show("状态", 位置=status_block.get("pos"),
-                   血=status_block.get("health"),
-                   食物=status_block.get("food"),
-                   背包=key_items or None,
-                   威胁=threat.level, 原因=threat.reason,
-                   怪数=threat.count)
+        # Display in the old "B strategy / C action" style so a human can read
+        # the run: [S] world state, [B] what the planner decided, [C] what the
+        # executor actually did.
+        self._show("S", pos=status_block.get("pos"),
+                   hp=status_block.get("health"),
+                   food=status_block.get("food"),
+                   bag=key_items or None,
+                   threat=(f"{threat.level}({threat.score:.0f})"
+                           if threat.level != "none" else "none"),
+                   mobs=threat.count or None)
         self.record({"type": "trace", "step": self.step, "threat": {
             "level": threat.level, "score": threat.score, "code": threat.code,
             "reason": threat.reason}})
 
         if threat.level == "high":
             action = self._combat_step(snap, threat)
-            self._show("决策", 模式="战斗/逃跑", 动作=action[0],
-                       理由=threat.reason, 参数=action[1] if len(action) > 1 else None)
+            self._show("B", tactic="fight/flee", action=action[0],
+                       why=threat.reason,
+                       args=action[1] if len(action) > 1 else None)
             self._run_locked("combat", action)
             return None
 
@@ -135,14 +140,14 @@ class Engine:
         chosen = candidates[0] if candidates else None
         if chosen is None:
             work = self._work_step(snap, task)
-            self._show("决策", 模式="挖矿/探索", 动作=work[0],
-                       理由=task.reason or task.objective,
-                       参数=work[1] if len(work) > 1 else None)
+            self._show("B", tactic="mine/explore", action=work[0],
+                       why=task.reason or task.objective,
+                       args=work[1] if len(work) > 1 else None)
             self._run_locked("action", work)
             return None
-        self._show("决策", 模式="资源", 动作=chosen.action,
-                   理由=chosen.reason or task.reason,
-                   优先级=chosen.priority, 参数=chosen.args)
+        self._show("B", tactic="resource", action=chosen.action,
+                   why=chosen.reason or task.reason,
+                   prio=round(chosen.priority), args=chosen.args)
         self._run_locked("action", (chosen.action, chosen.args))
         return None
 
@@ -245,10 +250,10 @@ class Engine:
                          "status": outcome.get("status"),
                          "error": outcome.get("error")})
             error = outcome.get("error") or {}
-            self._show("行动", 动作=action, 参数=args,
-                       结果=outcome.get("status"),
-                       错误=(f"{error.get('code')}: {error.get('message')}"
-                             if error else None))
+            self._show("C", action=action, args=args,
+                       result=outcome.get("status"),
+                       error=(f"{error.get('code')}: {error.get('message')}"
+                              if error else None))
         finally:
             self.lock.release(kind)
 

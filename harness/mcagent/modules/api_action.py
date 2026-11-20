@@ -171,8 +171,10 @@ class ActionRunner:
         for material, slots in layout.items():
             name = concrete(material)
             if name is None or counts.get(name, 0) < len(slots):
+                pretty = {k: v for k, v in counts.items() if v}
                 return _failed("missing_ingredients",
-                               f"need {len(slots)} {material} for {item}")
+                               f"need {len(slots)} {material} for {item}; "
+                               f"bag={pretty}")
             for slot in slots:
                 ops.append({"op": "put", "item": name, "count": 1,
                             "to": "grid", "slot": slot})
