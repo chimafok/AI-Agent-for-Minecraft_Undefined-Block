@@ -1414,11 +1414,11 @@ STATION_ABANDON = 18       # the goal is this far away -> the station is strande
 # made model-driven runs grind for a number instead of advancing the ladder;
 # each entry is deliberately the minimum plus a small buffer.
 SURPLUS_TARGETS = {
-    # A human run ran out of logs at 6 and had to climb back up mid-mine.
-    # Underground work eats picks, sticks and torches, so keep a real buffer.
-    "log": 16,             # a table, a pickaxe and sticks
-    "cobblestone": 24,     # a furnace, a stone tool and spares
-    "coal": 8,             # fuel for one smelt run and a couple of torches
+    # NOT a quota: these are the "enough" marks.  Chop what is within reach
+    # (a tree or two), never walk across the map to hit a number.
+    "log": 6,              # a table, a pickaxe and sticks
+    "cobblestone": 12,     # a furnace, a stone tool and spares
+    "coal": 4,             # fuel for one smelt run and a couple of torches
 }
 
 

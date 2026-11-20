@@ -146,10 +146,80 @@ def can_mine(block: str, counts: dict) -> bool:
     return any(counts.get(t) for t in _TOOL_TIERS[floor:])
 
 
+def tool_material(counts) -> str:
+    """Best material tier the bag can afford right now (old strategy.py rule)."""
+    if counts.get("iron_ingot", 0) >= 4:
+        return "iron"
+    if counts.get("cobblestone", 0) >= 6:
+        return "stone"
+    return "wooden"
+
+
+_TOOL_MATERIALS = {
+    "wooden": {"planks": 3, "stick": 2},
+    "stone": {"cobblestone": 3, "stick": 2},
+    "iron": {"iron_ingot": 3, "stick": 2},
+}
+_TOOL_KINDS = ("pickaxe", "axe", "sword", "shovel")
+
+
+def _can_pay_tool(counts, tier: str, kind: str) -> bool:
+    need = dict(_TOOL_MATERIALS.get(tier) or {})
+    if kind == "pickaxe" and tier == "wooden":
+        need = {"planks": 3, "stick": 2}
+    for material, qty in need.items():
+        if material in ("planks",):
+            have = material_count(counts, "planks")
+        elif material == "cobblestone":
+            have = material_count(counts, "cobblestone")
+        elif material == "iron_ingot":
+            have = material_count(counts, "iron_ingot")
+        else:
+            have = int(counts.get(material, 0) or 0)
+        if have < qty:
+            return False
+    return True
+
+
+def has_tool(counts, kind: str) -> bool:
+    for tier in ("wooden", "stone", "iron", "diamond", "netherite"):
+        if counts.get(f"{tier}_{kind}"):
+            return True
+    return False
+
+
 def tool_candidates(snapshot) -> list[Candidate]:
-    """Upgrade the pickaxe to the best tier the bag allows."""
+    """Keep a full set of tools at the best tier the bag allows.
+
+    A human run crafts the tool it needs when it needs it (axe for logs, sword
+    before a fight, pickaxe for stone); holding only a pickaxe is what left the
+    earlier runs defenceless and slow at chopping.
+    """
     counts = (snapshot.data.get("inventory") or {}).get("counts") or {}
+    tier = tool_material(counts)
     out = []
+    if _can_pay_tool(counts, tier, "pickaxe") and not has_tool(counts, "pickaxe"):
+        out.append(Candidate("craft",
+                             {"item": f"{tier}_pickaxe" if tier != "iron"
+                                      else "iron_pickaxe", "count": 1},
+                             85.0, f"{tier} pickaxe affordable", "tool"))
+    # Axe only when there is wood work left, sword when something hostile is
+    # around, shovel is cheap to skip. Keeps the chain from over-crafting.
+    if (_can_pay_tool(counts, tier, "axe")
+            and not has_tool(counts, "axe")
+            and sum(int(counts.get(n, 0) or 0) for n in BLOCKS_FOR["log"]) > 0):
+        out.append(Candidate("craft", {"item": f"{tier}_axe", "count": 1},
+                             68.0, f"{tier} axe for wood work", "tool"))
+    threat = (snapshot.data.get("entities") or [])
+    hostile_near = any(
+        isinstance(e, dict) and e.get("type") == "hostile"
+        and isinstance(e.get("dist"), (int, float)) and e["dist"] <= 16
+        for e in (threat if isinstance(threat, list) else []))
+    if (hostile_near and _can_pay_tool(counts, tier, "sword")
+            and not has_tool(counts, "sword")):
+        out.append(Candidate("craft", {"item": f"{tier}_sword", "count": 1},
+                             76.0, f"{tier} sword (hostiles nearby)", "tool"))
+    return out
     if counts.get("iron_ingot", 0) >= 3 and not counts.get("iron_pickaxe"):
         out.append(Candidate("craft", {"item": "iron_pickaxe", "count": 1},
                              85.0, "iron pickaxe affordable", "tool"))
@@ -439,15 +509,23 @@ def gather_candidates(snapshot) -> list[Candidate]:
     out = []
     logs = sum(counts.get(name, 0) for name in GATHER_BLOCKS["log"])
     if logs < SURPLUS_TARGETS.get("log", 6):
-        # Back off after an empty result instead of re-querying every tick.
+        # Opportunity, not a quota: only look close by.  Walking to a distant
+        # forest to fill a number is what wasted the human's time, so the
+        # radius stays small and an empty answer is simply skipped.
         board = getattr(snapshot, "board", None)
-        empty = (board is not None
-                 and board.failure("find_blocks", (0, 0, 0)) == "empty")
-        if not empty:
+        near = None
+        model = getattr(snapshot, "world_model", None)
+        pos = (snapshot.data.get("status") or {}).get("pos")
+        if model is not None and isinstance(pos, list):
+            near = model.find(BLOCKS_FOR["log"], origin=pos, max_dist=16)
+        if near:
+            out.append(Candidate("dig", {"pos": near["pos"], "collect": True},
+                                 72.0, f"nearby {near['name']}", "gather"))
+        elif board is not None and board.failure("find_blocks", (0, 0, 0)) != "empty":
             out.append(Candidate("find_blocks",
                                  {"types": list(GATHER_BLOCKS["log"]),
-                                  "radius": 48, "limit": 8},
-                                 60.0, "wood below target", "gather"))
+                                  "radius": 16, "limit": 6},
+                                 60.0, "nearby wood", "gather"))
     return out
 
 
