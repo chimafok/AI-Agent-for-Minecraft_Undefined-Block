@@ -1484,7 +1484,7 @@ def main(argv=None):
     parser.add_argument("--goal", default=DEFAULT_GOAL)
     # No pinned goal by default: the competition scores achievements and the
     # model picks what to attempt next.  Pass --goal-item for a directed test.
-    parser.add_argument("--goal-item", default=None,
+    parser.add_argument("--goal-item", default="diamond",
                         help="Inventory item that determines success; empty disables completion check")
     parser.add_argument("--max-steps", type=int, default=60)
     parser.add_argument("--planning-mode", choices=("hybrid", "llm", "modules"),

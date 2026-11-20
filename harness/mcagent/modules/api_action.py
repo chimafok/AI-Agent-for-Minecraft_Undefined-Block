@@ -28,14 +28,20 @@ class ActionRunner:
     # ---- public ----------------------------------------------------------
 
     def _tool_ok(self, args) -> dict | None:
-        """Refuse a dig when the held pickaxe cannot break the target block."""
+        """Make sure the right pickaxe is in hand before a dig.
+
+        Bare hands on stone produce no drop at all, so this checks the bag for
+        a good-enough pickaxe and equips the best one first; when the bag has
+        none the dig is refused with wrong_tool so the planner crafts one.
+        """
         if args.get("force"):
             return None
         pos = args.get("pos")
         if not pos:
             return None
         try:
-            counts = ((self.api.observe("inventory") or {}).get("counts") or {})
+            inv = self.api.observe("inventory") or {}
+            counts = inv.get("counts") or {}
             block = self.api.observe("get_block", {"pos": pos})
         except Exception:
             return None
@@ -43,11 +49,21 @@ class ActionRunner:
         if not name:
             return None
         from . import resource
-        if resource.can_mine(name, counts):
-            return None
         need = resource.required_tool(name)
-        return {"status": "failed", "error": {"code": "wrong_tool",
-                "message": f"digging {name} needs {need}", "needed": need}}
+        if need is None:
+            return None
+        if not resource.can_mine(name, counts):
+            return {"status": "failed", "error": {"code": "wrong_tool",
+                    "message": f"digging {name} needs {need}", "needed": need}}
+        held = str((inv.get("held") or {}).get("name") or "")
+        if held == need or held in ("iron_pickaxe", "diamond_pickaxe",
+                                    "netherite_pickaxe"):
+            return None
+        try:
+            self.api.act("equip", {"item": need})
+        except Exception:
+            return None
+        return None
 
     def execute(self, action: str, args: dict) -> dict:
         """Run one action and return {status, result, error}."""
