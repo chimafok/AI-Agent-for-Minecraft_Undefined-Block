@@ -94,23 +94,42 @@ class Engine:
             return "complete"
 
         threat = safety.evaluate(snap)
-        self._show("状态", 位置=(world.get("status") or {}).get("pos"),
-                   血=(world.get("status") or {}).get("health"),
-                   威胁=threat.level, 原因=threat.reason)
+        counts = (world.get("inventory") or {}).get("counts") or {}
+        key_items = {k: counts[k] for k in
+                     ("wooden_pickaxe", "stone_pickaxe", "iron_pickaxe",
+                      "iron_ingot", "furnace", "crafting_table", "torch")
+                     if counts.get(k)}
+        status_block = world.get("status") or {}
+        self._show("状态", 位置=status_block.get("pos"),
+                   血=status_block.get("health"),
+                   食物=status_block.get("food"),
+                   背包=key_items or None,
+                   威胁=threat.level, 原因=threat.reason,
+                   怪数=threat.count)
         self.record({"type": "trace", "step": self.step, "threat": {
             "level": threat.level, "score": threat.score, "code": threat.code,
             "reason": threat.reason}})
 
         if threat.level == "high":
-            self._run_locked("combat", self._combat_step(snap, threat))
+            action = self._combat_step(snap, threat)
+            self._show("决策", 模式="战斗/逃跑", 动作=action[0],
+                       理由=threat.reason, 参数=action[1] if len(action) > 1 else None)
+            self._run_locked("combat", action)
             return None
 
         task = thinking.plan(snap, goal_item=self.goal_item)
         candidates = resource.candidates(snap)
         chosen = candidates[0] if candidates else None
         if chosen is None:
-            self._run_locked("action", self._work_step(snap, task))
+            work = self._work_step(snap, task)
+            self._show("决策", 模式="挖矿/探索", 动作=work[0],
+                       理由=task.reason or task.objective,
+                       参数=work[1] if len(work) > 1 else None)
+            self._run_locked("action", work)
             return None
+        self._show("决策", 模式="资源", 动作=chosen.action,
+                   理由=chosen.reason or task.reason,
+                   优先级=chosen.priority, 参数=chosen.args)
         self._run_locked("action", (chosen.action, chosen.args))
         return None
 
