@@ -499,6 +499,69 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
     return out
 
 
+def reclaim_station_candidates(snapshot, task=None) -> list[Candidate]:
+    """Pick up a placed crafting table/furnace before walking away from it.
+
+    The old strategy had reclaim_station_decision; without it the bot kept
+    leaving tables behind and then crafting new ones (three tables in one run),
+    while the far objective forced long walks back.
+    """
+    board = getattr(snapshot, "board", None)
+    if board is None:
+        return []
+    counts = (snapshot.data.get("inventory") or {}).get("counts") or {}
+    pos = (snapshot.data.get("status") or {}).get("pos")
+    if not isinstance(pos, list):
+        return []
+    stations = board.stations() or {}
+    out = []
+    for name in ("crafting_table", "furnace"):
+        if counts.get(name):
+            continue          # already carrying one
+        for entry in stations.get(name) or []:
+            cell = entry.get("pos") if isinstance(entry, dict) else entry
+            if not isinstance(cell, (list, tuple)) or len(cell) != 3:
+                continue
+            dist = ((cell[0] - pos[0]) ** 2 + (cell[1] - pos[1]) ** 2
+                    + (cell[2] - pos[2]) ** 2) ** 0.5
+            if 2 <= dist <= 12:
+                out.append(Candidate("dig", {"pos": list(cell),
+                                             "collect": True},
+                                     58.0, f"reclaim the {name}",
+                                     "reclaim"))
+                break
+    return out
+
+
+def mob_penalty(snapshot, pos, radius: float = 8.0) -> float:
+    """How dangerous a spot is (old pick_candidate's avoid_mobs).
+
+    Targets inside a hostile's radius get a lower priority; standing still is
+    worse than working near a mob, so this only re-orders, never blocks.
+    """
+    entities = snapshot.data.get("entities")
+    if isinstance(entities, dict):
+        entities = entities.get("entities") or []
+    if not isinstance(entities, list) or not pos:
+        return 0.0
+    penalty = 0.0
+    for entity in entities:
+        if not isinstance(entity, dict) or entity.get("type") != "hostile":
+            continue
+        epos = entity.get("pos")
+        dist = entity.get("dist")
+        if isinstance(epos, list) and len(epos) == 3:
+            dist = ((pos[0] - epos[0]) ** 2 + (pos[1] - epos[1]) ** 2
+                    + (pos[2] - epos[2]) ** 2) ** 0.5
+        if not isinstance(dist, (int, float)) or dist > radius:
+            continue
+        if entity.get("name") == "creeper":
+            penalty = max(penalty, 40.0)
+        else:
+            penalty = max(penalty, 25.0)
+    return penalty
+
+
 def cached_gather_candidates(snapshot) -> list[Candidate]:
     """Turn a remembered find_blocks hit into a dig.
 
@@ -528,8 +591,9 @@ def cached_gather_candidates(snapshot) -> list[Candidate]:
         if model is not None and model.get(pos) in ("air", "cave_air",
                                                     "void_air"):
             continue
+        priority = 75.0 - mob_penalty(snapshot, pos)
         out.append(Candidate("dig", {"pos": pos, "collect": True},
-                             75.0, f"dig remembered {name}", "gather"))
+                             priority, f"dig remembered {name}", "gather"))
     return out
 
 
@@ -569,6 +633,7 @@ def candidates(snapshot, board=None, task=None) -> list[Candidate]:
     items.extend(supply_candidates(snapshot))
     items.extend(tool_candidates(snapshot))
     items.extend(cached_gather_candidates(snapshot))
+    items.extend(reclaim_station_candidates(snapshot, task))
     items.extend(gather_candidates(snapshot))
     items.sort(key=lambda c: c.priority, reverse=True)
     return items

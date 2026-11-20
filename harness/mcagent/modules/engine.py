@@ -256,9 +256,9 @@ class Engine:
         self._run_locked("action", (chosen.action, chosen.args))
         return None
 
-    # Any chat line containing one of these words is an operator stop.  The
-    # hosted API has no stop_signal endpoint, so the only channel the operator
-    # has is the public chat; that must be checked on every tick.
+    # TEST-ONLY operator command.  The competition must not react to chat
+    # commands (any player could stop the bot), so this is opt-in through
+    # MC_AGENT_TEST_STOP=1 and stays off in competition runs.
     _STOP_WORDS = ("stop", "停止", "停下", "别动了", "halt")
 
     def _stop_signal(self):
@@ -269,7 +269,11 @@ class Engine:
             result = None
         if isinstance(result, dict) and result.get("stop"):
             return result.get("signal") or {}
-        # Chat fallback: read the newest events and look for a stop word.
+        import os as _os
+        if _os.environ.get("MC_AGENT_TEST_STOP", "0") not in ("1", "true", "yes"):
+            return None
+        # Chat fallback (test only): read the newest events and look for a
+        # stop word.
         try:
             events = self.api.observe("events", {"since": self.events_seq,
                                                  "limit": 20}) or {}
