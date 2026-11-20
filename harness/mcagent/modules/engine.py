@@ -351,6 +351,11 @@ class Engine:
         """No candidate from the resource module: fall back to mining/digging."""
         home = (snap.data.get("status") or {}).get("pos")
         counts = (snap.data.get("inventory") or {}).get("counts") or {}
+        # A surface objective with nothing around (no tree in scan range) must
+        # walk out to new terrain; digging the dirt under our feet was the old
+        # fallback and it burned whole runs without gaining anything.
+        if not self._objective_is_underground(task):
+            return self._wander(snap, task)
         if isinstance(home, list) and home[1] > 16:
             under = [int(home[0]), int(home[1] - 1), int(home[2])]
             try:
