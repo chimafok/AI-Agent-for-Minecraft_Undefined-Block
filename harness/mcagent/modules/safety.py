@@ -59,8 +59,37 @@ def _sight_blocked(api, home, mob_pos) -> bool:
         return False
 
 
+def _distance_factor(dist: float) -> float:
+    """1.0 at melee range, dropping off with distance (multiplicative)."""
+    if dist < 3:
+        return 2.0
+    if dist < 6:
+        return 1.5
+    if dist < 10:
+        return 1.0
+    if dist < 16:
+        return 0.5
+    return 0.2
+
+
+def _count_factor(count: int) -> float:
+    """More mobs multiply the pressure, but with diminishing returns."""
+    if count <= 1:
+        return 1.0
+    if count <= 3:
+        return 1.3
+    if count <= 6:
+        return 1.6
+    return 2.0
+
+
 def evaluate(snapshot, *, api=None, check_sight: bool = False) -> Threat:
-    """Score nearby mobs from the snapshot (cheap; sight check optional)."""
+    """Score nearby mobs as type x distance x count (multiplicative).
+
+    The three factors combine by multiplication rather than addition: a single
+    creeper in melee range must outweigh a dozen zombies on the horizon, and an
+    additive count term used to turn far-away crowds into a false "high".
+    """
     if snapshot is None:
         return Threat()
     world = snapshot.data
@@ -78,62 +107,44 @@ def evaluate(snapshot, *, api=None, check_sight: bool = False) -> Threat:
         if entity.get("type") != "hostile" and entity.get("name") not in TYPE_SCORE:
             continue
         dist = entity.get("dist")
-        # Mobs more than 16 blocks away are not a threat yet; letting the whole
-        # entity list in made 12 far-away zombies read as "high" and froze the
-        # loop into fleeing forever.
-        if isinstance(dist, (int, float)) and dist > 16:
+        dist = dist if isinstance(dist, (int, float)) else 99
+        if dist > 16:
             continue
         hostiles.append(entity)
     if not hostiles:
-        # A hurt event without a visible mob still means something attacked us.
         for event in (world.get("events") or {}).get("events") or []:
             if event.get("type") == "hurt":
                 return Threat("mid", 45, "observe", None, 0,
                               "took damage but no mob in sight")
         return Threat()
 
-    best_score = -1.0
+    # Danger per mob = species score x distance factor.
+    per_mob = []
     for mob in hostiles:
         name = str(mob.get("name") or "unknown")
         dist = mob.get("dist")
         dist = dist if isinstance(dist, (int, float)) else 99
-        score = 0.0
-        if dist < 5:
-            score += 30
-        elif dist < 10:
-            score += 15
-        elif dist < 20:
-            score += 5
-        score += TYPE_SCORE.get(name, 15)
-        # Distance decay: a zombie at 15 blocks is background noise, one at 3
-        # blocks is immediate.  Without this the type score alone crosses the
-        # high threshold from across the plain.
-        score *= max(0.15, 1.0 - dist / 18.0)
+        danger = TYPE_SCORE.get(name, 15) * _distance_factor(dist)
         if health < 10:
-            score += 30
+            danger += 25          # low health raises every mob's danger
         if armed:
-            score -= 10
+            danger *= 0.85        # a weapon softens the pressure a little
         if name == "enderman":
-            # Never provoke an enderman by looking at it or hitting it.
-            score -= 25
+            danger *= 0.3         # never provoke an enderman
         if check_sight and home and _sight_blocked(api, home, mob.get("pos")):
-            score //= 2
-        if score > best_score:
-            best_score = score
+            danger *= 0.6
+        per_mob.append((danger, dist, mob))
 
-    count = len(hostiles)
-    # Extra mobs add pressure, but capped: a distant horde must not pin the
-    # agent in place forever.
-    score = best_score + min(max(0, count - 1) * 4, 20)
-    level, code = _level(score)
-    # A creeper at hugging distance overrides everything.
+    best = max(per_mob, key=lambda item: item[0])
+    threat_score = best[0] * _count_factor(len(hostiles))
+    level, code = _level(threat_score)
     nearest = min(hostiles, key=lambda m: m.get("dist") or 99)
     if nearest.get("name") == "creeper" and (nearest.get("dist") or 99) < 4:
         level, code = "high", "flee"
-    reason = (f"{count} hostile(s), nearest {nearest.get('name')} at "
+    reason = (f"{len(hostiles)} hostile(s), nearest {nearest.get('name')} at "
               f"{nearest.get('dist')} blocks")
-    return Threat(level=level, score=score, code=code, mob=nearest,
-                  count=count, reason=reason)
+    return Threat(level=level, score=threat_score, code=code, mob=nearest,
+                  count=len(hostiles), reason=reason)
 
 
 def _level(score: float):
