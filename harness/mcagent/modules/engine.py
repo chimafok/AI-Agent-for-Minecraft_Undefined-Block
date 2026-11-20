@@ -135,6 +135,18 @@ class Engine:
             self._run_locked("combat", action)
             return None
 
+        # The snapshot can be a second or two old by the time we decide, and
+        # crafting consumes items in between: read the live bag once so the
+        # planner is not acting on a stale count (this exact staleness made it
+        # "craft a table" with 2 planks in the bag).
+        try:
+            live = self.api.observe("inventory")
+            if isinstance(live, dict):
+                snap.data["inventory"] = state_mod.normalize_inventory(live)
+                counts = snap.data["inventory"]["counts"]
+        except (MinecraftError, TransportError, ValueError):
+            pass
+
         task = thinking.plan(snap, goal_item=self.goal_item)
         candidates = resource.candidates(snap, board=self.board, task=task)
         chosen = candidates[0] if candidates else None

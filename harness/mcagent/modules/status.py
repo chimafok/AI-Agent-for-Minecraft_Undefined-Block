@@ -33,6 +33,18 @@ def tick(api, board: Blackboard, *, since: int = 0, step: int = 1,
     return board.publish(world)
 
 
+def normalize_inventory(raw: dict) -> dict:
+    """Rebuild item counts from an inventory payload (counts or None)."""
+    inventory = dict(raw or {})
+    counts = {}
+    for item in inventory.get("items") or []:
+        if isinstance(item, dict) and item.get("name"):
+            key = str(item["name"])
+            counts[key] = counts.get(key, 0) + int(item.get("count") or 0)
+    inventory["counts"] = counts
+    return inventory
+
+
 def _normalize_inventory(world: dict) -> None:
     """Derive item counts from the item list.
 
