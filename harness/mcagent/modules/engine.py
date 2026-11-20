@@ -260,7 +260,9 @@ class Engine:
             return result.get("signal") or {}
         return None
 
-    _COLORS = {"A": "\033[36m", "B": "\033[33m", "C": "\033[32m",
+    # A/B/C in red/cyan/yellow: the three layers are easy to tell apart at a
+    # glance while a run is scrolling.
+    _COLORS = {"A": "\033[31m", "B": "\033[36m", "C": "\033[33m",
                "S": "\033[35m"}
 
     def _show(self, label, **fields):
