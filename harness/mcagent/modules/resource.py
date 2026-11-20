@@ -155,6 +155,136 @@ def tool_candidates(snapshot) -> list[Candidate]:
     return out
 
 
+# The directed route (log -> table -> pickaxe -> ...) is the only thing that
+# knows what to do NEXT; these tables translate one route step into actions.
+BLOCKS_FOR = {
+    "log": ("oak_log", "birch_log", "spruce_log", "jungle_log",
+            "acacia_log", "dark_oak_log", "mangrove_log", "cherry_log",
+            "pale_oak_log"),
+    "stone": ("stone", "cobblestone"),
+    "cobblestone": ("stone", "cobblestone"),
+    "coal": ("coal_ore", "deepslate_coal_ore"),
+    "iron_ore": ("iron_ore", "deepslate_iron_ore"),
+    "raw_iron": ("iron_ore", "deepslate_iron_ore"),
+    "diamond": ("diamond_ore", "deepslate_diamond_ore"),
+}
+# What each route craft consumes, in route-category terms.  The point is to
+# not emit a craft the bag cannot pay for: missing_ingredients would otherwise
+# bounce between replan and the same craft forever.
+RECIPES = {
+    "crafting_table": {"log": 1},
+    "stick": {"log": 1},
+    "wooden_pickaxe": {"log": 1},
+    "stone_pickaxe": {"cobblestone": 3},
+    "furnace": {"cobblestone": 8},
+    "iron_pickaxe": {"iron_ingot": 3},
+}
+_MATERIAL_COUNT = {
+    "log": ("oak_log", "birch_log", "spruce_log", "jungle_log", "acacia_log",
+            "dark_oak_log", "mangrove_log", "cherry_log", "pale_oak_log"),
+    "cobblestone": ("cobblestone",),
+    "iron_ingot": ("iron_ingot",),
+}
+
+
+def material_count(counts: dict, material: str) -> int:
+    names = _MATERIAL_COUNT.get(material, (material,))
+    return sum(int(counts.get(n, 0) or 0) for n in names)
+
+
+def affordable(counts: dict, item: str) -> bool:
+    need = RECIPES.get(item) or {}
+    return all(material_count(counts, m) >= qty for m, qty in need.items())
+
+
+CRAFTABLE = ("crafting_table", "wooden_pickaxe", "stone_pickaxe",
+             "iron_pickaxe", "furnace", "stick", "wooden_sword")
+
+
+def route_candidates(snapshot, task=None) -> list[Candidate]:
+    """Turn the planner's next route step into concrete actions.
+
+    This is the wiring that was missing: thinking.plan() computed the remaining
+    route, but candidates() ignored it, so the agent never crafted a table or
+    upgraded its pickaxe and just re-mined whatever scored highest.
+    """
+    if task is None:
+        return []
+    needs = getattr(task, "needs", None) or {}
+    nxt = str(needs.get("next") or "")
+    if not nxt:
+        return []
+    counts = (snapshot.data.get("inventory") or {}).get("counts") or {}
+    board = getattr(snapshot, "board", None)
+    status = snapshot.data.get("status") or {}
+    pos = status.get("pos")
+    out = []
+
+    # A crafting table must stand next to the bot before anything bigger than
+    # 2x2 can be crafted; place it first, from the bag.
+    if nxt in ("wooden_pickaxe", "stone_pickaxe", "iron_pickaxe",
+               "furnace", "stick", "wooden_sword"):
+        if counts.get("crafting_table") and isinstance(pos, list):
+            px, py, pz = (int(v) for v in pos)
+            out.append(Candidate("place",
+                                 {"item": "crafting_table",
+                                  "pos": [px + 1, py, pz]},
+                                 89.0, "place the crafting table", "route"))
+
+    if nxt in CRAFTABLE:
+        if affordable(counts, nxt):
+            out.append(Candidate("craft", {"item": nxt, "count": 1}, 88.0,
+                                 f"route: craft {nxt}", "route"))
+        else:
+            # Pay for the craft first: collect whichever material is missing.
+            need = RECIPES.get(nxt) or {}
+            for material in need:
+                if material_count(counts, material) >= need[material]:
+                    continue
+                blocks = BLOCKS_FOR.get(material)
+                if not blocks:
+                    continue
+                if board is not None:
+                    for block in board.drops()[:2]:
+                        if str(block.get("name") or "") in blocks:
+                            out.append(Candidate("dig",
+                                                 {"pos": block["pos"],
+                                                  "collect": True},
+                                                 87.0,
+                                                 f"route: dig for {material}",
+                                                 "route"))
+                empty = (board is not None
+                         and board.failure("find_blocks", (0, 0, 0)) == "empty")
+                if not empty:
+                    out.append(Candidate("find_blocks",
+                                         {"types": list(blocks),
+                                          "radius": 48, "limit": 8},
+                                         84.0,
+                                         f"route: find {material}", "route"))
+
+    if nxt in BLOCKS_FOR:
+        wanted = set(BLOCKS_FOR[nxt])
+        if board is not None:
+            for block in board.drops()[:2]:
+                name = str(block.get("name") or "")
+                if name in wanted and block.get("pos"):
+                    out.append(Candidate("dig",
+                                         {"pos": block["pos"], "collect": True},
+                                         86.0, f"route: dig {name}", "route"))
+        empty = (board is not None
+                 and board.failure("find_blocks", (0, 0, 0)) == "empty")
+        if not empty:
+            out.append(Candidate("find_blocks",
+                                 {"types": list(BLOCKS_FOR[nxt]),
+                                  "radius": 48, "limit": 8},
+                                 82.0, f"route: find {nxt}", "route"))
+
+    if nxt in ("iron_ingot",):
+        out.append(Candidate("smelt", {"item": "raw_iron", "count": 1}, 86.0,
+                             "route: smelt raw iron", "route"))
+    return out
+
+
 def cached_gather_candidates(snapshot) -> list[Candidate]:
     """Turn a remembered find_blocks hit into a dig.
 
@@ -196,12 +326,13 @@ def gather_candidates(snapshot) -> list[Candidate]:
     return out
 
 
-def candidates(snapshot, board=None) -> list[Candidate]:
+def candidates(snapshot, board=None, task=None) -> list[Candidate]:
     """All candidates, sorted by priority (board supplies the scan cache)."""
     if snapshot is None:
         return []
     setattr(snapshot, "board", board)
     items = []
+    items.extend(route_candidates(snapshot, task))
     items.extend(supply_candidates(snapshot))
     items.extend(tool_candidates(snapshot))
     items.extend(cached_gather_candidates(snapshot))

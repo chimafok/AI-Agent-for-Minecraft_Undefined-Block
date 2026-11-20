@@ -28,6 +28,51 @@ class Task:
 
 # Which milestone a pinned item belongs to, so the task chain starts in the
 # right place instead of always at "craft a crafting table".
+# Route steps name categories, but the bag holds concrete items (oak_log,
+# birch_log...).  Counting only the literal step name made "log" look forever
+# missing even with a full stack of oak logs, so the route never advanced.
+STEP_GROUPS = {
+    "log": ("oak_log", "birch_log", "spruce_log", "jungle_log", "acacia_log",
+            "dark_oak_log", "mangrove_log", "cherry_log", "pale_oak_log"),
+    "planks": ("oak_planks", "birch_planks", "spruce_planks", "jungle_planks",
+               "acacia_planks", "dark_oak_planks", "mangrove_planks",
+               "cherry_planks", "pale_oak_planks"),
+    "stone": ("stone", "cobblestone", "deepslate"),
+    "cobblestone": ("cobblestone",),
+}
+
+
+_PICKAXES = ("wooden_pickaxe", "stone_pickaxe", "iron_pickaxe",
+             "diamond_pickaxe", "netherite_pickaxe")
+
+
+def step_count(counts: dict, step: str) -> int:
+    """How many of a route step the bag holds, category aware.
+
+    Material steps are also considered done once the tool they gate exists:
+    holding a wooden pickaxe means the log stage is behind us even with an
+    empty log stack, otherwise the route would walk back to logging forever.
+    """
+    names = STEP_GROUPS.get(step)
+    if names:
+        total = sum(int(counts.get(n, 0) or 0) for n in names)
+        if total == 0 and step == "log":
+            if any(counts.get(t) for t in _PICKAXES):
+                total = 1
+        if total == 0 and step in ("stone", "cobblestone"):
+            if any(counts.get(t) for t in _PICKAXES[1:]):
+                total = 1
+        return total
+    total = int(counts.get(step, 0) or 0)
+    if step == "wooden_pickaxe":
+        total += sum(int(counts.get(p, 0) or 0) for p in
+                     ("stone_pickaxe", "iron_pickaxe", "diamond_pickaxe"))
+    if step == "stone_pickaxe":
+        total += sum(int(counts.get(p, 0) or 0) for p in
+                     ("iron_pickaxe", "diamond_pickaxe"))
+    return total
+
+
 ITEM_ROUTES = {
     "wooden_pickaxe": ["log", "crafting_table", "wooden_pickaxe"],
     "stone_pickaxe": ["log", "crafting_table", "wooden_pickaxe", "stone",
@@ -82,7 +127,7 @@ def _directed(snapshot, goal_item: str, completed: set) -> Task:
         return Task(objective=goal_item, kind="item", steps=[goal_item],
                     priority=50.0, reason="directed goal")
     counts = progress.counts(snapshot)
-    remaining = [step for step in route if counts.get(step, 0) <= 0]
+    remaining = [step for step in route if step_count(counts, step) <= 0]
     if not remaining:
         remaining = [goal_item]
     return Task(
