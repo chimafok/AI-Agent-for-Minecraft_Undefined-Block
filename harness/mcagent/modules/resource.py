@@ -172,16 +172,39 @@ BLOCKS_FOR = {
 # not emit a craft the bag cannot pay for: missing_ingredients would otherwise
 # bounce between replan and the same craft forever.
 RECIPES = {
-    "crafting_table": {"log": 1},
-    "stick": {"log": 1},
-    "wooden_pickaxe": {"log": 1},
+    "crafting_table": {"planks": 4},
+    "stick": {"planks": 1},
+    "wooden_pickaxe": {"planks": 3},
     "stone_pickaxe": {"cobblestone": 3},
     "furnace": {"cobblestone": 8},
     "iron_pickaxe": {"iron_ingot": 3},
 }
+# The craft endpoint does NOT build intermediate items, so planks and sticks
+# have to be crafted first (a table wants 4 planks, a pickaxe 3 planks + 2 sticks).
+PLANKS_NEED = {"crafting_table": 4, "wooden_pickaxe": 3, "stick": 1}
+STICKS_NEED = {"wooden_pickaxe": 2}
+_LOG_TO_PLANKS = {
+    "oak_log": "oak_planks", "birch_log": "birch_planks",
+    "spruce_log": "spruce_planks", "jungle_log": "jungle_planks",
+    "acacia_log": "acacia_planks", "dark_oak_log": "dark_oak_planks",
+    "mangrove_log": "mangrove_planks", "cherry_log": "cherry_planks",
+    "pale_oak_log": "pale_oak_planks",
+}
+
+
+def planks_name(counts: dict):
+    """Which planks the bag's logs turn into."""
+    for log, planks in _LOG_TO_PLANKS.items():
+        if counts.get(log, 0) > 0:
+            return planks
+    return None
 _MATERIAL_COUNT = {
     "log": ("oak_log", "birch_log", "spruce_log", "jungle_log", "acacia_log",
             "dark_oak_log", "mangrove_log", "cherry_log", "pale_oak_log"),
+    "planks": ("oak_planks", "birch_planks", "spruce_planks", "jungle_planks",
+               "acacia_planks", "dark_oak_planks", "mangrove_planks",
+               "cherry_planks", "pale_oak_planks"),
+    "stick": ("stick",),
     "cobblestone": ("cobblestone",),
     "iron_ingot": ("iron_ingot",),
 }
@@ -237,6 +260,20 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
                                  89.0, "place the crafting table", "route"))
 
     if nxt in CRAFTABLE:
+        # Intermediate items first: planks, then sticks, then the craft itself.
+        planks_need = PLANKS_NEED.get(nxt, 0)
+        if planks_need and material_count(counts, "planks") < planks_need:
+            pname = planks_name(counts)
+            if pname:
+                out.append(Candidate("craft", {"item": pname, "count": 4},
+                                     91.0, f"route: craft {pname}", "route"))
+                return out
+        sticks_need = STICKS_NEED.get(nxt, 0)
+        if sticks_need and int(counts.get("stick", 0) or 0) < sticks_need:
+            if material_count(counts, "planks") >= 1:
+                out.append(Candidate("craft", {"item": "stick", "count": 4},
+                                     90.0, "route: craft sticks", "route"))
+                return out
         if affordable(counts, nxt):
             out.append(Candidate("craft", {"item": nxt, "count": 1}, 88.0,
                                  f"route: craft {nxt}", "route"))

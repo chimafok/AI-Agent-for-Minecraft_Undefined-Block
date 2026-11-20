@@ -29,7 +29,31 @@ def tick(api, board: Blackboard, *, since: int = 0, step: int = 1,
         include_events=True,
         include_advancements=step % 5 == 1,
     )
+    _normalize_inventory(world)
     return board.publish(world)
+
+
+def _normalize_inventory(world: dict) -> None:
+    """Derive item counts from the item list.
+
+    The server returns ``inventory.counts`` as an empty object on this build
+    and only ``items`` carries the truth.  Every planner reads counts, so build
+    them here once instead of trusting the (empty) field.
+    """
+    inventory = world.get("inventory")
+    if not isinstance(inventory, dict):
+        return
+    counts = dict(inventory.get("counts") or {})
+    for item in inventory.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("name")
+        if not name:
+            continue
+        key = str(name)
+        counts[key] = counts.get(key, 0) + int(item.get("count") or 0)
+    inventory["counts"] = counts
+    world["inventory"] = inventory
 
 
 def status(snapshot: Snapshot | None) -> dict:
@@ -43,7 +67,16 @@ def counts(snapshot: Snapshot | None) -> dict:
     """Shorthand: item counts of a snapshot."""
     if snapshot is None:
         return {}
-    return (snapshot.data.get("inventory") or {}).get("counts") or {}
+    inventory = snapshot.data.get("inventory") or {}
+    counts = inventory.get("counts") or {}
+    if counts:
+        return counts
+    derived = {}
+    for item in inventory.get("items") or []:
+        if isinstance(item, dict) and item.get("name"):
+            key = str(item["name"])
+            derived[key] = derived.get(key, 0) + int(item.get("count") or 0)
+    return derived
 
 
 def position(snapshot: Snapshot | None):
