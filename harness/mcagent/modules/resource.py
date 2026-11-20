@@ -100,6 +100,12 @@ def supply_candidates(snapshot) -> list[Candidate]:
         if counts.get("cobblestone", 0) >= 2 and counts.get("stick", 0) >= 1:
             out.append(Candidate("craft", {"item": "stone_sword", "count": 1},
                                  80.0, "no sword", "supply"))
+    # Torches are not for seeing (the bot probes light tiles): they stop mobs
+    # from spawning inside our own tunnels.
+    has_fuel = counts.get("coal", 0) >= 1 or counts.get("charcoal", 0) >= 1
+    if has_fuel and counts.get("stick", 0) >= 1 and not counts.get("torch"):
+        out.append(Candidate("craft", {"item": "torch", "count": 8},
+                             78.0, "torches to stop spawns", "supply"))
     return out
 
 
