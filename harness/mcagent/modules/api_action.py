@@ -215,6 +215,46 @@ class ActionRunner:
         if lava and (lava.get("dist") or 99) <= 3:
             return _failed("lava_nearby",
                            f"lava {lava.get('dist')} blocks away")
+
+        # Floor safety: digging through into liquid is how a run ends.  Check
+        # the cells under the target first; for a dig right under our feet the
+        # whole fall path matters, not just the next cell.
+        try:
+            from . import probe
+            status = self.api.observe("status", None) or {}
+            feet = status.get("pos")
+            under_target = probe.floor_check(self.api, pos, depth=3)
+        except (MinecraftError, TransportError, ValueError):
+            under_target = {"safe": True, "hazard": None}
+            feet = None
+        hazard = under_target.get("hazard")
+        if hazard in self._LIQUIDS:
+            return _failed("unsafe_floor",
+                           f"digging {pos} opens into {hazard}")
+        if isinstance(feet, list) and len(feet) == 3:
+            at_feet = (int(pos[0]) == int(round(feet[0]))
+                       and int(pos[2]) == int(round(feet[2]))
+                       and int(pos[1]) == int(round(feet[1])) - 1)
+            if at_feet:
+                fall = probe.floor_check(self.api, pos, depth=4)
+                fall_hazard = fall.get("hazard")
+                if fall_hazard in self._LIQUIDS:
+                    return _failed("unsafe_floor",
+                                   f"digging under the feet drops into "
+                                   f"{fall_hazard}")
+                if fall_hazard == "air":
+                    # Count how far the drop goes before something solid.
+                    drop = 0
+                    for entry in fall.get("below") or []:
+                        name = str(entry.get("name") or "")
+                        if name in ("air", "cave_air", "void_air"):
+                            drop += 1
+                        else:
+                            break
+                    if drop >= 3:
+                        return _failed("unsafe_floor",
+                                       f"digging under the feet is a {drop}-block "
+                                       f"fall")
         return None
 
     def _check_place(self, args: dict) -> dict | None:
