@@ -31,9 +31,14 @@ class OreScanner:
 
     The scan runs in small batches so the API stays responsive and the main
     loop keeps acting; results land in ``self.hits`` as they are found.
+
+    Geometry: an axis-aligned cube centred on the bot, |dx|,|dy|,|dz| <= radius
+    (radius 6 -> 13^3 = 2,197 cells).  get_block costs 5-20 ms, so radius 6 is
+    11-44 s of probing while radius 12 would be 78-312 s (1-5 minutes) for a
+    single cube that may not even contain the ore.
     """
 
-    def __init__(self, api, center, targets, *, radius: int = 12,
+    def __init__(self, api, center, targets, *, radius: int = 6,
                  batch: int = 120, board=None):
         self.api = api
         self.center = tuple(int(v) for v in center)
