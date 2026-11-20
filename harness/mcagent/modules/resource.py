@@ -351,10 +351,13 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
                     out.append(Candidate("dig",
                                          {"pos": block["pos"], "collect": True},
                                          86.0, f"route: dig {name}", "route"))
-        # The route knows exactly what it needs, so it ignores the generic
-        # "empty find_blocks" backoff (that backoff is for opportunistic
-        # gathering, not for the objective's own material).
-        if True:
+        # Honour the empty-result backoff here too: with no exposed block the
+        # route would otherwise re-issue the same find_blocks forever.  After
+        # the backoff no candidate is left, so the engine digs down instead
+        # (the material is underground).
+        empty = (board is not None
+                 and board.failure("find_blocks", (0, 0, 0)) == "empty")
+        if not empty:
             out.append(Candidate("find_blocks",
                                  {"types": list(BLOCKS_FOR[nxt]),
                                   "radius": 48, "limit": 8},
