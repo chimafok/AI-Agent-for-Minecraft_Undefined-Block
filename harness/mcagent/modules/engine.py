@@ -151,9 +151,15 @@ class Engine:
                     lava_text = f"岩浆 {lava.get('dist')} 格"
             except (MinecraftError, TransportError, ValueError):
                 pass
+        ents = world.get("entities")
+        ent_count = len(ents) if isinstance(ents, list) else "?"
+        errors = world.get("errors") or {}
+        err_text = (" 观察失败：" + "、".join(f"{k}" for k in errors)
+                    if errors else "")
         self._show("A", 观察=f"位置{pos_text} 血{liquify(status_block.get('health'))} "
                             f"饥饿{liquify(status_block.get('food'))} "
-                            f"背包[{bag_text}] 威胁={threat_text}"
+                            f"背包[{bag_text}] 威胁={threat_text} "
+                            f"实体{ent_count}个{err_text}"
                             + (f" 危险：{lava_text}" if lava_text else ""),
                    原因=threat.reason or None)
         self.record({"type": "trace", "step": self.step, "threat": {

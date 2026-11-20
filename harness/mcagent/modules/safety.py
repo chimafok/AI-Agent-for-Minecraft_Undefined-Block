@@ -100,8 +100,11 @@ def evaluate(snapshot, *, api=None, check_sight: bool = False) -> Threat:
     health = health if isinstance(health, (int, float)) else 20
     armed = _has_weapon(counts)
 
+    raw_entities = world.get("entities") or []
+    if isinstance(raw_entities, dict):
+        raw_entities = raw_entities.get("entities") or []
     hostiles = []
-    for entity in world.get("entities") or []:
+    for entity in raw_entities:
         if not isinstance(entity, dict):
             continue
         if entity.get("type") != "hostile" and entity.get("name") not in TYPE_SCORE:

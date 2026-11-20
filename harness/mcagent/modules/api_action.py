@@ -253,6 +253,25 @@ class ActionRunner:
             x, y, z = (int(v) for v in here)
             if y <= target_y:
                 break
+            # Confirm the cell under the feet is diggable before digging: an air
+            # gap (standing on a ledge) is what produced nothing_to_dig loops.
+            under = self._safe_probe([x, y - 1, z])
+            under_name = str(under.get("name") or "")
+            if under_name in ("air", "cave_air", "void_air", "unknown", ""):
+                side = None
+                for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    probe_cell = self._safe_probe([x + dx, y, z + dz])
+                    if str(probe_cell.get("name") or "") in (
+                            "air", "cave_air", "void_air"):
+                        continue
+                    side = [x + dx, y, z + dz]
+                    break
+                if side is None:
+                    return _failed("blocked", "no ground to dig under the feet")
+                stepped = self._call("move_to", {"pos": side, "range": 0})
+                if stepped.get("status") != "success":
+                    return stepped
+                continue
             for depth in range(1, 4):
                 cell = [x, y - depth, z]
                 block = self._safe_probe(cell)
