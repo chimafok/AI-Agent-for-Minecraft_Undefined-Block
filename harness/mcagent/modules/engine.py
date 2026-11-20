@@ -171,6 +171,23 @@ class Engine:
 
         urgent = self.board.pop_urgent()
         threat = urgent or safety.evaluate(snap)
+
+        # In water the walk controller only bobs in place; swim to the shore
+        # before doing anything else.
+        if (status_block.get("in_water") or status_block.get("swimming")
+                or status_block.get("oxygen") is not None
+                and isinstance(status_block.get("oxygen"), (int, float))
+                and status_block.get("oxygen") < 300):
+            step = None
+            try:
+                from . import navigation
+                step = navigation.swim_out(self.api, status_block)
+            except (MinecraftError, TransportError, ValueError):
+                step = None
+            if step:
+                self._show("B", 计划="游出水面", 理由="在水里", 参数=step[1])
+                self._run_locked("navigate", step)
+                return None
         counts = (world.get("inventory") or {}).get("counts") or {}
         # Show whatever actually matters right now; a fixed key list hid the
         # logs and planks that the route was waiting for.

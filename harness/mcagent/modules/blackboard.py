@@ -45,7 +45,8 @@ class Blackboard:
             "failed_targets": {},      # (kind, pos) -> (code, at)
             "known_stations": {},      # name -> [pos, ...]
             "known_drops": [],
-        "urgent": None,         # [{name, pos, dist}]
+        "urgent": None,
+        "search_stage": 0,         # [{name, pos, dist}]
             "completed": set(),        # finished objective ids
             "loop_history": [],        # recent (action, error) for loop detection
         }
@@ -166,6 +167,21 @@ class Blackboard:
     def drops(self) -> list:
         with self._lock:
             return list(self.cache["known_drops"])
+
+    def next_search_radius(self, radius: int) -> int:
+        """Remember how far the last search reached so the next one widens."""
+        with self._lock:
+            stage = int(self.cache.get("search_stage") or 0)
+            self.cache["search_stage"] = stage + 1
+            return radius
+
+    def search_stage(self) -> int:
+        with self._lock:
+            return int(self.cache.get("search_stage") or 0)
+
+    def reset_search_stage(self) -> None:
+        with self._lock:
+            self.cache["search_stage"] = 0
 
     def reset_for_new_position(self) -> None:
         """Drop every cache that only made sense around the old position.

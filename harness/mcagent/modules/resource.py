@@ -486,10 +486,17 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
         empty = (board is not None
                  and board.failure("find_blocks", (0, 0, 0)) == "empty")
         if not empty:
+            # Widen the net step by step: the nearest block first (16), then a
+            # medium sweep (32), only then the far one (48).  Starting at 48
+            # every time picked the same distant tree and the nearest hits were
+            # never the ones chosen.
+            stage = board.search_stage() if board is not None else 0
+            radius = (16, 32, 48)[min(stage, 2)]
             out.append(Candidate("find_blocks",
                                  {"types": list(BLOCKS_FOR[nxt]),
-                                  "radius": 48, "limit": 8},
-                                 82.0, f"route: find {nxt}", "route"))
+                                  "radius": radius, "limit": 8},
+                                 82.0, f"route: find {nxt} r={radius}",
+                                 "route"))
 
     if nxt in ("iron_ingot",):
         stuck = (board is not None and board.failure("smelt", (0, 0, 0)))
@@ -616,10 +623,12 @@ def gather_candidates(snapshot) -> list[Candidate]:
             out.append(Candidate("dig", {"pos": near["pos"], "collect": True},
                                  72.0, f"nearby {near['name']}", "gather"))
         elif board is not None and board.failure("find_blocks", (0, 0, 0)) != "empty":
+            stage = board.search_stage()
+            radius = (16, 32)[min(stage, 1)]
             out.append(Candidate("find_blocks",
                                  {"types": list(GATHER_BLOCKS["log"]),
-                                  "radius": 16, "limit": 6},
-                                 60.0, "nearby wood", "gather"))
+                                  "radius": radius, "limit": 6},
+                                 60.0, f"nearby wood r={radius}", "gather"))
     return out
 
 
