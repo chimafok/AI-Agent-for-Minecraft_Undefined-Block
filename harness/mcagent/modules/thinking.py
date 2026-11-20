@@ -127,7 +127,14 @@ def _directed(snapshot, goal_item: str, completed: set) -> Task:
         return Task(objective=goal_item, kind="item", steps=[goal_item],
                     priority=50.0, reason="directed goal")
     counts = progress.counts(snapshot)
-    remaining = [step for step in route if step_count(counts, step) <= 0]
+    # Walk from the LAST satisfied step forward, not from the first unsatisfied
+    # one: holding iron ingots means the ore and smelting stages are behind us
+    # even though the bag has no ore left.
+    last_done = -1
+    for index, step in enumerate(route):
+        if step_count(counts, step) > 0:
+            last_done = index
+    remaining = route[last_done + 1:]
     if not remaining:
         remaining = [goal_item]
     return Task(
