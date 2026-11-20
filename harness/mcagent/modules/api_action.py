@@ -428,9 +428,10 @@ class ActionRunner:
                     dist = ((pos[0] - here[0]) ** 2
                             + (pos[1] - here[1]) ** 2
                             + (pos[2] - here[2]) ** 2) ** 0.5
-            if dist is not None and dist > 8:
-                # The target is real but far: walk there instead of reporting
-                # too_far (that only made the planner re-pick the same tree).
+            if dist is not None and dist > 4:
+                # Reach is about 4.5 blocks (and vertical distance counts):
+                # anything farther must be walked to, otherwise the dig answers
+                # out_of_reach forever.
                 walked = self._call("move_to", {"pos": pos, "range": 2})
                 if walked.get("status") != "success":
                     return walked
