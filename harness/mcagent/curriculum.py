@@ -13,9 +13,11 @@ from .recovery import local_route, spatial_attempt
 from .skills.combat import DEFENSE_REACH, defense_attack, has_weapon, nearby_hostiles, nearby_threat, weapon_recipe
 from .skills.memory import SkillMemory
 from .skills.mining import MINED_MATERIALS, ORE_APPROACH_TIMEOUT_MS, ORE_MATERIALS, drop_item, failed_ore_route, in_blocked_vein
-from .skills.navigation import (MAX_DESCENT, MAX_ORE_DESCENT, WALK_SUPPORT, WATER_BLOCKS, can_descend, chunk_at, crosses_water, descent_step,
-                                enemy_gap, escape_route, escape_runs, local_exits, mining_floor, mining_stance, pickup_step, return_step,
-                                scout_destinations)
+from .skills.navigation import (HAZARD_BLOCKS, MAX_DESCENT, MAX_ORE_DESCENT, SCOUT_RETURN_RADIUS, WALK_SUPPORT, WATER_BLOCKS,
+                                WAYPOINT_RADIUS, can_descend, chunk_at, crosses_water, descent_step,
+                                enemy_gap, escape_route, escape_runs, frontier_distance, local_exits,
+                                mining_floor, mining_stance, ore_approach_cost, pickup_step, return_step,
+                                scout_destinations, terrain_damage, waypoint_cells, waypoint_walk)
 from .skills.smelting import smelt
 from .skills.swimming import in_water, shore_probe, swim_control, swim_obstruction
 from .skills.workstations import WORKSTATION_REACH, failed_crafting_table, placement, stations, within_reach
@@ -76,6 +78,11 @@ class SkillLibrary:
         self.deferred_targets = {(kind, tuple(location)) for kind, location in observation.get("deferred_targets", [])}
         self.surveyed_chunks = {tuple(cell) for cell in observation.get("surveyed_chunks", [])}
         self.wet_scouts = {tuple(cell) for cell in observation.get("wet_scouts", [])}
+        self.blocked_scout_edges = {(tuple(start), tuple(end))
+                                    for start, end in observation.get("blocked_scout_edges", [])}
+        self.scout_anchors = {chunk_at(point): point for point in observation.get("scout_anchors", [])}
+        self.surveys = {(tuple(types), radius) for types, radius in observation.get("surveys", [])}
+        self.damaging_cells = {tuple(cell) for cell in observation.get("damaging_cells", [])}
         self.dry_retreat = observation.get("dry_retreat")
         self.gathering = observation.get("gathering") or {}
         self.survey_chunk = chunk_at(pos) if self.feet else None
@@ -311,9 +318,13 @@ class SkillLibrary:
             return [step]
         if approaches:
             return approaches[:6]
-        attempted = {row["args"].get("radius") for row in self.recent if row.get("action") == "find_blocks"
-                     and row["args"].get("types") == list(types)
-                     and tuple(row.get("survey_chunk") or self.survey_chunk or ()) == (self.survey_chunk or ())}
+        if distant and (step := self.seek_ore(item, distant)):
+            return [step]
+        attempted = {radius for scanned, radius in self.surveys if scanned == types}
+        attempted.update(row["args"].get("radius") for row in self.recent
+                         if row.get("action") == "find_blocks" and not row.get("error")
+                         and row["args"].get("types") == list(types)
+                         and tuple(row.get("survey_chunk") or ()) == self.survey_chunk)
         for radius in SEARCH_RADII:
             if radius not in attempted:
                 return [SkillStep("survey", item, "find_blocks", {"types": list(types), "radius": radius, "limit": 24})]
@@ -332,6 +343,73 @@ class SkillLibrary:
     def terrain_blocks(self):
         return {tuple(block["pos"]): block for block in rank_targets(
             self.world, radius=5, include_open_cells=True, limit=256) if block["kind"] == "block"}
+
+    @cached_property
+    def waypoint_blocks(self):
+        return {tuple(block["pos"]): block for block in rank_targets(
+            self.world, radius=WAYPOINT_RADIUS + 1, include_open_cells=True, limit=800) if block["kind"] == "block"}
+
+    @cached_property
+    def hazardous_footing(self):
+        cells = set(self.damaging_cells)
+        for (x, y, z), block in self.waypoint_blocks.items():
+            if block["name"] in HAZARD_BLOCKS:
+                cells.update(((x, y, z), (x, y + 1, z)))
+        return cells
+
+    def seek_ore(self, item, ores):
+        if not self.feet or self.world["status"].get("on_ground") is False:
+            return None
+        pos = self.world["status"]["pos"]
+        nearby = []
+        for landing, missing in waypoint_cells(pos, self.waypoint_blocks, self.hazardous_footing | self.liquids):
+            if not crosses_water(pos, landing, self.liquids):
+                center = (landing[0] + 0.5, landing[1], landing[2] + 0.5)
+                nearby.append((landing, center, dist(pos, center) * 0.25 + missing * 0.8))
+        active = self.gathering.get("pos") if self.gathering.get("phase") == "ore" and self.gathering.get("item") == item else None
+        ordered = sorted(ores, key=lambda ore: (list(ore) != list(active or ()), ore_approach_cost(pos, ore)))
+        for ore in ordered[:6]:
+            original_cost = ore_approach_cost(pos, ore)
+            options = [(ore_approach_cost(center, ore) + cost, landing) for landing, center, cost in nearby
+                       if center[1] >= ore[1] - 2 and ore_approach_cost(center, ore) < original_cost - 0.25]
+            for _, landing in sorted(options):
+                step = SkillStep("seek_ore", item, "move_to", waypoint_walk(landing), ore=tuple(ore))
+                if self.allowed(step):
+                    return step
+        return None
+
+    def ground_danger(self):
+        if not self.feet or self.world["status"].get("on_ground") is False:
+            return None
+        if source := terrain_damage(self.world):
+            return source
+        if self.feet in self.damaging_cells:
+            return "unsafe_ground"
+        x, y, z = self.feet
+        underfoot = {(x, y - 1, z), (x, y, z)}
+        if any(block.get("name") in HAZARD_BLOCKS and tuple(block["pos"]) in underfoot
+               for block in self.world["blocks"]) and self.feet in self.hazardous_footing:
+            return "unsafe_ground"
+        return None
+
+    def leave_hazard(self, source):
+        pos = self.world["status"]["pos"]
+        avoided = self.hazardous_footing | self.liquids
+        probe = None
+        for action, args in local_exits(self.feet, self.terrain_blocks, self.counts,
+                                        lambda a, k: self.terrain_allowed("leave_hazard", source, a, k),
+                                        (), away=self.feet):
+            if action == "control" and tuple(args["land_at"]) not in avoided:
+                return SkillStep("leave_hazard", source, action, {**args, "check_landing": True})
+            if action == "get_block" and probe is None:
+                probe = SkillStep("leave_hazard", source, action, args)
+        waypoints = waypoint_cells(pos, self.waypoint_blocks, avoided)
+        for landing, _ in sorted(waypoints, key=lambda cell: (crosses_water(pos, cell[0], self.liquids),
+                                                               dist(pos, cell[0]) + cell[1] * 0.5)):
+            step = SkillStep("leave_hazard", source, "move_to", waypoint_walk(landing))
+            if self.allowed(step):
+                return step
+        return probe
 
     @cached_property
     def liquids(self):
@@ -487,12 +565,29 @@ class SkillLibrary:
             return []
         destinations = scout_destinations(pos)
         if towards:
-            destinations.sort(key=lambda point: min(dist(point, (p[0], p[2])) for p in towards))
-        steps = [SkillStep("scout", item, "move_to", {"x": x, "z": z, "range": 2,
-                                                    "arrive_within": 3, "scout": True})
-                 for x, z in destinations if chunk_at((x, 0, z)) not in self.surveyed_chunks | self.wet_scouts
-                 and not crosses_water(pos, (x, pos[1], z), self.liquids)]
-        return [step for step in steps if self.allowed(step)]
+            near = min(towards, key=lambda ore: ore_approach_cost(pos, ore))
+            destinations.sort(key=lambda point: dist(point, (near[0], near[2])))
+        origin = chunk_at(pos)
+        unvisited, junctions = [], []
+        for x, z in destinations:
+            cell = chunk_at((x, 0, z))
+            if cell in self.wet_scouts or (origin, cell) in self.blocked_scout_edges:
+                continue
+            destination = (x, pos[1], z)
+            args = {"x": x, "z": z, "range": 2, "arrive_within": 3, "scout": True}
+            if anchor := self.scout_anchors.get(cell):
+                if dist(pos, anchor) <= SCOUT_RETURN_RADIUS and tuple(anchor) not in self.hazardous_footing:
+                    destination = anchor
+                    args = {**waypoint_walk(anchor), "scout": True}
+            step = SkillStep("scout", item, "move_to", args)
+            if crosses_water(pos, destination, self.liquids) or not self.allowed(step):
+                continue
+            if cell not in self.surveyed_chunks:
+                unvisited.append(step)
+            elif (distance := frontier_distance(cell, self.surveyed_chunks, self.blocked_scout_edges,
+                                                from_chunk=origin)) is not None:
+                junctions.append((distance, step))
+        return unvisited or [step for _, step in sorted(junctions, key=lambda option: option[0])]
 
     def hunt(self, item):
         target = task_graph.KILL_DROPS[item]["target"]
@@ -550,6 +645,12 @@ class CurriculumPlanner:
                               "model_calls": self.model_calls}
             raise PlanBlocked("No direction made progress out of the water")
         objective = goal or self.active_objective or "exploration"
+        if danger := skills.ground_danger():
+            if step := skills.leave_hazard(danger):
+                return self._choose(goal, [(Task(objective, "leave_hazard", [step]), step)], False, skills.recent)
+            self.last_info = {"source": "skill", "objective": objective, "subtask": "leave_hazard",
+                              "model_calls": self.model_calls}
+            raise PlanBlocked(f"No verified way off damaging terrain ({danger})")
         if defense := skills.defend(threat, hostiles):
             task = Task(objective, "defend", defense)
             return self._choose(goal, [(task, step) for step in defense], False, skills.recent)
@@ -633,7 +734,7 @@ class CurriculumPlanner:
                         feedback.append(entry)
                     options = [{"id": i, "objective": task.objective, "subtask": task.subtask,
                                 "skill": step.skill, "target": step.target,
-                                "position": ([step.args["x"], step.args["z"]] if step.args.get("scout")
+                                "position": ([step.args["x"], step.args["z"]] if step.args.get("scout") and "x" in step.args
                                              else step.args.get("pos")),
                                 "verified_uses": self.memory.count(step.skill, step.target, step.action)}
                                for i, (task, step) in enumerate(candidates)]

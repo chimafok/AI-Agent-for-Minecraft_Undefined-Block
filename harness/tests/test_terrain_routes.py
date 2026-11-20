@@ -5,7 +5,7 @@ from math import dist
 from pathlib import Path
 from unittest import TestCase
 
-from mcagent.curriculum import CurriculumPlanner
+from mcagent.curriculum import CurriculumPlanner, SkillLibrary
 from mcagent.runner import FakeAPI, Runner
 from mcagent.skills.navigation import descent_step, load_access_parents
 from test_curriculum import snapshot
@@ -77,6 +77,35 @@ class TerrainRouteTest(TestCase):
         result = CurriculumPlanner(goal_item="raw_iron").decide(obs)
         self.assertEqual(result["reason"], "open_ore_access raw_iron")
         self.assertEqual(result["args"]["pos"], [1, 50, 0])
+
+    def test_scout_revisits_a_junction_and_water_only_blocks_one_entrance(self):
+        obs = snapshot([0.5, 64, 0.5], blocks=[])
+        obs["surveyed_chunks"] = [(0, 0), (0, -1)]
+        obs["blocked_scout_edges"] = [((0, 0), neighbor) for neighbor in ((1, 0), (-1, 0), (0, 1))]
+        obs["scout_anchors"] = [[3, 64, -2]]
+        action = SkillLibrary(obs).scout("raw_iron")[0]
+        self.assertEqual(action.args["pos"], [3, 64, -2])
+        self.assertTrue(action.args["waypoint"])
+        obs["world"]["status"]["pos"] = [24.5, 64, 24.5]
+        options = SkillLibrary(obs).scout("raw_iron", [(24, 50, 8)])
+        self.assertEqual((options[0].args["x"], options[0].args["z"]), (24, 8))
+
+    def test_runner_reuses_a_survey_from_the_same_station_until_it_expires(self):
+        api = TerrainGame()
+        api.pos = [0.5, 64, 0.5]
+        api.terrain = {}
+        now = 0
+        with tempfile.TemporaryDirectory() as directory:
+            planner = CurriculumPlanner(goal_item="raw_iron")
+            runner = Runner(api, planner, clock=lambda: now, log_file=Path(directory) / "survey.jsonl")
+            before = runner.observe(1)
+            scan = planner.decide(before)
+            successful = runner.executor.execute(scan, runner.world)
+            runner._record_effect(scan, successful, 1)
+            runner.recent.clear()
+            self.assertEqual(planner.decide(runner.observe(2))["args"]["radius"], 48)
+            now = 31
+            self.assertEqual(planner.decide(runner.observe(3))["args"]["radius"], 24)
 
     def test_mining_skips_the_face_next_to_observed_water(self):
         obs = snapshot([0.5, 64, 0.5], counts={"stone_pickaxe": 1},

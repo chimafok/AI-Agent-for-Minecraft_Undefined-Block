@@ -1,5 +1,6 @@
 """Plan horizontal exploration and verified local routes through terrain."""
 import json
+from collections import deque
 from heapq import heappop, heappush
 from itertools import count
 from math import atan2, dist, floor
@@ -12,10 +13,14 @@ from .survival import SOLID_FLOORS
 MAX_DESCENT = 16
 MAX_ORE_DESCENT = 36
 MAX_LOCAL_DROP = 3
+WAYPOINT_RADIUS = 8
+SCOUT_RETURN_RADIUS = 32
 LOCAL_ROUTE_LENGTH = 5
 ESCAPE_RUN_LENGTH = 4
 OPEN = {"air", "cave_air"}
 WATER_BLOCKS = ("water", "bubble_column", "kelp", "kelp_plant", "seagrass", "tall_seagrass")
+HAZARD_BLOCKS = ("magma_block", "campfire", "soul_campfire", "lava", "fire", "soul_fire", "cactus")
+TERRAIN_DAMAGE = {"hot_floor", "in_fire", "campfire", "lava", "cactus"}
 TERRAIN = {"stone", "deepslate", "andesite", "granite", "diorite", "tuff",
            "dirt", "grass_block", "cobblestone", "cobbled_deepslate"}
 WALK_SUPPORT = TERRAIN | SOLID_FLOORS
@@ -33,6 +38,37 @@ def scout_destinations(pos):
     x, z = chunk_at(pos)
     return [((x + dx) * 16 + 8, (z + dz) * 16 + 8)
             for dx, dz in ((1, 0), (0, 1), (-1, 0), (0, -1))]
+
+
+def survey_cell(pos):
+    return tuple(floor(axis / 8) for axis in pos)
+
+
+def terrain_damage(world):
+    for event in reversed(world.get("events", {}).get("events", [])):
+        if event.get("type") in {"death", "spawn", "respawn"}:
+            break
+        source = event.get("source")
+        if event.get("type") == "hurt" and isinstance(source, str) and source in TERRAIN_DAMAGE:
+            return source
+    return None
+
+
+def frontier_distance(start, visited, blocked, *, from_chunk):
+    """Number of known chunks to cross to another unexplored frontier."""
+    pending = deque([(start, 0)])
+    seen = {start, from_chunk}
+    while pending:
+        origin, steps = pending.popleft()
+        for dx, dz in SIDES:
+            target = (origin[0] + dx, origin[1] + dz)
+            if (origin, target) in blocked or target in seen:
+                continue
+            if target not in visited:
+                return steps + 1
+            seen.add(target)
+            pending.append((target, steps + 1))
+    return None
 
 
 def crosses_water(origin, goal, liquids):
@@ -59,6 +95,31 @@ def can_descend(feet, goal, *, max_depth=MAX_DESCENT):
 
 def local_walk(landing):
     return {"pos": list(landing), "range": 0.5, "arrive_within": 0.9, "land_on_block": True}
+
+
+def waypoint_walk(landing):
+    return {**local_walk(landing), "waypoint": True}
+
+
+def waypoint_cells(pos, blocks, avoided, *, radius=WAYPOINT_RADIUS):
+    """Stage on observed dry floors. The executor checks the landing and headroom."""
+    origin = tuple(map(floor, pos))
+    for (x, y, z), support in blocks.items():
+        landing = (x, y + 1, z)
+        center = (x + 0.5, y + 1, z + 0.5)
+        if (landing in avoided or landing == origin or not dry_support(support)
+                or dist(pos, center) > radius):
+            continue
+        clearance = (landing, (x, y + 2, z))
+        if all(cell not in blocks or blocks[cell]["name"] in OPEN for cell in clearance):
+            yield landing, sum(cell not in blocks for cell in clearance)
+
+
+def ore_approach_cost(pos, ore):
+    x, y, z = map(floor, pos)
+    horizontal = dist((x, z), (ore[0], ore[2]))
+    depth = max(0, y - ore[1])
+    return 2 * max(0, horizontal - 8) + max(0, depth - MAX_ORE_DESCENT) + 0.05 * (horizontal + depth)
 
 
 def local_control(origin, landing, *, sprint=False):

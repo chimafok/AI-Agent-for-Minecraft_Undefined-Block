@@ -504,6 +504,37 @@ class ExecutorTest(TestCase):
         self.assertEqual(result["verification"]["actual_pos"], [1.5, 63, -0.5])
         self.assertEqual([args.get("forward", False) for args in api.actions], [True, True, False])
 
+    def test_hot_floor_takes_priority_and_checks_the_dry_endpoint_before_moving(self):
+        from mcagent.curriculum import CurriculumPlanner
+        from mcagent.skills.navigation import waypoint_walk
+
+        class Ledge(FakeAPI):
+            pos = [0.5, 64, 0.5]
+
+            def observe(self, name, args=None):
+                if name == "get_block":
+                    return {"pos": args["pos"], "name": "stone" if args["pos"] == [2, 63, 0] else "air"}
+                result = super().observe(name, args)
+                if name == "status":
+                    result.update(pos=self.pos, on_ground=True, in_water=False)
+                if name == "find_blocks":
+                    result = {"blocks": [{"pos": [2, 63, 0], "name": "stone"}]}
+                return result
+
+            def act(self, name, args):
+                self.actions.append(args)
+                self.pos = [2.5, 64, 0.5]
+                return {"pos": self.pos}
+
+        api, world, executor = self.make_executor(Ledge())
+        world["events"]["events"] = [{"seq": 1, "type": "hurt", "source": "hot_floor"}]
+        action = CurriculumPlanner(goal_item="raw_iron").decide({"world": world})
+        self.assertEqual(action, {"reason": "leave_hazard hot_floor", "action": "move_to",
+                                  "args": waypoint_walk((2, 64, 0))})
+        result = executor.execute(action, world)
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(api.actions, [{"pos": [2, 64, 0], "range": 0.5, "timeout": 2000, "stop_on": ["death"]}])
+
     def test_entity_pickup_target_is_refreshed_by_id(self):
         class DropAPI(FakeAPI):
             entity_pos = [2, 64, 0]

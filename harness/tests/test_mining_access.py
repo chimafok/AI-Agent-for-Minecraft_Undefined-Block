@@ -160,6 +160,43 @@ class MiningAccessTest(TestCase):
                          [("move_to", [1, 50, 0]), ("dig", list(api.ore))])
         self.assertEqual(api.items["raw_iron"], 1)
 
+    def test_stages_towards_the_same_ore_before_opening_the_descent(self):
+        class SurfaceRoute(BuriedOre):
+            ore = (10, 57, 1)
+
+            def __init__(self):
+                super().__init__()
+                self.pos = [0.5, 67, 0.5]
+                self.terrain = {self.ore: "iron_ore", (10, 56, 1): "stone",
+                                (10, 58, 1): "air", (10, 59, 1): "air", (10, 60, 1): "air"}
+                for x in range(13):
+                    y = 67 - max(0, x - 2)
+                    self.terrain[x, y - 1, 0] = "stone"
+                    for height in range(y, y + 4):
+                        self.terrain[x, height, 0] = "air"
+
+            def act(self, name, args):
+                if name == "move_to" and tuple(args["pos"]) == self.ore:
+                    raise MinecraftError("path_not_found", "The route must lead to a standing point")
+                if name == "control":
+                    x, y, z = map(floor, self.pos)
+                    landing = [x - round(sin(args["yaw"])), y, z - round(cos(args["yaw"]))]
+                    return super().act("move_to", {"pos": landing})
+                return super().act(name, args)
+
+        api = SurfaceRoute()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "surface.jsonl"
+            runner = Runner(api, CurriculumPlanner(goal_item="raw_iron"), goal_item="raw_iron", max_steps=32,
+                            sleep=lambda _: None, log_file=path)
+            result = runner.run()
+            traces = [row for line in path.read_text("utf-8").splitlines() if (row := json.loads(line))["type"] == "trace"]
+        self.assertEqual(result, "complete", [(row["decision"], row["error"]) for row in traces])
+        self.assertEqual(traces[0]["decision"]["reason"], "seek_ore raw_iron")
+        self.assertEqual(traces[0]["planning"]["ore"], list(api.ore))
+        self.assertTrue(any(row["decision"]["reason"] == "open_ore_access raw_iron" for row in traces))
+        self.assertEqual(api.items["raw_iron"], 1)
+
     def test_resumes_tracking_the_mined_drop_and_walks_around_a_same_level_wall(self):
         class DroppedOre(BuriedOre):
             ore = (0, 64, -1)

@@ -21,7 +21,9 @@ python -B -m mcagent.runner --offline-demo --goal-advancement minecraft:story/mi
 
 陆上有近身敌怪时沿用 Mindcraft 的避敌和短打流程。无剑斧、血量低或被夹击时优先撤退。路线可以转弯和下阶，直路每段最多四格。API 支持 `held_controls` 时用 `control` 保持前进，抵达中途站位时刷新敌怪位置，确认下一段净空后接续按键。遇到偏离、进水或找不到安全路线时结束当前控制。附近有怪且工作台和材料齐备时先制作石剑或木剑。[Mindcraft `avoidEnemies`](https://github.com/mindcraft-bots/mindcraft/blob/develop/src/agent/library/skills.js#L1445-L1469)
 
-当前区块找不到所需材料时，先做逐级扩大的方块查询，再用官方 `move_to` 向尚未到访的相邻区块探索。避开已观察到的水路，只有确认角色落在陆地上才算到达。把角色带入水里的矿脉和探索方向会记入 `wet_ores` 与 `wet_scouts`。所有候选方向都走不通时，轨迹记录 `plan_blocked`。
+矿脉超出下探范围时，优先确认朝向矿脉的干燥站位，走到站位后接回同一矿脉。高差过大时优先寻找更低的站位。当前范围找不到可接近的矿时，逐级扩大查询，短时间内复用同一位置和高度的查询结果。探索失败和涉水记录对应的入口，暂时避开该段路线。已到访的区块如果能通往未探索区域，优先返回记录的干燥站位，再从该方向继续探索。无路可走时，`plan_blocked` 日志包含最后一次观察。[Voyager 定向探索](https://github.com/MineDojo/Voyager/blob/main/voyager/control_primitives/exploreUntil.js)
+
+收到 `hot_floor` 等地形伤害时优先离开受伤格。短撤离沿用已确认的相邻落脚点，距离稍远时会先重新检查支撑、脚位及头顶净空。受伤格短时间内避开，离开后可接着处理原任务。[Mindcraft `self_preservation`](https://github.com/mindcraft-bots/mindcraft/blob/develop/src/agent/modes.js)
 
 进入水域后，规划器先安排 `leave_water`。通过官方 `control` 上浮，再朝确认过的岸边游。在两格间反复往返时记录 `swim_cycle` 并换一个岸点或方向。看不到岸时，每个方向探索一段后会重新选择。氧气不足时优先检查头顶，确认是工具可挖的障碍后清理，再重试上浮。[Mindcraft `unstuck`](https://github.com/mindcraft-bots/mindcraft/blob/develop/src/agent/modes.js#L1222-L1304) · [Minecraft Agent API `/control`](https://github.com/Zyzzyva0381/mc-agent-api/blob/main/docs/API.md#416-底层键位控制绕过寻路)
 

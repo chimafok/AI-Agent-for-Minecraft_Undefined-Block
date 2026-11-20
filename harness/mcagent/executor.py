@@ -16,8 +16,9 @@ from .recovery import sanitize
 from .skills.combat import attacker_ids, nearby_hostiles, within_defense_reach
 from .skills.crafting import prepare_craft
 from .skills.mining import MINED_MATERIALS, drop_item
-from .skills.navigation import (ESCAPE_RUN_LENGTH, MAX_LOCAL_DROP, OPEN, dry_support, enemy_gap, escape_runs,
-                                local_control, scout_destinations, step_clearance)
+from .skills.navigation import (ESCAPE_RUN_LENGTH, MAX_LOCAL_DROP, OPEN, SCOUT_RETURN_RADIUS, WAYPOINT_RADIUS,
+                                chunk_at, dry_support, enemy_gap, escape_runs, local_control, scout_destinations,
+                                step_clearance)
 from .skills.swimming import in_water, swim_progress
 from .skills.survival import check_status, prepare_item_action
 from .task_graph import TOOL_FOR_BLOCK, has_tool
@@ -36,7 +37,7 @@ _ARGUMENTS = {
     "craft": {"item", "count", "station_pos"},
     "dig": {"pos", "x", "y", "z", "collect", "timeout", "expected_item"},
     "move_to": {"pos", "x", "y", "z", "range", "timeout", "entity_id", "arrive_within", "scout",
-                "land_on_block", "retreat", "escape_from"},
+                "land_on_block", "retreat", "escape_from", "waypoint"},
     "control": {"forward", "jump", "sprint", "yaw", "ms", "land_at", "shore_at", "swim_search",
                 "check_landing", "escape_from", "escape_route"},
     "place": {"item", "pos", "x", "y", "z", "timeout"},
@@ -243,11 +244,6 @@ class ActionManager:
         return target
 
     def _check_local_landing(self, world, origin, landing, stride, *, known, parallel=False):
-        def block_at(cell):
-            if cell not in known:
-                known[cell] = self._observe(world, "get_block", {"pos": list(cell)})
-            return known[cell]
-
         x, y, z = origin
         sx, sy, sz = landing
         dx, dz = (sx - x) // stride, (sz - z) // stride
@@ -256,6 +252,14 @@ class ActionManager:
             bx, bz = x + step * dx, z + step * dz
             floors.append((bx, sy - 1, bz))
             clearance.extend(step_clearance(origin, (bx, sy, bz)))
+        self._check_footing(world, floors, clearance, known=known, parallel=parallel)
+
+    def _check_footing(self, world, floors, clearance, *, known, parallel=False):
+        def block_at(cell):
+            if cell not in known:
+                known[cell] = self._observe(world, "get_block", {"pos": list(cell)})
+            return known[cell]
+
         missing = [cell for cell in dict.fromkeys(floors + clearance) if cell not in known]
         if parallel and len(missing) > 1:
             requests = [{"pos": list(cell)} for cell in missing]
@@ -267,9 +271,9 @@ class ActionManager:
                 record_observation(world, "get_block", block, args=args)
                 known[cell] = block
         if any(not dry_support(block_at(cell)) for cell in floors):
-            raise MinecraftError("path_not_found", "撤退方向缺少乾燥的落腳支撐")
+            raise MinecraftError("path_not_found", "路線缺少乾燥的落腳支撐")
         if any(block_at(cell).get("name") not in OPEN for cell in clearance):
-            raise MinecraftError("path_not_found", "撤退方向沒有足夠的空間")
+            raise MinecraftError("path_not_found", "落腳處沒有足夠的空間")
 
     def _escape_landing(self, world, wanted, enemies, *, linked=False):
         pos = world["status"]["pos"]
@@ -418,9 +422,28 @@ class ActionManager:
             before = {"pos": status["pos"], "submerged": status.get("submerged")}
             return {"kind": "swim", "status": before, "yaw": args.get("yaw"), "shore": shore}, None
         scout = args.pop("scout", False) if name == "move_to" else False
+        waypoint = args.pop("waypoint", False) if name == "move_to" else False
         retreat = args.pop("retreat", False) if name == "move_to" else False
         arrive_within = args.pop("arrive_within", None) if name == "move_to" else None
         land_on_block = args.pop("land_on_block", False) if name == "move_to" else False
+        if waypoint:
+            landing, status = args.get("pos"), world["status"]
+            current = status.get("pos")
+            if (waypoint is not True or retreat or enemies or not land_on_block or arrive_within != 0.9
+                    or not valid_position(landing, block=True) or not valid_position(current)
+                    or in_water(status) or status.get("in_vehicle") or {"x", "y", "z", "entity_id"} & args.keys()):
+                raise MinecraftError("local_step_changed", "目前無法步行到指定站位")
+            x, y, z = landing
+            if scout:
+                neighbors = {chunk_at((cx, 0, cz)) for cx, cz in scout_destinations(current)}
+                if scout is not True or chunk_at(landing) not in neighbors:
+                    raise MinecraftError("exploration_origin_changed", "回程站位需位於相鄰區塊")
+            radius = SCOUT_RETURN_RADIUS if scout else WAYPOINT_RADIUS
+            if math.dist(current, (x + 0.5, y, z + 0.5)) > radius:
+                raise MinecraftError("local_step_changed", "站位已超出短程尋路範圍")
+            self._check_footing(world, [(x, y - 1, z)], [(x, y, z), (x, y + 1, z)], known={}, parallel=True)
+            return {"kind": "position", "pos": landing, "horizontal": False, "arrive_within": arrive_within,
+                    "dry_arrival": True, "land_on_block": True}, None
         if land_on_block and valid_position(args.get("pos"), block=True) and valid_position(world["status"].get("pos")):
             origin = tuple(map(math.floor, world["status"]["pos"]))
             landing = args["pos"]
@@ -804,14 +827,20 @@ class ActionManager:
                 raise MinecraftError("unsupported_skill", "当前执行技能尚未覆盖该动作", {"action": name})
             self._observe(world, "status")
             check_status(world["status"])
-            if not args.get("escape_from"):
+            leaving_hazard = (decision.get("reason", "").startswith("leave_hazard ")
+                              and (name == "control" and args.get("land_at") or name == "move_to" and args.get("waypoint")))
+            if not args.get("escape_from") and not leaving_hazard:
                 self._observe(world, "inventory")
             spec, target = self._prepare(world, name, args)
             if self.defend_while_working and name == "move_to":
                 if spec["kind"] == "position" and not world["status"].get("in_vehicle"):
                     spec["dry_arrival"] = True
                 args.setdefault("timeout", 8000)
-            if (self.defend_while_working and name in _INTERRUPTIBLE_WORK and not in_water(world["status"])
+            if leaving_hazard:
+                args["stop_on"] = ["death"]
+                if name == "move_to":
+                    args["timeout"] = 2000
+            elif (self.defend_while_working and name in _INTERRUPTIBLE_WORK and not in_water(world["status"])
                     and not decision.get("reason", "").startswith("evade ")):
                 args["stop_on"] = ["hurt", "death"]
             if spec["kind"] == "position":
