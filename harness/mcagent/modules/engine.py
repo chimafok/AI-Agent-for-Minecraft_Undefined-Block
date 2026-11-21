@@ -55,6 +55,7 @@ class Engine:
         self.world = None
         self._model_pending = False
         self._task = None
+        self._snap = None
         self._last_failure = None
         self._last_pos = None
         self.resources = state_mod.ResourceCache(api)
@@ -404,6 +405,7 @@ class Engine:
         snap.world_model = self.world
         task = thinking.plan(snap, goal_item=self.goal_item)
         self._task = task
+        self._snap = snap
         self._watch_ore_scanner(snap, task)
         candidates = resource.candidates(snap, board=self.board, task=task)
         chosen = candidates[0] if candidates else None
@@ -877,11 +879,11 @@ class Engine:
                     # the fight instead of retrying the same dig into our death
                     # - that is how two deaths in one run happened.
                     try:
-                        threat = safety.evaluate(snap)
+                        threat = safety.evaluate(self._snap)
                         if threat.score >= 30:
-                            combat.fight(self.api, snap, threat)
+                            combat.fight(self.api, self._snap, threat)
                         else:
-                            combat.flee(self.api, snap, threat)
+                            combat.flee(self.api, self._snap, threat)
                         self.record({"type": "hurt_react", "step": self.step,
                                      "cause": "hurt",
                                      "threat": threat.score})
