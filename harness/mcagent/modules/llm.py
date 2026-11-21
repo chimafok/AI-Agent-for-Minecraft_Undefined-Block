@@ -7,6 +7,8 @@ Rate-limited hard because the competition punishes slow model responses:
 """
 from __future__ import annotations
 
+import threading
+
 import time
 
 
@@ -32,21 +34,32 @@ class ModelFallback:
         return (self.clock() - self.last_call) >= self.min_interval_s
 
     def ask(self, observation):
-        """Return a decision dict or None. Never raises."""
+        """Return a decision dict or None. Never raises, never blocks long.
+
+        The model is called on a worker thread and abandoned after
+        ``timeout_s``: a slow "thinking" pass used to freeze the whole agent
+        (the video showed the bot standing still for 45s while the model
+        deliberated for 2m46s).
+        """
         if not self.available:
             return None
         self.calls += 1
         self.last_call = self.clock()
-        previous = getattr(self.planner, "timeout", None)
-        try:
-            if previous is not None:
-                self.planner.timeout = min(previous, self.timeout_s)
-            decision = self.planner.decide(observation)
-        except Exception:
+        box: list = []
+
+        def call():
+            try:
+                box.append(self.planner.decide(observation))
+            except Exception:  # noqa: BLE001
+                box.append(None)
+
+        worker = threading.Thread(target=call, name="model-ask", daemon=True)
+        worker.start()
+        worker.join(self.timeout_s)
+        if worker.is_alive():
+            # Abandon it: the model can keep running, the agent does not wait.
             return None
-        finally:
-            if previous is not None:
-                self.planner.timeout = previous
+        decision = box[0] if box else None
         if not isinstance(decision, dict) or not decision.get("action"):
             return None
         return decision
