@@ -1063,9 +1063,10 @@ class Engine:
                 error = outcome.get("error") or {}
                 cause = str((error.get("details") or {}).get("cause") or "")
                 if (error.get("code") in ("stalled", "path_not_found", "blocked")
-                        and self._drop_below(snap)):
+                        and self._drop_below(self._snap)):
                     self.record({"type": "drop_to_ground", "step": self.step,
-                                 "from": (snap.data.get("status") or {}).get("pos")})
+                                 "from": (self._snap.data.get("status") or {})
+                                 .get("pos")})
                 if cause == "hurt":
                     # Something is hitting us while we dig (mobs hidden in
                     # tall grass are invisible to the entity query).  React to
