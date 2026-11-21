@@ -178,9 +178,10 @@ class Engine:
 
         # Magma blocks burn 1 HP/s while stood on.  Treat them like a hazard
         # even though the block under us is solid.
-        feet_block = str(swim_status.get("feet") or "")
+        hazard_status = world.get("status") or {}
+        feet_block = str(hazard_status.get("feet") or "")
         if feet_block in ("magma_block", "magma", "lava", "flowing_lava"):
-            here = swim_status.get("pos") or [0, 64, 0]
+            here = hazard_status.get("pos") or [0, 64, 0]
             x, y, z = (int(v) for v in here)
             self._show("A", 观察=f"脚下是 {feet_block}（烫伤/危险）")
             for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
