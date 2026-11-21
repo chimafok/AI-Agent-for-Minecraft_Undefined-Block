@@ -567,49 +567,20 @@ class Controller:
         return self.WALK_SPEED
 
     def _walk_exact(self, dx: float, dz: float, *, max_err=0.55) -> bool:
-        """Move by an exact displacement (e.g. dx=2, dz=-2) in one call.
+        """Move by an exact displacement in ONE control call (no correction).
 
-        The bridge holds forward for the time needed to cover the distance; a
-        short verification loop corrects any residual.  This is the strict
-        "walk exactly N blocks" primitive.
+        User rule: hold the key for distance/speed and accept the outcome -
+        overshooting a little is fine, walking back is not.  The speed is
+        calibrated once so a single hold lands close to the target.
         """
         if abs(dx) < 1e-6 and abs(dz) < 1e-6:
             return True
         speed = self._measure_walk_speed()
-        for attempt in range(2):          # one shot + at most one correction
-            here = self._pos()
-            if here is None:
-                return False
-            if abs(dx) <= max_err and abs(dz) <= max_err:
-                return True
-            dist = math.hypot(dx, dz)
-            if attempt == 0:
-                yaw = math.atan2(-dx, -dz)
-                ms = int(max(60, min(2000, dist / speed * 1000)))
-                self._control(forward=True, yaw=yaw, pitch=0.0, ms=ms,
-                              wait=True)
-                moved = self._pos()
-                if moved is not None:
-                    dx -= moved[0] - here[0]
-                    dz -= moved[2] - here[2]
-                continue
-            if dist < 0.8:
-                # tiny residual: step backwards along the current heading
-                # instead of spinning 180 degrees and walking forwards
-                ms = int(max(60, min(400, dist / self.WALK_SPEED * 1000)))
-                self._control(back=True, ms=ms, wait=True)
-            else:
-                yaw = math.atan2(-dx, -dz)       # mineflayer: 0 = -Z
-                ms = int(max(60, min(1500, dist / self.WALK_SPEED * 1000)))
-                self._control(forward=True, yaw=yaw, pitch=0.0, ms=ms,
-                              wait=True)
-            moved = self._pos()
-            if moved is None:
-                return False
-            dx -= moved[0] - here[0]
-            dz -= moved[2] - here[2]
-        return abs(dx) <= max_err and abs(dz) <= max_err
-
+        dist = math.hypot(dx, dz)
+        yaw = math.atan2(-dx, -dz)       # mineflayer: 0 = -Z
+        ms = int(max(60, min(2500, dist / speed * 1000)))
+        self._control(forward=True, yaw=yaw, pitch=0.0, ms=ms, wait=True)
+        return True
     def _aim_args(self, target, *, level=False):
         """yaw/pitch (radians) toward the target, with a smoothing dead zone.
 
