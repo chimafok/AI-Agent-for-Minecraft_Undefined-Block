@@ -102,41 +102,17 @@ Write-Host "log: $runLog" -ForegroundColor DarkGray
 $innerFile = Join-Path $testDir "run_modules_inner.ps1"
 Set-Content -Path $innerFile -Value $inner -Encoding UTF8
 
-$agentProc = Start-Process -FilePath "powershell.exe" `
-    -ArgumentList "-NoExit", "-ExecutionPolicy", "Bypass", "-File", "`"$innerFile`"" `
-    -WindowStyle Normal -PassThru
+# `Start-Process -WindowStyle Normal` produced a window with hwnd=0 in this
+# session; `cmd /c start` opens a real, enumerable console window.
+$title = "MC Agent  |  goal=$Goal"
+cmd.exe /c start "$title" /normal powershell.exe -NoExit -ExecutionPolicy Bypass -File "$innerFile"
 
-# Snap the console to the TOP-RIGHT QUARTER, inline: launching a helper
-# powershell left one more hidden process behind on every run.
-Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
-try {
-    Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-public static class WinSnapInline {
-    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
-    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int cmd);
-}
-"@ -ErrorAction Stop
-} catch { }
-if ($agentProc) {
-    $deadline = (Get-Date).AddSeconds(15)
-    $hWnd = [IntPtr]::Zero
-    while ((Get-Date) -lt $deadline -and $hWnd -eq [IntPtr]::Zero) {
-        $p = Get-Process -Id $agentProc.Id -ErrorAction SilentlyContinue
-        if ($p -and $p.MainWindowHandle -ne [IntPtr]::Zero) { $hWnd = $p.MainWindowHandle }
-        else { Start-Sleep -Milliseconds 300 }
-    }
-    if ($hWnd -ne [IntPtr]::Zero) {
-        $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
-        $w = [int]($wa.Width / 4)
-        $h = [int]($wa.Height / 2)
-        $x = $wa.X + $wa.Width - $w
-        [WinSnapInline]::ShowWindow($hWnd, 9) | Out-Null
-        Start-Sleep -Milliseconds 120
-        $null = [WinSnapInline]::SetWindowPos($hWnd, [IntPtr]::Zero, $x, $wa.Y, $w, $h, 0x0040 -bor 0x0010)
-        Write-Host "console snapped to the top-right quarter" -ForegroundColor DarkGray
-    }
+# Snap the console to the TOP-RIGHT QUARTER.  The helper uses EnumWindows
+# (console windows report MainWindowHandle=0) and exits immediately.
+$snap = Join-Path $root "harness\snap_right.ps1"
+if (Test-Path $snap) {
+    $snapOut = & powershell -NoProfile -ExecutionPolicy Bypass -File $snap -TitleLike "*MC Agent*" -WaitSeconds 20 2>&1
+    if ($snapOut) { Write-Host ($snapOut | Select-Object -Last 1) -ForegroundColor DarkGray }
 }
 
 # Test-only: watch the public chat for a stop word and force /stop.
