@@ -708,7 +708,7 @@ class Controller:
             if not path or len(path) < 2:
                 # user rule: down is jumpable, up must be BUILT.  Try stacking
                 # blocks first when the target is above us, then tunnel.
-                if int(real[1]) > int(round(pos[1])) + 1:
+                if int(real[1]) > int(round(pos[1])):
                     up = self._bridge_up(real, deadline)
                     if up.get("status") == "success":
                         return up
@@ -887,6 +887,42 @@ class Controller:
                 return cand
         return None
 
+    def _stack_and_hop(self, wants_up: bool) -> bool:
+        """Get out of a hole / up a wall by placing a block and stepping on it.
+
+        User rule: when a jump is not enough, go around OR stack blocks - never
+        sit in the self-dug pit.  Places under the feet first (pillar), then in
+        front; returns True when the bot gained a block of height.
+        """
+        here = self._pos()
+        if here is None:
+            return False
+        hx, hy, hz = (int(round(v)) for v in here)
+        counts = self._counts()
+        material = placeable_material(counts)
+        if not material:
+            return False
+        # candidate cells: under our feet, in front at floor level
+        targets = [[hx, hy - 1, hz]]
+        for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            targets.append([hx + dx, hy - 1, hz + dz])
+        for cell in targets:
+            if _name(self.api, cell) not in AIR:
+                continue
+            if not resource.has_placement_support(
+                    lambda c: _block(self.api, c), cell):
+                continue
+            res = self._call("place", {"item": material, "pos": cell})
+            if res.get("status") != "success":
+                continue
+            # step up onto the fresh block
+            self._look_at([cell[0], cell[1] + 2, cell[2]])
+            self._control(forward=True, jump=True, ms=520, wait=True)
+            now = self._pos()
+            if now is not None and int(round(now[1])) > hy:
+                return True
+        return False
+
     def _exec_step(self, cell) -> str:
         """Walk exactly onto ``cell``: flat / one-block hop / drop.
 
@@ -918,6 +954,15 @@ class Controller:
         if (dist_h(here, cell) <= 1.2
                 and abs(int(round(here[1])) - int(cell[1])) <= 1):
             return "ok"
+        # could not reach the cell (usually: stuck in a pit we dug ourselves).
+        # Stack a block and climb instead of giving up.
+        if int(cell[1]) >= int(round(here[1])):
+            if self._stack_and_hop(True):
+                here = self._pos()
+                if here is not None and (dist_h(here, cell) <= 1.2
+                                         and abs(int(round(here[1]))
+                                                 - int(cell[1])) <= 1):
+                    return "ok"
         return "failed"
 
     def _carve_to_stand(self, cell):
