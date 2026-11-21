@@ -54,6 +54,8 @@ class Engine:
         self.ore_scanner = None
         self.world = None
         self._model_pending = False
+        import os as _os0
+        self.username = _os0.environ.get("MC_AGENT_USERNAME", "Test_Bot")
         self.observer = None
         self._operator_stopped = False
         self._task = None
@@ -487,8 +489,13 @@ class Engine:
                 continue
             if str(event.get("type")) != "chat":
                 continue
+            who = str(event.get("username") or event.get("player")
+                      or "operator")
+            # Never obey our own chat lines: the bot echoing "stop" would stop
+            # itself in a loop (20+ repeated lines seen in the video).
+            if who == getattr(self, "username", "Test_Bot"):
+                continue
             text = str(event.get("message") or event.get("text") or "").lower()
-            who = str(event.get("username") or event.get("player") or "operator")
             if any(word in text for word in self._STOP_WORDS):
                 return {"from": who, "message": text[:120]}
         return None
