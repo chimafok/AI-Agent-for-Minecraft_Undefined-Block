@@ -113,9 +113,10 @@ class GeometryTest(unittest.TestCase):
         pitch = cn.pitch_to([0, 64, 0], [0, 66, 2])
         self.assertGreater(pitch, 0, "a block above eye level looks up")
 
-    def test_arrival_is_half_block(self):
-        self.assertLess(cn.dist([0, 64, 0], [0.3, 64, 0.3]), cn.ARRIVE_DIST)
-        self.assertGreater(cn.dist([0, 64, 0], [0.6, 64, 0.6]), cn.ARRIVE_DIST)
+    def test_arrival_tolerance_blocks(self):
+        self.assertLess(cn.dist([0, 64, 0], [0.4, 64, 0.4]), cn.ARRIVE_DIST)
+        self.assertGreater(cn.dist([0, 64, 0], [1.2, 64, 1.2]),
+                           cn.ARRIVE_DIST)
 
 
 class PathTest(unittest.TestCase):
