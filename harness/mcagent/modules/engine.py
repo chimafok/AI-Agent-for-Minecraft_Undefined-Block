@@ -1263,6 +1263,25 @@ class Engine:
         self.record({"type": "watchdog", "step": self.step, "action": action,
                      "why": f"action ran longer than {self.max_action_seconds}s"})
 
+    def _failure_key(self, kind: str, args: dict):
+        """Blacklist key for one (action, args) pair."""
+        if kind in ("dig", "place", "interact"):
+            pos = args.get("pos")
+            if isinstance(pos, (list, tuple)) and len(pos) == 3:
+                return tuple(int(v) for v in pos)
+        if kind in ("move_to", "attack", "bunker"):
+            pos = args.get("pos")
+            if isinstance(pos, (list, tuple)) and len(pos) == 3:
+                return tuple(int(v) for v in pos)
+        if kind == "find_blocks":
+            radius = args.get("radius")
+            return (int(radius), 0, 0) if isinstance(radius, int) else (0, 0, 0)
+        if kind == "tunnel":
+            target = args.get("target")
+            if isinstance(target, (list, tuple)) and len(target) == 3:
+                return tuple(int(v) for v in target)
+        return (0, 0, 0)
+
     def _handle_failure(self, action: str, error: dict,
                         args: dict | None = None) -> None:
         if action == "bunker":
@@ -1316,6 +1335,20 @@ class Engine:
                                         (error or {}).get("code") or "failed")
         plan = self.failures.handle(action, error, self.board, args=args)
         self._last_failure = {"action": action, "error": error, "plan": plan}
+        # Consume the policy's block list HERE, in one place.  Every candidate
+        # generator already filters on board.failure(...), so writing the key
+        # is what actually stops a refused target from being proposed again.
+        # (Before this, plan["block"] was recorded in the log but never read:
+        # the same stone cell was dug 46 times in a row.)
+        try:
+            code = (error or {}).get("code") or "failed"
+            for kind in tuple((plan or {}).get("block") or ()):
+                key = self._failure_key(kind, args or {})
+                if kind == "descend":
+                    key = (0, 0, 0)
+                self.board.remember_failure(kind, key, code)
+        except Exception:  # noqa: BLE001 - never let bookkeeping kill the loop
+            pass
         if (plan or {}).get("kind") == "model":
             # Unclassified failure: ask the model on the next tick with the
             # freshly observed world.

@@ -118,6 +118,29 @@ class ActionRunner:
         "dark_oak_log", "mangrove_log", "cherry_log", "pale_oak_log",
     )
 
+    # ---- contract --------------------------------------------------------
+
+    _PROGRESS_KEYS = ("dug", "reached", "stuck", "done", "placed")
+
+    def _ensure_envelope(self, action: str, out) -> dict:
+        """Force {status, result, error} and treat no-progress as failure."""
+        if not isinstance(out, dict):
+            return _failed("no_result", f"{action} produced no result")
+        if "status" in out:
+            if out.get("status") not in ("success", "failed"):
+                return _failed("bad_status",
+                               f"{action} returned status={out.get('status')!r}")
+            if out.get("status") == "failed" and not isinstance(
+                    out.get("error"), dict):
+                return _failed("bad_error", f"{action} failed without an error")
+            return out
+        # bare payload from a composite: progress decides success
+        dug = out.get("dug")
+        reached = out.get("reached")
+        if out.get("stuck") or (dug == 0 and reached is False):
+            return _failed("no_progress", f"{action} made no progress: {out}")
+        return {"status": "success", "result": out, "error": None}
+
     def _post_check(self, action: str, args: dict, out: dict) -> dict:
         """Verify that a "successful" action actually changed something.
 
@@ -525,7 +548,17 @@ class ActionRunner:
         return None
 
     def execute(self, action: str, args: dict) -> dict:
-        """Run one action and return {status, result, error}."""
+        """Run one action and return {status, result, error}.
+
+        This is the ONLY public exit: every internal branch may return a bare
+        payload (descend/tunnel composites do), but the envelope is forced
+        here, so a caller can never see {status: None}.  Fixing the contract in
+        one place is what keeps this class of bug from coming back branch by
+        branch.
+        """
+        return self._ensure_envelope(action, self._execute_raw(action, args))
+
+    def _execute_raw(self, action: str, args: dict) -> dict:
         refusal = self._precheck(action, args)
         if refusal is not None:
             return refusal

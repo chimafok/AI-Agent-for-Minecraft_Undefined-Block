@@ -34,6 +34,16 @@ POLICY = {
                        "block": ("dig",)},
     "not_diggable":   {"kind": "retarget", "no_same_args": True,
                        "block": ("dig",)},
+    # Composite actions that completed without moving: the target cell is
+    # unreachable, not "unhandled" - retarget instead of asking the model.
+    "no_progress":    {"kind": "retarget", "no_same_args": True,
+                       "block": ("dig", "descend", "tunnel")},
+    "no_result":      {"kind": "retarget", "no_same_args": True,
+                       "block": ("dig", "descend", "tunnel")},
+    "bad_status":     {"kind": "retarget", "no_same_args": True, "block": ()},
+    "bad_error":      {"kind": "retarget", "no_same_args": True, "block": ()},
+    "descend_no_result": {"kind": "retarget", "no_same_args": True,
+                          "block": ("descend",)},
     "not_loaded":     {"kind": "retry_pause", "pause_s": 2.0,
                        "no_same_args": True, "block": ("dig",)},
     "too_far":        {"kind": "retarget", "no_same_args": True,
@@ -151,7 +161,16 @@ class FailureHandler:
 
         rule = POLICY.get(code)
         if rule is None:
-            return {"kind": "model", "reason": f"unhandled error {code}"}
+            # Unknown code: change the target first (cheap, always available),
+            # and only ask the model when the same unknown code repeats.  The
+            # model is a fallback, not the first responder - it may be slow or
+            # unreachable.
+            if self.same_code_streak >= 2:
+                return {"kind": "model",
+                        "reason": f"unknown error {code} repeated "
+                                  f"{self.same_code_streak}x"}
+            return {"kind": "retarget", "no_same_args": True,
+                    "block": (), "reason": f"retarget after unknown {code}"}
 
         kind = rule.get("kind", "retarget")
 
