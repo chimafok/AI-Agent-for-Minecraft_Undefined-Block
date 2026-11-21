@@ -67,6 +67,8 @@ def fight(api, snapshot, threat, *, shield: bool = False):
                             "wait": True})
 
     # skeleton: close the distance under the shield, then hit
+    counts = (snapshot.data.get("inventory") or {}).get("counts") or {}
+    shield = shield or has_shield(counts)
     if name == "skeleton" and shield:
         return ("control", {"forward": True, "sprint": True, "ms": 400,
                             "wait": True})
@@ -119,5 +121,3 @@ def _yaw_to(home, target):
     return math.atan2(-dx, dz)
 
 
-def _yaw_from(home, mob):
-    return _yaw_to(home, mob)

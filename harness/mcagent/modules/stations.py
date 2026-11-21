@@ -62,13 +62,3 @@ USABLE_DIST = 24.0
 PLACEABLE = set(WORKSTATIONS) | set(LANDMARKS)
 
 
-def is_station(name: str) -> bool:
-    return str(name or "") in WORKSTATIONS
-
-
-def is_landmark(name: str) -> bool:
-    return str(name or "") in LANDMARKS
-
-
-def is_remembered(name: str) -> bool:
-    return str(name or "") in ALL_REMEMBERED

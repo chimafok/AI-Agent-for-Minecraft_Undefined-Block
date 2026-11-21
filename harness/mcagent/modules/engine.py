@@ -157,6 +157,16 @@ class Engine:
                 self.record({"type": "stop", "why": "time_budget",
                              "step": self.step})
                 return "time_budget"
+            # A preempt fired by the safety thread must be honoured before a
+            # new action starts (the lock module has carried this flag unused).
+            try:
+                if self.lock.preempt_requested():
+                    self.lock.clear_preempt()
+                    self.record({"type": "preempt", "step": self.step,
+                                 "blocked_s": round(
+                                     self.lock.blocked_seconds(), 2)})
+            except Exception:  # noqa: BLE001
+                pass
             stop = self._stop_signal()
             if stop is not None:
                 self.record({"type": "stop", "why": "emergency_stop",

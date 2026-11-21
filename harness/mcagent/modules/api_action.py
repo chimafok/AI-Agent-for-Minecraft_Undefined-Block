@@ -52,63 +52,6 @@ class ActionRunner:
                 rebuilt[key] = rebuilt.get(key, 0) + int(item.get("count") or 0)
         return rebuilt
 
-    def _tool_ok(self, args) -> dict | None:
-        """Backwards-compatible alias for the dig pre-check."""
-        return self._check_dig(args)
-
-    def _tool_ok_legacy(self, args) -> dict | None:
-        """Make sure the right pickaxe is in hand before a dig.
-
-        Bare hands on stone produce no drop at all, so this checks the bag for
-        a good-enough pickaxe and equips the best one first; when the bag has
-        none the dig is refused with wrong_tool so the planner crafts one.
-        """
-        if args.get("force"):
-            return None
-        pos = args.get("pos")
-        if not pos:
-            return None
-        try:
-            inv = self.api.observe("inventory") or {}
-            counts = self._live_counts()
-            block = self.api.observe("get_block", {"pos": pos})
-        except Exception:
-            return None
-        name = str((block or {}).get("name") or "")
-        if not name:
-            return None
-        # Air is the classic nothing_to_dig loop: the tool check passed, the
-        # dig was sent, the server answered "no block there".  Refuse it here.
-        if name in ("air", "cave_air", "void_air"):
-            return _failed("nothing_to_dig", f"air at {pos}")
-        # Standing next to lava while digging is how the first run burned to
-        # death; refuse the dig and let the planner pick another spot.
-        try:
-            from . import probe
-            lava = probe.lava_nearby(self.api, radius=5)
-        except (MinecraftError, TransportError, ValueError):
-            lava = None
-        if lava and (lava.get("dist") or 99) <= 3:
-            return _failed("lava_nearby",
-                           f"lava {lava.get('dist')} blocks away at "
-                           f"{lava.get('pos')}")
-        from . import resource
-        need = resource.required_tool(name)
-        if need is None:
-            return None
-        if not resource.can_mine(name, counts):
-            return {"status": "failed", "error": {"code": "wrong_tool",
-                    "message": f"digging {name} needs {need}", "needed": need}}
-        held = str((inv.get("held") or {}).get("name") or "")
-        if held == need or held in ("iron_pickaxe", "diamond_pickaxe",
-                                    "netherite_pickaxe"):
-            return None
-        try:
-            self.api.act("equip", {"item": need})
-        except Exception:
-            return None
-        return None
-
     # Blocks whose dig is supposed to yield an item; a successful dig with an
     # empty gained map means the drop was lost or never happened.
     _VALUABLE_BLOCKS = (
@@ -191,6 +134,9 @@ class ActionRunner:
                 return _failed("craft_no_result",
                                f"crafted {result.get('crafted')} but gained 0")
         if action == "craft_manual":
+            # Walk to the remembered table when it is far away; the craft call
+            # itself needs the bot next to it (this helper was dead code).
+            self._ensure_table_reach()
             done = result.get("done") or []
             took = [step for step in done
                     if isinstance(step, dict) and step.get("took")]

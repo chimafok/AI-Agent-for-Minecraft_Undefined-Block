@@ -78,16 +78,6 @@ class Blackboard:
             return empty[0]
         return min(free, key=lambda i: self._slots[i].stamp)
 
-    def read_latest(self) -> Snapshot | None:
-        with self._lock:
-            latest = None
-            for snap in self._slots:
-                if snap is not None and (latest is None or snap.stamp > latest.stamp):
-                    latest = snap
-            if latest is not None:
-                latest.readers += 1
-            return latest
-
     def release(self, snap: Snapshot | None) -> None:
         if snap is None:
             return
@@ -186,10 +176,6 @@ class Blackboard:
     def search_stage(self) -> int:
         with self._lock:
             return int(self.cache.get("search_stage") or 0)
-
-    def reset_search_stage(self) -> None:
-        with self._lock:
-            self.cache["search_stage"] = 0
 
     def reset_for_new_position(self) -> None:
         """Drop every cache that only made sense around the old position.

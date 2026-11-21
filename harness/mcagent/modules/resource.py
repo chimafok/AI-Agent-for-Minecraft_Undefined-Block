@@ -58,41 +58,6 @@ class Candidate:
     precondition: str | None = None   # known hurdle (needs tool/clearance...)
 
 
-def stack_score(block_name: str, counts: dict, nearby=None) -> float:
-    """How good is this block as a stacking block? Higher is better."""
-    if block_name in NEVER_STACK:
-        return -1.0
-    score = 0.0
-    hardness = HARDNESS.get(block_name, 3.0)
-    score += 20.0 if hardness <= 1.0 else 10.0 if hardness <= 2.0 else 0.0
-    carried = counts.get(block_name, 0)
-    if carried >= 32:
-        score += 15.0
-    elif carried >= 8:
-        score += 10.0
-    elif carried > 0:
-        score += 5.0
-    if block_name in ("stone", "cobblestone", "cobbled_deepslate", "deepslate"):
-        score += 10.0            # mining objectives need these anyway
-    if nearby and any(b.get("name") == block_name for b in nearby):
-        score += 10.0
-    return score
-
-
-def best_stack_block(snapshot) -> str | None:
-    """Pick the cheapest block we can actually place right now."""
-    counts = (snapshot.data.get("inventory") or {}).get("counts") or {}
-    nearby = snapshot.data.get("blocks") or []
-    best, best_score = None, 0.0
-    for name, amount in counts.items():
-        if amount <= 0:
-            continue
-        score = stack_score(name, counts, nearby)
-        if score > best_score:
-            best, best_score = name, score
-    return best
-
-
 def supply_candidates(snapshot) -> list[Candidate]:
     """Food / weapon / armour gaps come before anything else."""
     counts = (snapshot.data.get("inventory") or {}).get("counts") or {}
@@ -301,10 +266,6 @@ def is_surface_target(step: str) -> bool:
     if step in UNDERGROUND_TARGETS:
         return False
     return False            # unknown steps default to the safe (dig) path
-
-
-def at_surface(pos) -> bool:
-    return isinstance(pos, (list, tuple)) and len(pos) == 3 and pos[1] >= SEA_LEVEL - 8
 
 
 # Order inside each tuple matters: the first entries are the blocks a current

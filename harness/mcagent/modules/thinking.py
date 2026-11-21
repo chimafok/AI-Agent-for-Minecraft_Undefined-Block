@@ -90,10 +90,20 @@ ITEM_ROUTES = {
 
 
 def plan(snapshot, *, goal_item: str | None = None,
-         completed: set | None = None) -> Task:
-    """Produce the next task."""
+         completed: set | None = None, surface_failed: bool = False) -> Task:
+    """Produce the next task.
+
+    ``surface_failed`` lets the engine say "I could not find it above ground":
+    the directed route then switches to its underground variant instead of
+    walking the same surface search forever.
+    """
     if goal_item:
-        return _directed(snapshot, goal_item, completed or set())
+        task = _directed(snapshot, goal_item, completed or set())
+        if surface_failed:
+            alt = underground_alternative(task, snapshot)
+            if alt is not None:
+                return alt
+        return task
     return _competition(snapshot, completed or set())
 
 

@@ -70,33 +70,23 @@ def dig_toward(self, target, *, height: int = 2,
             return {"dug": dug, "reached": False, "pos": [x, y, z]}
         for cell in steps[:2]:
             if stop_on_cave:
+                from . import env as env_mod
                 env = (getattr(self, "env", None)
                        or getattr(getattr(self, "api", None), "env", None))
-                if env is not None and env.in_cave():
-                    return _failed("cave_ahead",
-                                   f"cave biome {env.biome} at {cell}")
-                # Sky above a surface dig is "air" and must not read as a
-                # cave.  The judgement is about the cell being dug, not the
-                # bot's current position.
-                from .env import SEA_LEVEL
-                surface_sky = (env is not None and env.on_surface()
-                               and cell[1] >= SEA_LEVEL - 8)
-                if not surface_sky:
-                    solid = False
-                    for dy in range(height, height + 3):
-                        try:
-                            name = str((self.api.observe(
-                                "get_block", {"pos": [cell[0], cell[1] + dy,
-                                                      cell[2]]}) or {}).get(
-                                          "name") or "")
-                        except (MinecraftError, TransportError, ValueError):
-                            name = ""
-                        if name not in ("air", "cave_air", "void_air"):
-                            solid = True
-                            break
-                    if not solid:
-                        return _failed("cave_ahead",
-                                       f"natural cave at {cell}")
+
+                def _probe(p):
+                    try:
+                        return str((self.api.observe("get_block",
+                                                     {"pos": p}) or {})
+                                   .get("name") or "")
+                    except (MinecraftError, TransportError, ValueError):
+                        return ""
+
+                is_cave, why = env_mod.looks_like_cave(
+                    env, _probe,
+                    cell=(cell[0], cell[1], cell[2]))
+                if is_cave:
+                    return _failed("cave_ahead", f"{why} at {cell}")
             out = self._call("dig", {"pos": cell, "collect": True})
             err_code = (out.get("error") or {}).get("code")
             if out.get("status") != "success":

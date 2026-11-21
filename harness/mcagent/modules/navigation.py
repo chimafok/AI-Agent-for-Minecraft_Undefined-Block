@@ -77,6 +77,17 @@ def _detour(api, status, target, yaw):
 
 
 def swim_out(api, status):
+    # Prefer the nearest dry shore found by probe.shore_check; the old code
+    # only swam on a fixed heading and often beached on the wrong side.
+    try:
+        pos = (status or {}).get("pos")
+        if isinstance(pos, list) and len(pos) == 3:
+            from . import probe
+            found = probe.shore_check(api, pos)
+            if found.get("shore"):
+                return ("move_to", {"pos": found["shore"], "range": 0})
+    except Exception:  # noqa: BLE001
+        pass
     """Get out of the water by swimming at the nearest dry block.
 
     The old version just pressed forward+jump, which is why the bot bobbed in
