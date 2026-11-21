@@ -26,7 +26,7 @@ SYSTEM_PROMPT = (
 class ModelFallback:
     """Rate-limited, hard-timeout LLM fallback used when the rules fail."""
 
-    def __init__(self, planner=None, *, clock=None, min_interval_s: float = 30.0,
+    def __init__(self, planner=None, *, clock=None, min_interval_s: float = 10.0,
                  max_calls: int = 0, timeout_s: float = 3.0, model=None,
                  base_url=None, api_key=None):
         self.planner = planner        # kept for signature compatibility only

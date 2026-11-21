@@ -63,6 +63,17 @@ class FailureHandler:
         that used to live here was the same knowledge spread over branches.
         """
         code = (error or {}).get("code", "unknown")
+        # Simple top-level trigger: five failures in a row means whatever the
+        # rules are doing is not working - ask the model.
+        try:
+            self.consecutive_failures = getattr(
+                self, "consecutive_failures", 0) + 1
+        except Exception:  # noqa: BLE001
+            self.consecutive_failures = 1
+        if self.consecutive_failures >= 5:
+            self.consecutive_failures = 0
+            return {"kind": "model",
+                    "reason": f"{self.consecutive_failures or 5} consecutive failures"}
         # Death / disconnect are not "loops": the only correct response is to
         # wait for the respawn or re-login, and it must outrank the loop
         # detector (which used to turn every death into a model call).
@@ -104,6 +115,9 @@ class FailureHandler:
 
     # ---- loop detection --------------------------------------------------
 
+    def note_success(self) -> None:
+        self.consecutive_failures = 0
+
     def is_loop(self, board) -> bool:
         history = [entry for entry in board.loop_history() if entry[1]]
         if len(history) < 4:
@@ -119,6 +133,10 @@ class FailureHandler:
             prev = recent[-2 * period:-period]
             if tail == prev:
                 return True
+        # 3) the same action failing 3 times in a row is already a loop: the
+        # rules have had their chance, ask the model.
+        if len(actions) >= 3 and len(set(actions[-3:])) == 1:
+            return True
         return False
 
 
