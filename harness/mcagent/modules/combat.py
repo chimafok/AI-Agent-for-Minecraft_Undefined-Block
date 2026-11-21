@@ -121,3 +121,5 @@ def _yaw_to(home, target):
     return math.atan2(-dx, dz)
 
 
+def _yaw_from(home, mob):
+    return _yaw_to(home, mob)

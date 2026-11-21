@@ -968,3 +968,42 @@ def candidates(snapshot, board=None, task=None) -> list[Candidate]:
     items.extend(gather_candidates(snapshot))
     items.sort(key=lambda c: c.priority, reverse=True)
     return items
+
+
+def stack_score(block_name: str, counts: dict, nearby=None) -> float:
+    """How good is this block as a stacking block? Higher is better."""
+    if block_name in NEVER_STACK:
+        return -1.0
+    score = 0.0
+    hardness = HARDNESS.get(block_name, 3.0)
+    score += 20.0 if hardness <= 1.0 else 10.0 if hardness <= 2.0 else 0.0
+    carried = counts.get(block_name, 0)
+    if carried >= 32:
+        score += 15.0
+    elif carried >= 8:
+        score += 10.0
+    elif carried > 0:
+        score += 5.0
+    if block_name in ("stone", "cobblestone", "cobbled_deepslate", "deepslate"):
+        score += 10.0            # mining objectives need these anyway
+    if nearby and any(b.get("name") == block_name for b in nearby):
+        score += 10.0
+    return score
+
+
+def best_stack_block(snapshot) -> str | None:
+    """Pick the cheapest block we can actually place right now."""
+    counts = (snapshot.data.get("inventory") or {}).get("counts") or {}
+    nearby = snapshot.data.get("blocks") or []
+    best, best_score = None, 0.0
+    for name, amount in counts.items():
+        if amount <= 0:
+            continue
+        score = stack_score(name, counts, nearby)
+        if score > best_score:
+            best, best_score = name, score
+    return best
+
+
+def at_surface(pos) -> bool:
+    return isinstance(pos, (list, tuple)) and len(pos) == 3 and pos[1] >= SEA_LEVEL - 8

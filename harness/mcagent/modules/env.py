@@ -82,6 +82,12 @@ class Environment:
     def describe(self) -> str:
         return f"{self.layer} biome={self.biome or '?'} y={self.pos[1] if self.pos else '?'}"
 
+    def depth_below_sea(self) -> int | None:
+        if self.pos is None:
+            return None
+        return SEA_LEVEL - int(self.pos[1])
+
+
 
 # ---------------------------------------------------------------------------
 # Cave check that combines the biome view with a shallow block probe: a cave
