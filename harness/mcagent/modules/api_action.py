@@ -737,6 +737,23 @@ class ActionRunner:
     _LIQUIDS = ("lava", "water", "flowing_lava", "flowing_water")
 
     def _descend(self, args: dict) -> dict:
+        # Unified path: descend is just "dig toward a lower Y at our own
+        # column".  dig_toward handles the vertical/horizontal choice, cave
+        # and liquid stops.
+        target_y = args.get("target_y")
+        if isinstance(target_y, int):
+            try:
+                here = (self.api.observe("status", None) or {}).get("pos")
+            except (MinecraftError, TransportError, ValueError):
+                here = None
+            if isinstance(here, list) and len(here) == 3:
+                from .tunneling import dig_toward
+                return dig_toward(self,
+                                  [int(here[0]), int(target_y),
+                                   int(here[2])])
+        return self._descend_legacy(args)
+
+    def _descend_legacy(self, args: dict) -> dict:
         """Dig a shaft straight down, one probe-checked cell per step.
 
         The ore layer is 50+ blocks below the surface, but digging blindly is
