@@ -92,9 +92,20 @@ Write-Host "log: $runLog" -ForegroundColor DarkGray
 $innerFile = Join-Path $testDir "run_modules_inner.ps1"
 Set-Content -Path $innerFile -Value $inner -Encoding UTF8
 
-Start-Process -FilePath "powershell.exe" `
+$agentProc = Start-Process -FilePath "powershell.exe" `
     -ArgumentList "-NoExit", "-ExecutionPolicy", "Bypass", "-File", "`"$innerFile`"" `
-    -WindowStyle Normal
+    -WindowStyle Normal -PassThru
+
+# Snap the console to the right half of the screen (Aero-Snap style), so the
+# agent terminal never covers the game window.
+Start-Sleep -Milliseconds 600
+$snap = Join-Path $root "harness\snap_right.ps1"
+if (Test-Path $snap) {
+    $agentId = if ($agentProc) { $agentProc.Id } else { 0 }
+    Start-Process -FilePath "powershell.exe" `
+        -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$snap`"", "-ProcessId", "$agentId" `
+        -WindowStyle Hidden
+}
 
 # Test-only: watch the public chat for a stop word and force /stop.
 if ($env:MC_AGENT_TEST_STOP -eq "1") {
