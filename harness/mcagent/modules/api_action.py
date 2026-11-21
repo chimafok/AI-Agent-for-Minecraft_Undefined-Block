@@ -510,6 +510,20 @@ class ActionRunner:
                     dist = ((pos[0] - here[0]) ** 2
                             + (pos[1] - here[1]) ** 2
                             + (pos[2] - here[2]) ** 2) ** 0.5
+            # Target is far below us: the pathfinder cannot climb down a
+            # 7-block shaft and stalls.  Dig down to its level first.
+            try:
+                _here = (self.api.observe("status", None) or {}).get("pos")
+            except (MinecraftError, TransportError, ValueError):
+                _here = None
+            if (isinstance(_here, list) and len(_here) == 3
+                    and isinstance(pos, list)
+                    and int(pos[1]) <= int(_here[1]) - 3):
+                down = self._descend({"target_y": int(pos[1]),
+                                      "max_steps": 4})
+                if down.get("status") != "success":
+                    return down
+
             if dist is not None and dist > 2:
                 # Walk CLOSE before digging (not just within reach): the drop
                 # lands where the block was and pickup radius is tiny, so a
