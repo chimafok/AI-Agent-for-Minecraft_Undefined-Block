@@ -545,7 +545,26 @@ class Controller:
         return self._call("control", kw)
 
     YAW_DEAD_ZONE = 0.45      # ~26 degrees: keep the current heading
-    WALK_SPEED = 4.3          # blocks/second (measured live)
+    WALK_SPEED = 4.3          # blocks/second (recalibrated on first use)
+    _speed_measured = False
+
+    def _measure_walk_speed(self) -> float:
+        """Measure blocks/second once with a 400 ms straight hold."""
+        if self._speed_measured:
+            return self.WALK_SPEED
+        here = self._pos()
+        if here is None:
+            return self.WALK_SPEED
+        yaw = self._eye_yaw()
+        self._control(forward=True, yaw=yaw, pitch=0.0, ms=400, wait=True)
+        after = self._pos()
+        if after is not None:
+            d = math.hypot(after[0] - here[0], after[2] - here[2])
+            measured = d / 0.4
+            if 2.0 < measured < 8.0:
+                self.WALK_SPEED = measured
+                self._speed_measured = True
+        return self.WALK_SPEED
 
     def _walk_exact(self, dx: float, dz: float, *, max_err=0.55) -> bool:
         """Move by an exact displacement (e.g. dx=2, dz=-2) in one call.
@@ -556,13 +575,24 @@ class Controller:
         """
         if abs(dx) < 1e-6 and abs(dz) < 1e-6:
             return True
-        for _ in range(6):
+        speed = self._measure_walk_speed()
+        for attempt in range(2):          # one shot + at most one correction
             here = self._pos()
             if here is None:
                 return False
             if abs(dx) <= max_err and abs(dz) <= max_err:
                 return True
             dist = math.hypot(dx, dz)
+            if attempt == 0:
+                yaw = math.atan2(-dx, -dz)
+                ms = int(max(60, min(2000, dist / speed * 1000)))
+                self._control(forward=True, yaw=yaw, pitch=0.0, ms=ms,
+                              wait=True)
+                moved = self._pos()
+                if moved is not None:
+                    dx -= moved[0] - here[0]
+                    dz -= moved[2] - here[2]
+                continue
             if dist < 0.8:
                 # tiny residual: step backwards along the current heading
                 # instead of spinning 180 degrees and walking forwards
