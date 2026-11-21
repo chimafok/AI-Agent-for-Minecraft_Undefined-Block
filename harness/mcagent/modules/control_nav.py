@@ -206,6 +206,7 @@ def resolve_target(api, target, from_pos=None) -> tuple | None:
         return cell, False
     x, y, z = cell
     feet_name = _name(api, cell)
+    below_name = _name(api, [x, y - 1, z])
     if feet_name not in AIR:
         # solid target: usually the ground surface - stand on top of it
         for up in (1, 2, 3):
@@ -213,6 +214,11 @@ def resolve_target(api, target, from_pos=None) -> tuple | None:
             if standing_ok(api, cand):
                 return cand, False
         return cell, True               # truly buried: dig it out
+    # the cell itself is air: honour the requested Y exactly
+    if below_name in SOLID:
+        return cell, False              # already standable right here
+    # air with no floor: this is a shaft the user asked for -> carve it
+    return cell, True
     # air but no floor: look down for a standable cell
     for dy in range(1, 6):
         cand = [x, y - dy, z]

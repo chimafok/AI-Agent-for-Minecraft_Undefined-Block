@@ -216,13 +216,14 @@ if __name__ == "__main__":
     unittest.main()
 
 class ResolveTargetTest(unittest.TestCase):
-    def test_air_target_picks_standable_below(self):
+    def test_air_target_with_no_floor_is_a_shaft(self):
+        # user gives an underground Y: honour it, the bot must dig there
         api = FakeApi(pos=(0, 64, 0),
                       blocks={(0, 62, 5): "stone"})
         cell, carve = cn.resolve_target(api, [0, 64, 5])
-        self.assertEqual(cell, [0, 63, 5],
-                         "an air target resolves to the nearest standable cell")
-        self.assertFalse(carve)
+        self.assertEqual(cell, [0, 64, 5],
+                         "an air target keeps its requested Y")
+        self.assertTrue(carve, "an air cell with no floor must be carved")
 
     def test_surface_target_stands_on_top(self):
         # a solid surface block: just stand on it, no carving needed
