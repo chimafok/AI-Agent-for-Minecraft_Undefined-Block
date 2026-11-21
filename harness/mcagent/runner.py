@@ -1573,7 +1573,13 @@ def main(argv=None):
                          else StrategyPlanner(api=api, goal_item=opts.goal_item))
             else:
                 skill = None
-            planner = RuntimePlanner(OpenAIPlanner.from_env(), skill=skill, model_timeout=opts.model_timeout)
+            if opts.planning_mode == "modules":
+                # The module framework has its own direct-API LLM fallback
+                # (modules/llm.py); constructing the legacy planner here only
+                # dragged the old strategy layer into every modules run.
+                planner = None
+            else:
+                planner = RuntimePlanner(OpenAIPlanner.from_env(), skill=skill, model_timeout=opts.model_timeout)
         except BaseException:
             try:
                 api.close()
