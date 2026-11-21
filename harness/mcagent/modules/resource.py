@@ -495,7 +495,9 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
         model = getattr(snapshot, "world_model", None)
         if model is not None and isinstance(pos, list):
             hit = model.find(wanted, origin=pos, max_dist=12)
-            if hit and can_mine(hit["name"], counts):
+            if (hit and can_mine(hit["name"], counts)
+                    and not (board is not None
+                             and board.failure("dig", hit["pos"]))):
                 out.append(Candidate("dig",
                                      {"pos": hit["pos"], "collect": True},
                                      88.0, f"route: cached {hit['name']}",
@@ -513,6 +515,8 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
                     known = model.get(block["pos"])
                     if known in ("air", "cave_air", "void_air"):
                         continue      # already dug out
+                if board is not None and board.failure("dig", block["pos"]):
+                    continue          # a recent refusal for this exact cell
                 out.append(Candidate("dig",
                                      {"pos": block["pos"], "collect": True},
                                      86.0, f"route: dig {name}", "route"))
@@ -571,7 +575,7 @@ def reclaim_station_candidates(snapshot, task=None) -> list[Candidate]:
                 continue
             dist = ((cell[0] - pos[0]) ** 2 + (cell[1] - pos[1]) ** 2
                     + (cell[2] - pos[2]) ** 2) ** 0.5
-            if 2 <= dist <= 12:
+            if 2 <= dist <= 12 and not board.failure("dig", cell):
                 out.append(Candidate("dig", {"pos": list(cell),
                                              "collect": True},
                                      58.0, f"reclaim the {name}",
@@ -659,7 +663,8 @@ def gather_candidates(snapshot) -> list[Candidate]:
         pos = (snapshot.data.get("status") or {}).get("pos")
         if model is not None and isinstance(pos, list):
             near = model.find(BLOCKS_FOR["log"], origin=pos, max_dist=16)
-        if near:
+        if near and not (board is not None
+                         and board.failure("dig", near["pos"])):
             out.append(Candidate("dig", {"pos": near["pos"], "collect": True},
                                  72.0, f"nearby {near['name']}", "gather"))
         elif board is not None and board.failure("find_blocks", (48, 0, 0)) != "empty":

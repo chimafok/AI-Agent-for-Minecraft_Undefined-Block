@@ -200,7 +200,9 @@ class ActionRunner:
         block = self._safe_probe(pos)
         name = str(block.get("name") or "")
         if not name or name == "unknown":
-            return None
+            # The cell could not be read (chunk still loading / probe failed).
+            # Proceeding used to burn a dig on nothing; retarget instead.
+            return _failed("probe_unknown", f"cannot read the block at {pos}")
         if name in ("air", "cave_air", "void_air"):
             return _failed("nothing_to_dig", f"air at {pos}")
         if name in self._LIQUIDS:
