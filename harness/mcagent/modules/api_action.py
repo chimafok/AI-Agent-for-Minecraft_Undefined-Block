@@ -79,13 +79,28 @@ class ActionRunner:
             if out.get("status") == "failed" and not isinstance(
                     out.get("error"), dict):
                 return _failed("bad_error", f"{action} failed without an error")
+            if out.get("status") == "success":
+                result = out.get("result")
+                if isinstance(result, dict):
+                    # Review #2: "progress" (something changed) and "done"
+                    # (the subtask finished) are different facts.  A dig that
+                    # removed a block is progress until we picked the drop up;
+                    # a tunnel that moved two blocks has not reached the end.
+                    result.setdefault("progress", True)
+                    if "done" not in result:
+                        result["done"] = bool(
+                            result.get("gained") or result.get("reached")
+                            or action not in ("dig", "tunnel", "descend"))
             return out
         # bare payload from a composite: progress decides success
         dug = out.get("dug")
         reached = out.get("reached")
         if out.get("stuck") or (dug == 0 and reached is False):
             return _failed("no_progress", f"{action} made no progress: {out}")
-        return {"status": "success", "result": out, "error": None}
+        result = dict(out)
+        result.setdefault("progress", True)
+        result.setdefault("done", bool(reached) if reached is not None else True)
+        return {"status": "success", "result": result, "error": None}
 
     def _post_check(self, action: str, args: dict, out: dict) -> dict:
         """Verify that a "successful" action actually changed something.

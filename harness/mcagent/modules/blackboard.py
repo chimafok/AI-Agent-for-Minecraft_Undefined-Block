@@ -177,6 +177,20 @@ class Blackboard:
         with self._lock:
             return int(self.cache.get("search_stage") or 0)
 
+    def scan_generation(self) -> int:
+        """Monotonic world generation: scans from an older one are ignored."""
+        with self._lock:
+            return int(self.cache.get("scan_gen") or 0)
+
+    def bump_generation(self) -> int:
+        """Called on respawn / dimension change: invalidate every old scan."""
+        with self._lock:
+            gen = int(self.cache.get("scan_gen") or 0) + 1
+            self.cache["scan_gen"] = gen
+            self.cache["scanned"].clear()
+            self.cache["known_drops"] = []
+            return gen
+
     def reset_for_new_position(self) -> None:
         """Drop every cache that only made sense around the old position.
 
@@ -185,6 +199,9 @@ class Blackboard:
         what made the loop dig at coordinates 300 blocks behind it.
         """
         with self._lock:
+            # Review #3: bump the generation so any in-flight sweep result is
+            # discarded instead of resurrecting blocks from the old position.
+            self.cache["scan_gen"] = int(self.cache.get("scan_gen") or 0) + 1
             self.cache["scanned"].clear()
             self.cache["failed_targets"].clear()
             self.cache["known_drops"] = []

@@ -32,6 +32,11 @@ AIR = {"air", "cave_air", "void_air"}
 #   * farther away    -> find_blocks (wide, cheap) but it only sees exposed
 #     blocks, so it is used for surface targets only, never as the ore finder.
 class WorldModel:
+    """Radius-5 get_block sweep.
+
+    Review #3: every write carries the generation it belongs to.  A scan that
+    started before a respawn/teleport must not overwrite the fresh world.
+    """
     """Cached view of the blocks around the bot.
 
     Why it exists: the bot has to know where a specific block is (a log, an
