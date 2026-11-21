@@ -218,6 +218,15 @@ def plan_mine(api, status, *, target_y: int, mode: str = "auto",
                      [Step("descend", {"target_y": target_y},
                            why="fast shaft", stop="lava or cave ahead")],
                      reason=f"shaft down {drop}")
+    if mode == "jump":
+        # last resort: fall to the land below (water is safe, lava never)
+        pos_y = int(pos[1])
+        depth = pos_y - int(target_y)
+        return Route("mine",
+                     [Step("descend", {"target_y": target_y, "drop": True},
+                           why="jump down (digging stalled)",
+                           stop="landed or hazard")],
+                     reason=f"jump down {depth}")
     if mode == "staircase":
         return Route("mine",
                      [Step("tunnel", {"strategy": "stair", "length": drop + 2},

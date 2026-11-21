@@ -98,6 +98,16 @@ ESCALATE_AFTER = (1, 2, 3)
 FATAL_ENV = {"minecraft_not_found", "java_not_found", "no_display",
              "auth_failed", "invalid_session", "banned"}
 
+# When a METHOD keeps failing, do not just blacklist the target - switch to a
+# different method.  Each entry is an ordered fallback chain: the engine picks
+# the first alternative whose own failure count is lower.
+METHOD_CHAINS = {
+    "descend": ("staircase", "jump", "relocate"),
+    "tunnel": ("dig_around", "change_heading", "wander"),
+    "dig": ("approach", "tunnel", "relocate"),
+    "mine": ("staircase", "shaft", "fishbone"),
+}
+
 RETARGET_CODES = {code for code, rule in POLICY.items()
                   if rule.get("kind") in ("retarget", "change_args")}
 RETRYABLE = {code for code, rule in POLICY.items()

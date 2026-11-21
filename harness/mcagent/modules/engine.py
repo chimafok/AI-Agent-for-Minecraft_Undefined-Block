@@ -857,10 +857,17 @@ class Engine:
                     mode = "staircase"
                 if layer > 20 and pos[1] - layer > 20:
                     mode = "shaft"
-                # a descend that keeps failing must not be re-planned forever:
-                # route around it with the staircase, which needs no floor.
+                # Switch METHOD as failures accumulate:
+                #   descend ok        -> auto
+                #   descend failed 1x -> staircase (needs no floor)
+                #   descend failed 2x -> jump (drop to the land below)
                 try:
-                    if self.board.failure("descend", (0, 0, 0)) is not None:
+                    n = int((self.board.cache.get("method_fails:descend")
+                             or {}).get("count") or 0)
+                    if n >= 2:
+                        mode = "jump"
+                    elif n >= 1 or self.board.failure(
+                            "descend", (0, 0, 0)) is not None:
                         mode = "staircase"
                 except Exception:  # noqa: BLE001
                     pass
@@ -1335,6 +1342,16 @@ class Engine:
                                         (error or {}).get("code") or "failed")
         plan = self.failures.handle(action, error, self.board, args=args)
         self._last_failure = {"action": action, "error": error, "plan": plan}
+        # Remember which METHOD failed, not just which target: after repeated
+        # failures the planner switches method instead of grinding the same
+        # one (the user's point: "don't just fail, do it another way").
+        try:
+            key = f"method_fails:{action}"
+            counts = self.board.cache.setdefault(key, {})
+            n = int(counts.get("count") or 0) + 1
+            counts["count"] = n
+        except Exception:  # noqa: BLE001
+            n = 0
         # Consume the policy's block list HERE, in one place.  Every candidate
         # generator already filters on board.failure(...), so writing the key
         # is what actually stops a refused target from being proposed again.
