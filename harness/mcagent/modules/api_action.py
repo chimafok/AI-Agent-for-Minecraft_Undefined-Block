@@ -579,7 +579,7 @@ class ActionRunner:
         if action == "smelt":
             return self._post_check(action, args, self._smelt(args))
         if action == "descend":
-            return self._descend(args)
+            return self._post_check(action, args, self._descend(args))
         if action == "eat":
             return self._post_check(action, args, self._eat(args or {}))
         if action == "tunnel":
