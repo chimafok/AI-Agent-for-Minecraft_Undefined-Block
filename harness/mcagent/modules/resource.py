@@ -553,6 +553,23 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
                                      f"tunnel toward {nxt}", "route"))
                 return out
         wanted = set(BLOCKS_FOR[nxt])
+        # 0) Blocks the last find_blocks already located.  The results are
+        #    cached in board.drops(), but this branch used to look only at the
+        #    radius-5 model: anything further away was "not found" again, so
+        #    the agent ran find_blocks 195 times in one run without digging.
+        if board is not None:
+            for block in board.drops():
+                bname = str(block.get("name") or "")
+                bpos = block.get("pos")
+                if (bname in wanted and isinstance(bpos, (list, tuple))
+                        and len(bpos) == 3
+                        and can_mine(bname, counts)
+                        and not board.failure("dig", bpos)):
+                    out.append(Candidate("dig",
+                                         {"pos": list(bpos), "collect": True},
+                                         88.0,
+                                         f"route: cached {bname}", "route"))
+                    return out
         # 1) The radius-5 get_block model is the main source: a cached block is
         #    the nearest by construction and costs nothing to look up.
         model = getattr(snapshot, "world_model", None)
