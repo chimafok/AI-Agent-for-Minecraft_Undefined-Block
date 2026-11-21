@@ -205,8 +205,42 @@ class SafetyMonitor(threading.Thread):
     def stop(self) -> None:
         self._stop_event.set()
 
+    _STOP_WORDS = ("stop", "停止", "停下", "别动了", "halt")
+
+    def _operator_stop(self):
+        import os
+        if os.environ.get("MC_AGENT_TEST_STOP", "0") not in ("1", "true", "yes"):
+            return None
+        try:
+            events = self.api.observe("events", None) or {}
+        except Exception:  # noqa: BLE001
+            return None
+        for event in (events.get("events") or []):
+            if not isinstance(event, dict) or event.get("type") != "chat":
+                continue
+            text = str(event.get("message") or event.get("text") or "").lower()
+            if any(word in text for word in self._STOP_WORDS):
+                return {"from": event.get("username") or "operator",
+                        "message": text[:120]}
+        return None
+
     def run(self) -> None:  # noqa: D401 - thread body
         while not self._stop_event.is_set():
+            # The operator's stop outranks every threat rule: latch it and
+            # break whatever action is running at the server.
+            stop = self._operator_stop()
+            if stop:
+                self.board.set_urgent(stop)
+                if self.lock is not None:
+                    try:
+                        self.lock.request_preempt()
+                    except Exception:  # noqa: BLE001
+                        pass
+                try:
+                    self.api.act("stop", {})
+                except Exception:  # noqa: BLE001
+                    pass
+                return
             try:
                 result = self.api.observe("get_entities",
                                           {"radius": self.radius}) or {}
