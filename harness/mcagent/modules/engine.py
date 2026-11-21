@@ -732,6 +732,45 @@ class Engine:
 
     # ---- position hygiene ------------------------------------------------
 
+    _DROP_SAFE = 40   # blocks: anything shallower is a survivable fall
+
+    def _drop_below(self, snap):
+        """When standing on a small platform, jump down to the land below.
+
+        Light "skyblock" test maps are floating platforms with solid ground
+        20-30 blocks underneath.  Pathfinding gives up at the edge (stalled),
+        so the only way out is to fall: the drop is survivable and the bot
+        cannot progress while it insists on walking off an island.
+        """
+        pos = (snap.data.get("status") or {}).get("pos")
+        if not isinstance(pos, list) or len(pos) != 3:
+            return None
+        x, y, z = (int(v) for v in pos)
+        try:
+            from . import probe
+            floor = probe.floor_check(self.api, pos, depth=40)
+        except (MinecraftError, TransportError, ValueError):
+            return None
+        hazard = floor.get("hazard")
+        below = floor.get("below") or []
+        depth = 0
+        for entry in below:
+            name = str(entry.get("name") or "")
+            if name in ("air", "cave_air", "void_air"):
+                depth += 1
+            else:
+                break
+        if hazard in ("lava", "water", "flowing_lava", "flowing_water"):
+            return None
+        if 3 <= depth <= self._DROP_SAFE:
+            self._show("B", 计划="跳到下方地面", 理由=f"脚下 {depth} 格是空气，下面是地",
+                       参数={"fall": depth})
+            self._run_locked("navigate",
+                             ("control", {"forward": True, "jump": True,
+                                          "ms": 600, "wait": True}))
+            return True
+        return None
+
     def _maybe_reset_for_move(self, snap) -> None:
         """A big position change invalidates every cached coordinate.
 
@@ -1023,6 +1062,10 @@ class Engine:
             if outcome.get("status") != "success":
                 error = outcome.get("error") or {}
                 cause = str((error.get("details") or {}).get("cause") or "")
+                if (error.get("code") in ("stalled", "path_not_found", "blocked")
+                        and self._drop_below(snap)):
+                    self.record({"type": "drop_to_ground", "step": self.step,
+                                 "from": (snap.data.get("status") or {}).get("pos")})
                 if cause == "hurt":
                     # Something is hitting us while we dig (mobs hidden in
                     # tall grass are invisible to the entity query).  React to
