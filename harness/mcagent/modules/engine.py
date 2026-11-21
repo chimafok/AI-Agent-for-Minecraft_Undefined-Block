@@ -175,14 +175,15 @@ class Engine:
         # Floating: nothing solid under the feet and not standing on anything
         # (a tree crown, a ledge, a mid-air spawn).  Step down on purpose
         # instead of digging whatever happens to be underfoot.
-        on_ground = swim_status.get("on_ground")
-        feet_name = str(swim_status.get("feet") or "")
-        below_name = str(swim_status.get("below") or "")
+        fl_status = world.get("status") or {}
+        on_ground = fl_status.get("on_ground")
+        feet_name = str(fl_status.get("feet") or "")
+        below_name = str(fl_status.get("below") or "")
         floating = (on_ground is False
                     and feet_name in ("air", "cave_air", "void_air")
                     and below_name in ("air", "cave_air", "void_air", ""))
         if floating:
-            here = swim_status.get("pos") or [0, 64, 0]
+            here = fl_status.get("pos") or [0, 64, 0]
             under = [int(here[0]), int(here[1]) - 1, int(here[2])]
             self._show("A", 观察=f"浮空（脚下 {feet_name or '?'}，悬空）")
             self._show("B", 计划="下到地面", 理由="脚下没有支撑",
