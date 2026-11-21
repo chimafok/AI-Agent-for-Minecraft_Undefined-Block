@@ -216,6 +216,21 @@ def tool_candidates(snapshot) -> list[Candidate]:
     counts = (snapshot.data.get("inventory") or {}).get("counts") or {}
     tier = tool_material(counts)
     out = []
+    # A 3x3 tool cannot be crafted without a standing table.  Proposing the
+    # craft anyway produced "need_crafting_table" failures; the place-table
+    # candidate above has to run first.
+    board = getattr(snapshot, "board", None)
+    pos = (snapshot.data.get("status") or {}).get("pos")
+    table_usable = None
+    if board is not None and isinstance(pos, list):
+        try:
+            table_usable = board.usable_station("crafting_table", pos)[0]
+        except Exception:  # noqa: BLE001
+            table_usable = None
+    if table_usable is None and board is not None:
+        # a table in the bag can be placed by the higher-priority candidate
+        if not counts.get("crafting_table"):
+            return out
     if _can_pay_tool(counts, tier, "pickaxe") and not has_tool(counts, "pickaxe"):
         out.append(Candidate("craft",
                              {"item": f"{tier}_pickaxe" if tier != "iron"
