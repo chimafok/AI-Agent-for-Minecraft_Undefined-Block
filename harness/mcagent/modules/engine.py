@@ -54,6 +54,7 @@ class Engine:
         self.ore_scanner = None
         self.world = None
         self._model_pending = False
+        self._operator_stopped = False
         self._task = None
         self._snap = None
         self._last_failure = None
@@ -134,6 +135,20 @@ class Engine:
                               step=self.step, resources=self.resources,
                               force_inventory=self._inv_dirty)
         self._maybe_reset_for_move(snap)
+        # Operator stop has the highest priority in the whole agent: no safety
+        # rule, swim, magma or planner check runs before this one.
+        stop = self._stop_signal()
+        if stop:
+            self.record({"type": "operator_stop", "step": self.step,
+                         "signal": stop})
+            self._show("C", 执行="STOP", 结果="操作员停止",
+                       失败原因=str(stop.get("message") or stop))
+            try:
+                self.api.act("stop", {})
+            except Exception:  # noqa: BLE001
+                pass
+            self._operator_stopped = True
+            return None
         world = snap.data
         self.events_seq = max(self.events_seq,
                               (world.get("events") or {}).get("last_seq", 0))
