@@ -98,6 +98,26 @@ class Engine:
             except Exception:  # noqa: BLE001
                 self.safety_monitor = None
         started = self.clock()
+        # A fresh run starts from a clean slate: no remembered blocks, no
+        # blacklists, no search stage from a previous (possibly different)
+        # world.
+        try:
+            self.board.reset_for_new_position()
+            with self.board._lock:
+                for key in ("wander_failures", "swim_attempts",
+                            "search_stage", "descend_spot_fails",
+                            "live_status", "urgent"):
+                    self.board.cache[key] = None
+                self.board.cache["known_drops"] = []
+                self.board.cache["known_stations"] = {}
+                self.board.cache["scanned"].clear()
+                self.board.cache["failed_targets"].clear()
+                self.board.cache["loop_history"].clear()
+            self.world = None
+            self.ore_scanner = None
+            self.record({"type": "fresh_start", "why": "caches cleared"})
+        except Exception:  # noqa: BLE001
+            pass
         if self.world is None:
             try:
                 # The board has no snapshot yet at this point (the first tick
@@ -1179,6 +1199,33 @@ class Engine:
                              "from": (self._snap.data.get("status") or {})
                              .get("pos")})
                 return None
+            # Nothing to fall to: after two refusals at this spot, step one
+            # cell sideways and try digging down THERE.
+            try:
+                n = int(self.board.cache.get("descend_spot_fails") or 0) + 1
+                self.board.cache["descend_spot_fails"] = n
+            except Exception:  # noqa: BLE001
+                n = 0
+            here = (self._snap.data.get("status") or {}).get("pos")
+            if n >= 2 and isinstance(here, list) and len(here) == 3:
+                x, y, z = (int(v) for v in here)
+                for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    try:
+                        nb = self.api.observe(
+                            "get_block", {"pos": [x + dx, y, z + dz]}) or {}
+                    except (MinecraftError, TransportError, ValueError):
+                        continue
+                    if str(nb.get("name") or "") in (
+                            "air", "cave_air", "void_air", "water", "lava",
+                            "flowing_water", "flowing_lava"):
+                        continue
+                    self.record({"type": "descend_relocate", "step": self.step,
+                                 "to": [x + dx, y, z + dz]})
+                    self._call("move_to", {"pos": [x + dx, y, z + dz],
+                                           "range": 0,
+                                           "timeout_ms": 3000})
+                    self.board.cache["descend_spot_fails"] = 0
+                    return None
         if action == "descend":
             # Fixed key on purpose: the backoff is about "descending is not
             # working right now", not about one exact coordinate.
