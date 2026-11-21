@@ -54,6 +54,7 @@ class Engine:
         self.ore_scanner = None
         self.world = None
         self._model_pending = False
+        self._task = None
         self._last_failure = None
         self._last_pos = None
         self.resources = state_mod.ResourceCache(api)
@@ -402,6 +403,7 @@ class Engine:
         # a nearby log from it instead of issuing a fresh find_blocks).
         snap.world_model = self.world
         task = thinking.plan(snap, goal_item=self.goal_item)
+        self._task = task
         self._watch_ore_scanner(snap, task)
         candidates = resource.candidates(snap, board=self.board, task=task)
         chosen = candidates[0] if candidates else None
@@ -796,8 +798,8 @@ class Engine:
                     # Rank the current route material above everything else so
                     # the cache cannot evict the block we are actually after.
                     keep = ()
-                    nxt = str((getattr(task, "needs", None) or {}).get("next")
-                              or "")
+                    nxt = str((getattr(self._task, "needs", None) or {})
+                              .get("next") or "")
                     if nxt:
                         from . import resource as _res
                         keep = tuple(_res.BLOCKS_FOR.get(nxt) or ())
