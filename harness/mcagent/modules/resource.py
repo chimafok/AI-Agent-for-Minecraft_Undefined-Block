@@ -439,8 +439,25 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
                                      92.0, f"route: manual craft {nxt}",
                                      "route"))
             else:
-                out.append(Candidate("craft", {"item": nxt, "count": 1}, 88.0,
-                                     f"route: craft {nxt}", "route"))
+                # Do not craft a table when one is already standing nearby
+                # (the bot built a second one while a placed table was in
+                # sight and in the bag).
+                skip_craft = False
+                if nxt == "crafting_table":
+                    _model = getattr(snapshot, "world_model", None)
+                    _pos = (snapshot.data.get("status") or {}).get("pos")
+                    if _model is not None and isinstance(_pos, list):
+                        skip_craft = _model.find(("crafting_table",),
+                                                 origin=_pos,
+                                                 max_dist=16) is not None
+                    if not skip_craft:
+                        skip_craft = bool(
+                            (board.stations() if board is not None else {})
+                            .get("crafting_table"))
+                if not skip_craft:
+                    out.append(Candidate("craft", {"item": nxt, "count": 1},
+                                         88.0, f"route: craft {nxt}",
+                                         "route"))
         else:
             # Pay for the craft first: collect whichever material is missing.
             need = RECIPES.get(nxt) or {}

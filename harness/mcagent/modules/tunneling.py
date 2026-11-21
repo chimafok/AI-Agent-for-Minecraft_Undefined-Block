@@ -61,7 +61,6 @@ def dig_toward(self, target, *, height: int = 2,
                 # cave opening - judging by one cell treated every tree as a
                 # cave and blocked digging for whole runs.
                 solid = False
-                above_ok = True
                 for dy in range(height, height + 3):
                     try:
                         name = str((self.api.observe(
