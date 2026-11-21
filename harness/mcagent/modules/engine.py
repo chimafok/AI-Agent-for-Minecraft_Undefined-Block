@@ -176,6 +176,35 @@ class Engine:
         urgent = self.board.pop_urgent()
         threat = urgent or safety.evaluate(snap)
 
+        # Magma blocks burn 1 HP/s while stood on.  Treat them like a hazard
+        # even though the block under us is solid.
+        feet_block = str(swim_status.get("feet") or "")
+        if feet_block in ("magma_block", "magma", "lava", "flowing_lava"):
+            here = swim_status.get("pos") or [0, 64, 0]
+            x, y, z = (int(v) for v in here)
+            self._show("A", 观察=f"脚下是 {feet_block}（烫伤/危险）")
+            for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                cell = [x + dx, y, z + dz]
+                try:
+                    block = self.api.observe("get_block",
+                                             {"pos": cell}) or {}
+                    name = str(block.get("name") or "")
+                except (MinecraftError, TransportError, ValueError):
+                    continue
+                if name in ("air", "cave_air", "void_air", "lava", "water",
+                            "magma_block", "flowing_lava", "flowing_water"):
+                    continue
+                self._show("B", 计划="离开烫伤方块", 理由=f"脚下是 {feet_block}",
+                           参数={"to": cell})
+                self._run_locked("navigate",
+                                 ("move_to", {"pos": cell, "range": 0}))
+                return None
+            # No safe neighbour: jump up is still better than burning.
+            self._run_locked("navigate",
+                             ("control", {"forward": True, "jump": True,
+                                          "yaw": 0, "ms": 400, "wait": True}))
+            return None
+
         # Floating: nothing solid under the feet and not standing on anything
         # (a tree crown, a ledge, a mid-air spawn).  Step down on purpose
         # instead of digging whatever happens to be underfoot.
