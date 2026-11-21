@@ -152,7 +152,9 @@ class Blackboard:
                 merged[tuple(int(v) for v in pos)] = block
             ordered = sorted(merged.values(),
                              key=lambda b: (b["pos"][1], b.get("dist") or 99))
-            self.cache["known_drops"] = ordered[:32]
+            # 32 was too tight: the surface has more interesting blocks than
+            # that within one radius, and route targets were being evicted.
+            self.cache["known_drops"] = ordered[:64]
 
     def forget_drop(self, pos) -> None:
         """Drop a remembered hit that is already gone (air / already dug)."""

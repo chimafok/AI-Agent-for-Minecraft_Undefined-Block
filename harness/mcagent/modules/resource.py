@@ -269,9 +269,12 @@ def at_surface(pos) -> bool:
     return isinstance(pos, (list, tuple)) and len(pos) == 3 and pos[1] >= SEA_LEVEL - 8
 
 
+# Order inside each tuple matters: the first entries are the blocks a current
+# route actually needs (common overworld wood first), so a stray variant cannot
+# occupy the search slots ahead of the common one.
 BLOCKS_FOR = {
-    "log": ("oak_log", "birch_log", "spruce_log", "jungle_log",
-            "acacia_log", "dark_oak_log", "mangrove_log", "cherry_log",
+    "log": ("oak_log", "birch_log", "spruce_log", "acacia_log",
+            "jungle_log", "dark_oak_log", "mangrove_log", "cherry_log",
             "pale_oak_log"),
     "stone": ("stone", "cobblestone"),
     "cobblestone": ("stone", "cobblestone"),
@@ -453,11 +456,13 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
                 empty = (board is not None
                          and board.failure("find_blocks", (48, 0, 0))
                          == "empty")
+                # A known block must be dug, not searched again: searching is
+                # the fallback, so it ranks below every dig candidate.
                 if not found_cached and not empty:
                     out.append(Candidate("find_blocks",
                                          {"types": list(blocks),
                                           "radius": 48, "limit": 8},
-                                         89.0,
+                                         70.0,
                                          f"route: find {material}", "route"))
 
     if nxt in BLOCKS_FOR:
