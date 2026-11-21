@@ -689,6 +689,12 @@ class Controller:
             # PLAN THE WHOLE ROUTE FIRST (standable cells only)
             path = walker.plan(pos, real)
             if not path or len(path) < 2:
+                # user rule: down is jumpable, up must be BUILT.  Try stacking
+                # blocks first when the target is above us, then tunnel.
+                if int(real[1]) > int(round(pos[1])) + 1:
+                    up = self._bridge_up(real, deadline)
+                    if up.get("status") == "success":
+                        return up
                 return self._tunnel_to(real, deadline)
             replanned = False
             for idx in range(1, len(path)):
@@ -713,6 +719,52 @@ class Controller:
         short = dist_h(pos, real) if pos else -1
         return _failed("move_timeout",
                        f"stopped {short:.1f} blocks short (replans={replans})")
+
+    def _bridge_up(self, target, deadline) -> dict:
+        """Climb by placing blocks under the bot (up must be built, not jumped).
+
+        Each round: place a block on the cell ahead/under the feet, hop onto
+        it (+1 y), repeat until the target level is reached.  Needs material
+        and 6-face support for the placed block.
+        """
+        placed = 0
+        while self.r.clock() < deadline:
+            if self._stop_requested():
+                return _failed("stopped", "operator stop")
+            pos = self._pos()
+            if pos is None:
+                return _failed("no_position", "status has no position")
+            here_y = int(round(pos[1]))
+            if here_y >= int(target[1]) - 1 and dist_h(pos, target) <= 2.5:
+                return {"status": "success",
+                        "result": {"arrived": True, "bridged": placed}}
+            counts = self._counts()
+            material = placeable_material(counts)
+            if not material:
+                return _failed("no_material",
+                               f"cannot climb without blocks (at y={here_y})")
+            yaw = look_angles(pos, [target[0], here_y + 1.6, target[2]])[0]
+            dx = int(round(-math.sin(yaw)))
+            dz = int(round(-math.cos(yaw)))
+            hx, hy, hz = (int(round(v)) for v in pos)
+            # try: block under our feet first (pillar up), then ahead
+            for cell in ([hx, hy - 1, hz], [hx + dx, hy - 1, hz + dz]):
+                if _name(self.api, cell) not in AIR:
+                    continue
+                if not resource.has_placement_support(
+                        lambda c: _block(self.api, c), cell):
+                    continue
+                res = self._call("place", {"item": material, "pos": cell})
+                if res.get("status") == "success":
+                    placed += 1
+                    break
+            else:
+                return _failed("bridge_blocked",
+                               f"no support to place a block at y={here_y}")
+            # hop up one block
+            self._look_at([hx, hy + 2, hz])
+            self._control(forward=True, jump=True, ms=520, wait=True)
+        return _failed("bridge_timeout", f"stacked {placed} blocks, still short")
 
     def _tunnel_to(self, target, deadline) -> dict:
         """Dig a 2-high walkable tunnel to the target.
