@@ -263,3 +263,35 @@ def yaw_to_centre(src, dst) -> float:
                               ms=STEP_MS, wait=True)
         return _failed("level_timeout", f"could not reach y={target_y}")
 ```
+
+## `control_nav.py` → `_loop_walk`
+**删除原因**：无路可走时改用挖隧道（_tunnel_to），闭环兜底不再需要
+
+```python
+    def _loop_walk(self, real, deadline):
+        """Fallback when no standable route exists: closed loop + dig/bridge."""
+        while self.r.clock() < deadline:
+            if self._stop_requested():
+                return _failed("stopped", "operator stop")
+            pos = self._pos()
+            if pos is None:
+                return _failed("no_position", "status has no position")
+            if dist_h(pos, real) <= ARRIVE_DIST and abs(
+                    int(pos[1]) - int(real[1])) <= 1:
+                return {"status": "success", "result": {"arrived": True}}
+            stuck = getattr(self, "_stuck_count", 0)
+            self._stuck_count = stuck + 1
+            if self._stuck_count >= STUCK_ROUNDS:
+                self._unstuck(pos, real)
+                self._stuck_count = 0
+                continue
+            aim_yaw = look_angles(pos, [real[0], real[1] + 1, real[2]])[0]
+            ahead = self._ahead_cell(pos, aim_yaw)
+            jump = False
+            if ahead is not None and _block(self.api, ahead) not in AIR:
+                jump = True
+            self._walk([real[0], real[1] + 1, real[2]], jump=jump)
+        pos = self._pos()
+        short = dist_h(pos, real) if pos else -1
+        return _failed("move_timeout", f"closed loop {short:.1f} blocks short")
+```
