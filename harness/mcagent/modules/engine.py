@@ -515,6 +515,18 @@ class Engine:
         # walk out to new terrain; digging the dirt under our feet was the old
         # fallback and it burned whole runs without gaining anything.
         if not self._objective_is_underground(task):
+            # Before walking: the radius-5 model may already know a log right
+            # next to us (runs walked past trees without chopping them).
+            hit = None
+            if self.world is not None and isinstance(home, list):
+                try:
+                    hit = self.world.find(
+                        set(resource.BLOCKS_FOR.get("log") or ()),
+                        origin=home, max_dist=8)
+                except Exception:  # noqa: BLE001
+                    hit = None
+            if hit and resource.can_mine(hit["name"], counts):
+                return ("dig", {"pos": hit["pos"], "collect": True})
             return self._wander(snap, task)
         if isinstance(home, list) and home[1] > 16:
             under = [int(home[0]), int(home[1] - 1), int(home[2])]

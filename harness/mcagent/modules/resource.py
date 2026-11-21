@@ -451,7 +451,8 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
                 # must outrank another search, otherwise find_blocks (89) keeps
                 # winning and the agent never digs the block it just located.
                 empty = (board is not None
-                         and board.failure("find_blocks", (0, 0, 0)) == "empty")
+                         and board.failure("find_blocks", (48, 0, 0))
+                         == "empty")
                 if not found_cached and not empty:
                     out.append(Candidate("find_blocks",
                                          {"types": list(blocks),
@@ -515,19 +516,21 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
         # (radius 5) feeds board.drops instead; with nothing cached we tunnel
         # forward and let the scanner watch the fresh walls.
         surface_material = is_surface_target(nxt)
+        # Backoff per radius: an empty 16-block sweep must not freeze the
+        # 32/48 sweeps that could still see a tree.
+        _stage = board.search_stage() if board is not None else 0
+        _radius = (16, 32, 48)[min(_stage, 2)]
         empty = (board is not None
-                 and board.failure("find_blocks", (0, 0, 0)) == "empty")
+                 and board.failure("find_blocks", (_radius, 0, 0)) == "empty")
         if surface_material and not empty:
             # Widen the net step by step: the nearest block first (16), then a
             # medium sweep (32), only then the far one (48).  Starting at 48
             # every time picked the same distant tree and the nearest hits were
             # never the ones chosen.
-            stage = board.search_stage() if board is not None else 0
-            radius = (16, 32, 48)[min(stage, 2)]
             out.append(Candidate("find_blocks",
                                  {"types": list(BLOCKS_FOR[nxt]),
-                                  "radius": radius, "limit": 8},
-                                 82.0, f"route: find {nxt} r={radius}",
+                                  "radius": _radius, "limit": 8},
+                                 82.0, f"route: find {nxt} r={_radius}",
                                  "route"))
 
     if nxt in ("iron_ingot",):
