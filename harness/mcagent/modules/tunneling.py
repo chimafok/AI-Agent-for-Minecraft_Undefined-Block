@@ -56,13 +56,24 @@ def dig_toward(self, target, *, height: int = 2,
             return {"dug": 0, "reached": False, "pos": [x, y, z]}
         for cell in steps[:2]:
             if stop_on_cave:
-                try:
-                    above = str((self.api.observe(
-                        "get_block", {"pos": [cell[0], cell[1] + height,
-                                              cell[2]]}) or {}).get("name") or "")
-                except (MinecraftError, TransportError, ValueError):
-                    above = ""
-                if above in ("air", "cave_air", "void_air"):
+                # A single empty cell above is normal (under a tree, a ledge,
+                # a doorway).  Only 3+ consecutive air cells mean an actual
+                # cave opening - judging by one cell treated every tree as a
+                # cave and blocked digging for whole runs.
+                solid = False
+                above_ok = True
+                for dy in range(height, height + 3):
+                    try:
+                        name = str((self.api.observe(
+                            "get_block", {"pos": [cell[0], cell[1] + dy,
+                                                  cell[2]]}) or {}).get(
+                                      "name") or "")
+                    except (MinecraftError, TransportError, ValueError):
+                        name = ""
+                    if name not in ("air", "cave_air", "void_air"):
+                        solid = True
+                        break
+                if not solid:
                     return _failed("cave_ahead", f"natural cave at {cell}")
             out = self._call("dig", {"pos": cell, "collect": True})
             if out.get("status") != "success":
