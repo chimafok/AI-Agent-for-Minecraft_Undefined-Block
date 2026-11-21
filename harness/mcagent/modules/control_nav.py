@@ -1119,6 +1119,11 @@ class Controller:
         if (dist_h(here, cell) <= 1.2
                 and abs(int(round(here[1])) - int(cell[1])) <= 1):
             return "ok"
+        # could not reach the cell: this is a wall.  FRAMEWORK: go around it.
+        # Probe both perpendicular directions, nearest standable cell first,
+        # walk there as a temporary detour, then the caller continues.
+        if self._wall_detour(cell, aim):
+            return "ok"
         # could not reach the cell (usually: stuck in a pit we dug ourselves).
         # Stack a block and climb instead of giving up.
         if int(cell[1]) >= int(round(here[1])):
@@ -1129,6 +1134,44 @@ class Controller:
                                                  - int(cell[1])) <= 1):
                     return "ok"
         return "failed"
+
+    def _wall_detour(self, cell, aim=None) -> bool:
+        """Walk around a wall: probe perpendicular to the target direction.
+
+        Returns True after relocating the bot to a standable side cell, so the
+        planner/executor can retry toward the goal from a new position instead
+        of grinding against the same face.
+        """
+        here = self._pos()
+        if here is None:
+            return False
+        direction = aim or cell
+        yaw = look_angles(here, [direction[0], here[1] + 1.6, direction[2]])[0]
+        # perpendicular unit vectors
+        side_x = -math.cos(yaw)
+        side_z = math.sin(yaw)
+        hx, hy, hz = (int(round(v)) for v in here)
+        for dist in (1, 2, 3, 4, 5):
+            for sign in (1, -1):
+                nx = hx + int(round(side_x * dist * sign))
+                nz = hz + int(round(side_z * dist * sign))
+                for dy in (0, 1, -1, -2, -3):
+                    cand = [nx, hy + dy, nz]
+                    if not self._walker().standable(cand):
+                        continue
+                    # walk there (straight, short)
+                    for _ in range(8):
+                        cur = self._pos()
+                        if cur is None:
+                            return False
+                        if (dist_h(cur, cand) <= 1.0
+                                and abs(int(round(cur[1])) - int(cand[1])) <= 1):
+                            return True
+                        self._walk([cand[0], cand[1] + 1, cand[2]],
+                                   jump=int(cand[1])
+                                   - int(round(cur[1])) >= 1)
+                    return False
+        return False
 
     def _carve_to_stand(self, cell):
         """Make an underground target standable: walk above it, then dig down.
