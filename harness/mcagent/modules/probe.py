@@ -26,6 +26,11 @@ SOLID_FLOORS = {
 AIR = {"air", "cave_air", "void_air"}
 
 
+# Search strategy (agreed with the operator):
+#   * within radius 5 -> get_block cell by cell; this is the main tool: 11^3
+#     cells cost ~1.3s and it sees our own tunnel walls;
+#   * farther away    -> find_blocks (wide, cheap) but it only sees exposed
+#     blocks, so it is used for surface targets only, never as the ore finder.
 class WorldModel:
     """Cached view of the blocks around the bot.
 
@@ -43,7 +48,7 @@ class WorldModel:
        overwrite a cell that was touched by an action after it was scanned.
     """
 
-    def __init__(self, api, *, interval: float = 30.0, radius: int = 8,
+    def __init__(self, api, *, interval: float = 30.0, radius: int = 5,
                  clock=None):
         import time as _time
         self.api = api
@@ -173,7 +178,7 @@ class OreScanner:
     single cube that may not even contain the ore.
     """
 
-    def __init__(self, api, center, targets, *, radius: int = 6,
+    def __init__(self, api, center, targets, *, radius: int = 5,
                  batch: int = 120, board=None):
         self.api = api
         self.center = tuple(int(v) for v in center)
