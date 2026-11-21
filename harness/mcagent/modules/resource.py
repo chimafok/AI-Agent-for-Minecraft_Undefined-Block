@@ -15,7 +15,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ..strategy import GATHER_BLOCKS, SURPLUS_TARGETS
+# Inlined from the old strategy module: the new framework must not depend on
+# the legacy decision layer at all.
+GATHER_BLOCKS = {
+    "log": ("oak_log", "birch_log", "spruce_log", "acacia_log",
+            "jungle_log", "dark_oak_log", "mangrove_log", "cherry_log",
+            "pale_oak_log"),
+    "stone": ("stone", "cobblestone"),
+}
+SURPLUS_TARGETS = {
+    # "Enough", not a quota: chop what is in reach, never trek for a number.
+    "log": 6, "cobblestone": 12, "coal": 4,
+}
 
 
 # Digging time is roughly proportional to hardness; low hardness = easy stack.
