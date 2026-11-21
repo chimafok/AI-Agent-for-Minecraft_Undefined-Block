@@ -1135,15 +1135,30 @@ class Controller:
                         self._exec_step(nxt, aim=[above[0], above[1] + 1,
                                                   above[2]])
                 else:
-                    # last resort: plain walk toward the shaft top
-                    for _ in range(30):
+                    # A* disagreed: walk greedily toward the shaft top, cell by
+                    # cell, and abort if it cannot get there (never wander)
+                    from .path_planner import plan_greedy
+                    got = False
+                    for _ in range(3):
                         here = self._pos()
                         if here is None:
                             break
                         if dist_h(here, above) <= 1.2:
+                            got = True
                             break
-                        self._walk([above[0], int(round(here[1])) + 1,
-                                    above[2]])
+                        seg = plan_greedy(walker, here, above)
+                        if not seg or len(seg) < 2:
+                            break
+                        for nxt in seg[1:]:
+                            if self._stop_requested():
+                                return
+                            self._exec_step(nxt, aim=[above[0],
+                                                      above[1] + 1,
+                                                      above[2]])
+                    here = self._pos()
+                    if here is None or dist_h(here, above) > 2.5:
+                        # we are not on top of the shaft: do not dig sideways
+                        return
         # stage 2: dig straight down, clearing the next step each time
         for _ in range(40):
             if self._stop_requested():
