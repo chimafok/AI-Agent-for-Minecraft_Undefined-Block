@@ -110,7 +110,8 @@ def main():
                     item.get("count", item.get("amount", 1)) or 1)
     log(event="summary", results=results, final_pos=(api.observe("status", None) or {}).get("pos"),
         bag={k: v for k, v in counts.items() if v})
-    api.close()
+    # Do NOT api.close()/logout here: the bridge destroys the bot
+    # session on logout and the bot leaves the world.
     return 0
 
 
