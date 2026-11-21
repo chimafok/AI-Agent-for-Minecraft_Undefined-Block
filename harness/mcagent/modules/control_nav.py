@@ -1288,6 +1288,24 @@ class Controller:
                 self._move_to_inner(pos, min(12.0, max_s))
             here = self._pos()
             if here is None or dist(here, pos) > DIG_REACH - 0.4:
+                # if the block is well above us we are in a hole: climb out
+                # first (stack/dig the ceiling), then walk over
+                if (here is not None
+                        and int(pos[1]) > int(round(here[1])) + 1):
+                    for _ in range(6):
+                        here = self._pos()
+                        if here is None or int(round(here[1])) >= int(pos[1]) - 1:
+                            break
+                        if not self._stack_and_hop(True):
+                            hx, hy, hz = (int(round(v)) for v in here)
+                            for c in ([hx, hy + 2, hz], [hx, hy + 1, hz]):
+                                cname = _name(self.api, c)
+                                if cname in AIR:
+                                    continue
+                                if not can_drop(cname, self._counts()):
+                                    break
+                                self.dig(c, max_s=min(DIG_TIMEOUT_S, 5.0))
+                            self._control(jump=True, ms=520, wait=True)
                 # simple closed-loop approach: aim at the block and walk
                 for _ in range(60):
                     here = self._pos()
