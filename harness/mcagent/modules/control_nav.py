@@ -458,6 +458,13 @@ class Controller:
         self.r = runner
         self.api = runner.api
         self._in_move = False
+        self._walker_obj = None
+
+    def _walker(self):
+        if self._walker_obj is None:
+            from .path_planner import Walker
+            self._walker_obj = Walker(self.api)
+        return self._walker_obj
 
     # -- helpers --------------------------------------------------------
     def _status(self) -> dict:
@@ -564,101 +571,106 @@ class Controller:
             return _failed("no_target", f"no standable cell near {target}")
         real, need_carve = resolved
         if need_carve:
-            # the target is inside a wall / has no floor: get close, then dig
-            # the cell (and the two above it) so the bot can stand there
             self._carve_to_stand(real)
-        if (dist_h(pos, real) <= ARRIVE_DIST
-                and abs(int(pos[1]) - int(real[1])) <= 1):
-            return {"status": "success", "result": {"arrived": True}}
-        # Three strategies are priced in parallel (walk / dig / bridge); the
-        # cheapest one is executed.  Digging clears the blockers first, the
-        # bridge fills the gaps, and walking is the closed loop below.
-        plan = plan_route(self.api, pos, real, self._counts())
-        if plan is not None and plan["strategy"] == "dig" and plan["payload"]:
-            for cell in plan["payload"][:8]:
-                self.dig(cell, max_s=6.0)
-        elif plan is not None and plan["strategy"] == "bridge" and plan["payload"]:
-            counts = self._counts()
-            material = resource.best_stack_block(_CountsSnapshot(counts))
-            if material:
-                for cell in plan["payload"][:8]:
-                    here = self._pos()
-                    if here is None:
-                        break
-                    if dist_h(here, cell) < 1.2:
-                        # already at the cell: step onto the placed block
-                        self._walk([cell[0], cell[1] + 1, cell[2]],
-                                   jump=True)
-                        continue
-                    if not resource.has_placement_support(
-                            lambda c: _block(self.api, c), cell):
-                        continue
-                    placed = self._call("place", {"item": material,
-                                                  "pos": cell})
-                    if placed.get("status") != "success":
-                        continue
-                    # walk onto the block we just placed (the missing step:
-                    # placing without stepping left the bot standing still)
-                    self._walk([cell[0], cell[1] + 1, cell[2]], jump=True)
-        pos = self._pos() or pos
+            resolved = resolve_target(self.api, target) or (real, False)
+            real = resolved[0]
         if timeout_s is None:
-            timeout_s = 2.0 + dist_h(pos, real) * 0.4
+            timeout_s = 3.0 + dist_h(pos, real) * 0.45
         deadline = self.r.clock() + timeout_s
-        stuck = 0
-        last = pos
+        walker = self._walker()
+        walker.invalidate()
+        replans = 0
         while self.r.clock() < deadline:
             if self._stop_requested():
                 return _failed("stopped", "operator stop")
             pos = self._pos()
             if pos is None:
                 return _failed("no_position", "status has no position")
-            if dist_h(pos, real) <= ARRIVE_DIST:
-                if abs(int(pos[1]) - int(real[1])) > 1:
-                    # height still off by 2+: dig a stair / jump up, then
-                    # re-check the arrival condition
-                    lvl = self._change_level(int(real[1]), real,
-                                             min(20.0,
-                                                 deadline - self.r.clock()))
-                    if lvl.get("status") != "success":
-                        return lvl
-                    continue
-                return {"status": "success", "result": {"arrived": True}}
-            if last is not None and dist_h(pos, last) < STUCK_DIST:
-                stuck += 1
-            else:
-                stuck = 0
-                last = pos
-            if stuck >= STUCK_ROUNDS:
-                self._unstuck(pos, real)
-                stuck = 0
+            if dist_h(pos, real) <= ARRIVE_DIST and abs(
+                    int(pos[1]) - int(real[1])) <= 1:
+                return {"status": "success",
+                        "result": {"arrived": True, "replans": replans}}
+            # PLAN THE WHOLE ROUTE FIRST (standable cells only)
+            path = walker.plan(pos, real)
+            if not path or len(path) < 2:
+                # no standable route: closed loop with dig/bridge fallback
+                return self._loop_walk(real, deadline)
+            replanned = False
+            for idx in range(1, len(path)):
+                if self._stop_requested():
+                    return _failed("stopped", "operator stop")
+                nxt = path[idx]
+                if not walker.standable(nxt):
+                    replanned = True
+                    break
+                for _ in range(8):
+                    here = self._pos()
+                    if here is None:
+                        return _failed("no_position", "status has no position")
+                    # FELL below the planned cell -> replan from here
+                    if here[1] < nxt[1] - 3.5:
+                        replanned = True
+                        break
+                    if dist_h(here, nxt) <= ARRIVE_DIST and abs(
+                            int(here[1]) - int(nxt[1])) <= 1:
+                        break
+                    need_jump = int(nxt[1]) - int(round(here[1])) >= 1
+                    self._walk([nxt[0], nxt[1] + 1, nxt[2]], jump=need_jump)
+                else:
+                    replanned = True     # could not reach this cell
+                if replanned:
+                    break
+            if replanned:
+                replans += 1
+                walker.invalidate()      # reality changed: replan
                 continue
-            # always face the final target: this is what keeps dx AND dz exact
-            aim_yaw = look_angles(pos, [real[0], real[1] + 1, real[2]])[0]
-            ahead = self._ahead_cell(pos, aim_yaw)
-            jump = False
-            if ahead is not None and _block(self.api, ahead) not in AIR:
-                jump = True
-            self._walk([real[0], real[1] + 1, real[2]], jump=jump)
+        pos = self._pos()
+        short = dist_h(pos, real) if pos else -1
         return _failed("move_timeout",
-                       f"stopped {dist_h(pos, real):.1f} blocks short")
+                       f"stopped {short:.1f} blocks short (replans={replans})")
 
     def _carve_to_stand(self, cell):
         """Dig the target cell and the two above it so it becomes standable."""
         x, y, z = (int(v) for v in cell)
-        # first get within dig reach (the dig itself walks closer when needed)
         for dy in (0, 1, 2):
             c = [x, y + dy, z]
             name = _name(self.api, c)
             if name in AIR:
                 continue
             self.dig(c, max_s=DIG_TIMEOUT_S)
-        # the floor must remain solid; if it is air, bridge one block in
         if _name(self.api, [x, y - 1, z]) in AIR:
             counts = self._counts()
             material = resource.best_stack_block(_CountsSnapshot(counts))
             if material and resource.has_placement_support(
                     lambda c: _block(self.api, c), [x, y - 1, z]):
                 self._call("place", {"item": material, "pos": [x, y - 1, z]})
+
+    def _loop_walk(self, real, deadline):
+        """Fallback when no standable route exists: closed loop + dig/bridge."""
+        while self.r.clock() < deadline:
+            if self._stop_requested():
+                return _failed("stopped", "operator stop")
+            pos = self._pos()
+            if pos is None:
+                return _failed("no_position", "status has no position")
+            if dist_h(pos, real) <= ARRIVE_DIST and abs(
+                    int(pos[1]) - int(real[1])) <= 1:
+                return {"status": "success", "result": {"arrived": True}}
+            stuck = getattr(self, "_stuck_count", 0)
+            self._stuck_count = stuck + 1
+            if self._stuck_count >= STUCK_ROUNDS:
+                self._unstuck(pos, real)
+                self._stuck_count = 0
+                continue
+            aim_yaw = look_angles(pos, [real[0], real[1] + 1, real[2]])[0]
+            ahead = self._ahead_cell(pos, aim_yaw)
+            jump = False
+            if ahead is not None and _block(self.api, ahead) not in AIR:
+                jump = True
+            self._walk([real[0], real[1] + 1, real[2]], jump=jump)
+        pos = self._pos()
+        short = dist_h(pos, real) if pos else -1
+        return _failed("move_timeout", f"closed loop {short:.1f} blocks short")
 
     def _stop_requested(self) -> bool:
         """True when the OPERATOR typed stop (exact chat line only).
