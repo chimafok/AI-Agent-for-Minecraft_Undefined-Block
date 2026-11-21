@@ -56,6 +56,12 @@ def dig_toward(self, target, *, height: int = 2,
             return {"dug": 0, "reached": False, "pos": [x, y, z]}
         for cell in steps[:2]:
             if stop_on_cave:
+                # Biome-aware: the environment model knows if we are already
+                # in a cave biome; block shape alone was misleading.
+                env = getattr(self, "env", None)
+                if env is not None and env.in_cave():
+                    return _failed("cave_ahead",
+                                   f"cave biome {env.biome} at {cell}")
                 # A single empty cell above is normal (under a tree, a ledge,
                 # a doorway).  Only 3+ consecutive air cells mean an actual
                 # cave opening - judging by one cell treated every tree as a

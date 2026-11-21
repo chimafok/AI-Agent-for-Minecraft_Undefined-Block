@@ -14,7 +14,7 @@ import threading
 import traceback
 
 from ..api import MinecraftError, TransportError
-from . import (api_action, combat, failure, probe, resource, safety,
+from . import (api_action, combat, env as env_mod, failure, probe, resource, safety,
                status as state_mod, thinking)
 from .action_lock import ActionLock
 from .blackboard import Blackboard
@@ -57,6 +57,7 @@ class Engine:
         import os as _os0
         self.username = _os0.environ.get("MC_AGENT_USERNAME", "Test_Bot")
         self.observer = None
+        self.env = env_mod.Environment()
         self._operator_stopped = False
         self._task = None
         self._snap = None
@@ -169,6 +170,10 @@ class Engine:
                               step=self.step, resources=self.resources,
                               force_inventory=self._inv_dirty)
         self._maybe_reset_for_move(snap)
+        try:
+            self.env.update(world.get("status") or {})
+        except Exception:  # noqa: BLE001
+            pass
         if self.world is None:
             # Late start (run() could not read the position): begin the
             # get_block sweep from the first real snapshot instead of never.
