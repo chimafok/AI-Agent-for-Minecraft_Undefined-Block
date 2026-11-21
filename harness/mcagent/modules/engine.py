@@ -750,6 +750,17 @@ class Engine:
             except Exception:  # noqa: BLE001
                 pass
             self.ore_scanner = None
+        # Sweep the new area NOW instead of waiting for the 30s cycle: the
+        # first decisions after a teleport/long walk would otherwise rely on
+        # stale or empty data.
+        try:
+            if self.world is not None:
+                threading.Thread(target=self.world.sweep_once,
+                                 args=(pos,),
+                                 kwargs={"radius": 5},
+                                 daemon=True).start()
+        except Exception:  # noqa: BLE001
+            pass
         # Start a fresh sweep from the new spot on the next tick.
         try:
             self.world = probe.WorldModel(self.api, radius=5).start(pos)

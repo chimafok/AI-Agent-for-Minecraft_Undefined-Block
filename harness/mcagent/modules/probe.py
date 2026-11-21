@@ -112,6 +112,22 @@ class WorldModel:
                 return
             self.cells[key] = {"name": name, "at": now, "source": source}
 
+    def probe(self, cell) -> str | None:
+        """Read one cell from the server right now and refresh the cache.
+
+        The 30s sweep is only the background candidate refresh: whenever a
+        decision depends on a specific block (dig target, support, lava under
+        the feet) call this instead of trusting a possibly stale entry.
+        """
+        key = tuple(int(v) for v in cell)
+        try:
+            block = self.api.observe("get_block", {"pos": list(key)}) or {}
+        except (MinecraftError, TransportError, ValueError):
+            return self.get(key)
+        name = str(block.get("name") or "unknown")
+        self.update(key, name, source="probe")
+        return name
+
     def forget(self, cell) -> None:
         with self._lock:
             self.cells.pop(tuple(int(v) for v in cell), None)

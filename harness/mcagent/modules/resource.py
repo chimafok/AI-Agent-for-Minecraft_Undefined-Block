@@ -513,8 +513,17 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
                     continue
                 if model is not None:
                     known = model.get(block["pos"])
+                    age = model.age(block["pos"])
+                    stale = isinstance(age, (int, float)) and age > 20.0
                     if known in ("air", "cave_air", "void_air"):
                         continue      # already dug out
+                    if stale:
+                        # The 30s sweep has not confirmed this cell in a while:
+                        # verify it right now instead of digging blind.
+                        known = model.probe(block["pos"])
+                        if known in ("air", "cave_air", "void_air",
+                                     "unknown", None, ""):
+                            continue
                 if board is not None and board.failure("dig", block["pos"]):
                     continue          # a recent refusal for this exact cell
                 out.append(Candidate("dig",
