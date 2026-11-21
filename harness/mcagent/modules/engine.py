@@ -195,6 +195,7 @@ class Engine:
         snap = state_mod.tick(self.api, self.board, since=self.events_seq,
                               step=self.step, resources=self.resources,
                               force_inventory=self._inv_dirty)
+        self._snap = snap                  # everything below reads self._snap
         self._maybe_reset_for_move(snap)
         self._check_progress(snap)
         # REVIEW #1: Engine is the single arbiter.  Immediate danger and
@@ -584,7 +585,6 @@ class Engine:
         snap.world_model = self.world
         task = thinking.plan(snap, goal_item=self.goal_item)
         self._task = task
-        self._snap = snap
         self._watch_ore_scanner(snap, task)
         candidates = resource.candidates(snap, board=self.board, task=task)
         chosen = candidates[0] if candidates else None
@@ -1427,13 +1427,23 @@ class Engine:
     )
 
     def _progress_signature(self, snap):
-        """What actually means progress: the route step + milestone items."""
+        """What actually means progress: the route step + milestone items.
+
+        Before the first task exists there is no route step, so fall back to
+        position + bag total - otherwise every tick compares the same empty
+        signature and the watchdog fires on every step.
+        """
         try:
             task = self._task
             nxt = str((getattr(task, "needs", None) or {}).get("next") or "")
             counts = ((snap.data or {}).get("inventory") or {}).get("counts") or {}
             marks = tuple(int(counts.get(n, 0) or 0)
                           for n in self._MILESTONE_ITEMS)
+            if not nxt:
+                pos = ((snap.data or {}).get("status") or {}).get("pos")
+                bag = sum(int(v or 0) for v in counts.values())
+                return ("?", marks, tuple(pos) if isinstance(pos, list) else None,
+                        bag)
             return (nxt, marks)
         except (TypeError, ValueError):
             return None
