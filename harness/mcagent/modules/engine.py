@@ -171,7 +171,7 @@ class Engine:
                               force_inventory=self._inv_dirty)
         self._maybe_reset_for_move(snap)
         try:
-            self.env.update(world.get("status") or {})
+            self.env.update((snap.data or {}).get("status") or {})
         except Exception:  # noqa: BLE001
             pass
         if self.world is None:
