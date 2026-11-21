@@ -132,6 +132,17 @@ class ActionRunner:
         if not isinstance(out, dict):
             return _failed("no_result", "action produced no result")
         if "status" not in out:
+            # Composite payload: it is only a success if it made progress.
+            # "dug: 0 / reached: false" used to come back as success and the
+            # planner kept issuing the same empty action (85 descend steps
+            # without moving Y).
+            if isinstance(out, dict):
+                dug = out.get("dug")
+                reached = out.get("reached")
+                stuck = out.get("stuck")
+                if stuck or (dug == 0 and reached is False):
+                    return _failed("no_progress",
+                                   f"action made no progress: {out}")
             return {"status": "success", "result": out, "error": None}
         if out.get("status") != "success":
             return out
