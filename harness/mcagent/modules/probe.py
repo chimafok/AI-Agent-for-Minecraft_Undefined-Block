@@ -179,13 +179,14 @@ class OreScanner:
     """
 
     def __init__(self, api, center, targets, *, radius: int = 5,
-                 batch: int = 120, board=None):
+                 batch: int = 120, board=None, model=None):
         self.api = api
         self.center = tuple(int(v) for v in center)
         self.targets = set(targets)
         self.radius = radius
         self.batch = batch
         self.board = board
+        self.model = model
         self.hits: list[dict] = []
         self.done = False
         self._stop = threading.Event()
