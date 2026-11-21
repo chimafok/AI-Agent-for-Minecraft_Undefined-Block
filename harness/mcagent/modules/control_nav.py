@@ -360,7 +360,7 @@ def bridge_plan(api, start, target, counts):
             return float("inf"), []
     if not to_place:
         return float("inf"), []
-    material = resource.best_stack_block(_CountsSnapshot(counts))
+    material = placeable_material(counts)
     if material is None:
         return float("inf"), []
     have = int(counts.get(material, 0) or 0)
@@ -447,6 +447,35 @@ def can_drop(block_name: str, counts: dict) -> bool:
 
 def _block(api, cell) -> str:
     return _probe(api, cell)
+
+
+# Only real building blocks may be used as bridge/stair material.  Items like
+# wheat_seeds, sticks or tools pass stack_score but "place" would plant/use
+# them instead of putting a block down (the "squatting with seeds" bug).
+_PLACEABLE = {
+    "dirt", "coarse_dirt", "rooted_dirt", "podzol", "grass_block",
+    "cobblestone", "stone", "cobbled_deepslate", "deepslate", "gravel",
+    "sand", "red_sand", "sandstone", "clay", "mud", "packed_mud",
+    "oak_planks", "birch_planks", "spruce_planks", "jungle_planks",
+    "acacia_planks", "dark_oak_planks", "mangrove_planks",
+    "cherry_planks", "pale_oak_planks",
+    "oak_log", "birch_log", "spruce_log", "jungle_log", "acacia_log",
+    "dark_oak_log", "mangrove_log", "cherry_log",
+    "netherrack", "basalt", "blackstone", "tuff", "calcite", "andesite",
+    "diorite", "granite", "end_stone", "terracotta",
+}
+
+
+def placeable_material(counts: dict) -> str | None:
+    """Best real block we can place; seeds/items are never bridge material."""
+    best, best_score = None, 0.0
+    for name, amount in (counts or {}).items():
+        if int(amount or 0) <= 0 or name not in _PLACEABLE:
+            continue
+        score = resource.stack_score(name, counts)
+        if score > best_score:
+            best, best_score = name, score
+    return best
 
 
 # --- the controller used by ActionRunner ----------------------------------
@@ -640,7 +669,7 @@ class Controller:
             self.dig(c, max_s=DIG_TIMEOUT_S)
         if _name(self.api, [x, y - 1, z]) in AIR:
             counts = self._counts()
-            material = resource.best_stack_block(_CountsSnapshot(counts))
+            material = placeable_material(counts)
             if material and resource.has_placement_support(
                     lambda c: _block(self.api, c), [x, y - 1, z]):
                 self._call("place", {"item": material, "pos": [x, y - 1, z]})
@@ -716,7 +745,7 @@ class Controller:
             out = self.dig(beyond)
             if out.get("status") == "success":
                 return None
-        material = resource.best_stack_block(_CountsSnapshot(counts))
+        material = placeable_material(counts)
         if material and resource.has_placement_support(
                 lambda c: _block(self.api, c), ahead):
             placed = self._call("place", {"item": material, "pos": ahead})
@@ -773,6 +802,7 @@ class Controller:
         self._look_at(pos)
         last_error = None
         attempts = 0
+        fails = 0
         while self.r.clock() < deadline:
             attempts += 1
             here = self._pos()
@@ -793,6 +823,14 @@ class Controller:
                 return {"status": "success",
                         "result": {"dug": name, "pos": pos,
                                    "attempts": attempts}}
+            if (out or {}).get("status") != "success":
+                fails += 1
+                if fails >= 3:
+                    return _failed("dig_failed",
+                                   f"{name} at {pos}: {last_error} "
+                                   f"after {attempts} tries")
+            else:
+                fails = 0
             if self.r.clock() + 1.0 < deadline:
                 self.r.sleep(1.0)
         return _failed("dig_timeout",
