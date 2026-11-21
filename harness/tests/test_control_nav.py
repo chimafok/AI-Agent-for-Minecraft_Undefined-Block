@@ -332,3 +332,38 @@ class WaterGroundTest(unittest.TestCase):
         self.assertNotEqual(below, "water", f"landed on water at {cell}")
         self.assertEqual(cell, [0, 64, 5],
                          "must retreat to the ground on our side")
+
+class DescendTest(unittest.TestCase):
+    """Downward movement: jump drops up to 3; deeper needs stair digging."""
+
+    def test_astar_allows_three_block_drop(self):
+        from mcagent.modules.path_planner import Walker
+        # a flat plateau at y=64 with a 3-deep drop at x=2
+        blocks = {}
+        for x in range(0, 6):
+            blocks[(x, 63, 0)] = "stone"
+        for x in range(2, 6):
+            blocks[(x, 60, 0)] = "stone"      # floor 3 lower
+        for x in (2, 3, 4, 5):
+            for y in (61, 62, 63):
+                blocks.pop((x, y, 0), None)
+        api = FakeApi(pos=(0, 56, 0), blocks=blocks)
+        # note: FakeApi.get_block returns "air" for missing keys, and the
+        # walker reads the real ground through the same fake
+        w = Walker(api)
+        path = w.plan([0, 64, 0], [4, 61, 0])
+        self.assertIsNotNone(path, "a 3-block drop must be planned")
+        # every step drops at most 3
+        for a, b in zip(path, path[1:]):
+            self.assertGreaterEqual(b[1] - a[1], -3)
+
+    def test_astar_rejects_four_block_drop(self):
+        from mcagent.modules.path_planner import Walker
+        blocks = {(0, 63, 0): "stone", (4, 59, 0): "stone"}
+        api = FakeApi(pos=(0, 64, 0), blocks=blocks)
+        w = Walker(api)
+        path = w.plan([0, 64, 0], [4, 60, 0])
+        if path is not None:
+            for a, b in zip(path, path[1:]):
+                self.assertGreaterEqual(b[1] - a[1], -3,
+                                        "a 4-block fall must not be planned")
