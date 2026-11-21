@@ -939,6 +939,17 @@ class Engine:
             # refused?" check read the initial None and the refused-dig
             # blacklist never fired (178 identical unsafe_floor digs).
             err = (outcome.get("error") or {}).get("code")
+            if action == "tunnel" and err in ("cave_ahead", "blocked",
+                                              "dig_failed", "lava_nearby"):
+                # The heading ran into a cave: record it under the key that
+                # resource.route_candidates() checks for tunnels, otherwise the
+                # planner re-issues the same tunnel 200 times (seen live).
+                try:
+                    self.board.remember_failure("tunnel", (0, 0, 0), err)
+                except Exception:  # noqa: BLE001
+                    pass
+                self.record({"type": "tunnel_blocked", "step": self.step,
+                             "code": err})
             if action == "dig" and err in ("unsafe_floor", "lava_nearby",
                                            "nothing_to_dig", "not_diggable",
                                            "stalled"):
