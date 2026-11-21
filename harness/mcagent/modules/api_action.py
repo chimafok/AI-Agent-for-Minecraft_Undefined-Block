@@ -721,31 +721,7 @@ class ActionRunner:
                     side = [x + dx, y, z + dz]
                     break
                 if side is None:
-                    # No floor below: step sideways onto ground and try again there
-            # instead of reporting blocked forever (the bot sat at Y=65 for a
-            # whole run because of this).
-            try:
-                status = self.api.observe("status", None) or {}
-                here = status.get("pos")
-            except (MinecraftError, TransportError, ValueError):
-                here = None
-            if isinstance(here, list) and len(here) == 3:
-                x, y, z = (int(v) for v in here)
-                for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                    try:
-                        cell = self.api.observe("get_block",
-                                                {"pos": [x + dx, y, z + dz]}) \
-                            or {}
-                    except (MinecraftError, TransportError, ValueError):
-                        continue
-                    if str(cell.get("name") or "") in (
-                            "air", "cave_air", "void_air", "water", "lava",
-                            "flowing_water", "flowing_lava"):
-                        continue
-                    self._call("move_to", {"pos": [x + dx, y, z + dz],
-                                           "range": 0, "timeout_ms": 3000})
-                    break
-            return _failed("blocked", "no ground to dig under the feet")
+                    return _failed("blocked", "no ground to dig under the feet")
                 stepped = self._call("move_to", {"pos": side, "range": 0})
                 if stepped.get("status") != "success":
                     return stepped
