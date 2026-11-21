@@ -220,10 +220,89 @@ class Blackboard:
         with self._lock:
             return self.cache.get("urgent")
 
-    def set_stations(self, stations) -> None:
-        """Remember where the nearby crafting tables / furnaces / chests are."""
+    # ---- tool-block stations (crafting table / furnace / chest) -----------
+    # A placed station stays valid until it is dug or the board is reset; a
+    # scan only ADDS to the list.  The old overwrite dropped the table the bot
+    # had placed itself as soon as it walked out of scan range ("no crafting
+    # table within 32 blocks" right after crafting one).
+
+    STATION_NAMES = ("crafting_table", "furnace", "chest", "anvil")
+    STATION_LIMIT = 8
+    STATION_USABLE_DIST = 24.0     # walking further than this is not worth it
+
+    def remember_station(self, name: str, pos) -> None:
+        if name not in self.STATION_NAMES:
+            return
+        if not (isinstance(pos, (list, tuple)) and len(pos) == 3):
+            return
+        cell = [int(v) for v in pos]
         with self._lock:
-            self.cache["known_stations"] = dict(stations or {})
+            entries = list(self.cache["known_stations"].get(name) or [])
+            cells = []
+            for entry in entries:
+                epos = entry.get("pos") if isinstance(entry, dict) else entry
+                if not (isinstance(epos, (list, tuple)) and len(epos) == 3):
+                    continue
+                if [int(v) for v in epos] == cell:
+                    return
+                cells.append(epos)
+            cells.append(cell)
+            self.cache["known_stations"][name] = cells[-self.STATION_LIMIT:]
+
+    def forget_station(self, name: str, pos) -> None:
+        if name not in self.STATION_NAMES:
+            return
+        if not (isinstance(pos, (list, tuple)) and len(pos) == 3):
+            return
+        cell = [int(v) for v in pos]
+        with self._lock:
+            kept = []
+            for entry in self.cache["known_stations"].get(name) or []:
+                epos = entry.get("pos") if isinstance(entry, dict) else entry
+                if (isinstance(epos, (list, tuple)) and len(epos) == 3
+                        and [int(v) for v in epos] == cell):
+                    continue
+                kept.append(entry)
+            self.cache["known_stations"][name] = kept
+
+    def forget_all_stations(self, name: str | None = None) -> None:
+        with self._lock:
+            if name is None:
+                self.cache["known_stations"] = {}
+            else:
+                self.cache["known_stations"].pop(name, None)
+
+    def nearest_station(self, name: str, pos):
+        """Closest remembered station -> (pos, dist) or (None, None)."""
+        if not (isinstance(pos, (list, tuple)) and len(pos) == 3):
+            return None, None
+        best, best_d = None, None
+        for entry in self.cache["known_stations"].get(name) or []:
+            epos = entry.get("pos") if isinstance(entry, dict) else entry
+            if not (isinstance(epos, (list, tuple)) and len(epos) == 3):
+                continue
+            d = (((epos[0] - pos[0]) ** 2 + (epos[1] - pos[1]) ** 2
+                  + (epos[2] - pos[2]) ** 2) ** 0.5)
+            if best_d is None or d < best_d:
+                best, best_d = [int(v) for v in epos], d
+        return best, best_d
+
+    def usable_station(self, name: str, pos, max_dist: float | None = None):
+        """Nearest station close enough to be worth walking to."""
+        limit = self.STATION_USABLE_DIST if max_dist is None else max_dist
+        cell, dist = self.nearest_station(name, pos)
+        if cell is None or dist is None or dist > limit:
+            return None, dist
+        return cell, dist
+
+    def set_stations(self, stations) -> None:
+        """Merge a world scan into the remembered stations (never drop old)."""
+        for name, entries in (stations or {}).items():
+            if name not in self.STATION_NAMES:
+                continue
+            for entry in entries or []:
+                pos = entry.get("pos") if isinstance(entry, dict) else entry
+                self.remember_station(name, pos)
 
     def stations(self) -> dict:
         with self._lock:

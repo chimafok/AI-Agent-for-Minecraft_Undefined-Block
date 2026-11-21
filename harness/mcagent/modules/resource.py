@@ -401,15 +401,21 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
     if nxt in ("wooden_pickaxe", "stone_pickaxe", "iron_pickaxe",
                "furnace", "stick", "wooden_sword"):
         if counts.get("crafting_table"):
-            # Do not litter the world with tables: if one is already within
-            # reach (cached block, known station or the model), just use it.
+            # Do not litter the world with tables: if one is already USABLE
+            # (remembered and close enough to walk to) or visible close by,
+            # just use it; otherwise place one here.
             model = getattr(snapshot, "world_model", None)
             near_table = None
             if model is not None and isinstance(pos, list):
                 near_table = model.find(("crafting_table",), origin=pos,
                                         max_dist=12)
-            stations = board.stations() if board is not None else {}
-            known = bool(stations.get("crafting_table")) or near_table is not None
+            usable = None
+            if board is not None and isinstance(pos, list):
+                try:
+                    usable = board.usable_station("crafting_table", pos)[0]
+                except Exception:  # noqa: BLE001
+                    usable = None
+            known = usable is not None or near_table is not None
             if not known:
                 # No explicit position: the server picks a free neighbouring
                 # cell itself, while a fixed spot kept failing with "occupied".
@@ -420,20 +426,25 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
         # A crafting table within reach means we can place the grid ourselves;
         # that path is reliable, the server craft endpoint is not (it locks onto
         # the first wood variant).
-        stations = board.stations() if board is not None else {}
+        # Pick the CLOSEST remembered table, and only when walking there is
+        # cheap enough.  The old code took the first entry regardless of
+        # distance, so the bot walked 40 blocks back to a table it had left
+        # behind (or worse, kept a far one forever).
         table_pos = None
-        for entry in stations.get("crafting_table") or []:
-            # probe.nearby_stations returns [{"pos": [...], "dist": n}, ...];
-            # plain [x, y, z] is accepted too for older callers.
-            if isinstance(entry, dict):
-                pos = entry.get("pos")
-            elif isinstance(entry, (list, tuple)) and len(entry) == 3:
-                pos = list(entry)
-            else:
-                continue
-            if isinstance(pos, (list, tuple)) and len(pos) == 3:
-                table_pos = list(pos)
-                break
+        table_dist = None
+        if board is not None and isinstance(pos, list):
+            try:
+                table_pos, table_dist = board.usable_station(
+                    "crafting_table", pos)
+            except Exception:  # noqa: BLE001
+                table_pos = None
+        else:
+            stations = board.stations() if board is not None else {}
+            for entry in stations.get("crafting_table") or []:
+                tpos = entry.get("pos") if isinstance(entry, dict) else entry
+                if (isinstance(tpos, (list, tuple)) and len(tpos) == 3):
+                    table_pos = [int(v) for v in tpos]
+                    break
         # Intermediate items first: planks, then sticks, then the craft itself.
         # The manual-craft shortcut MUST come after these checks, otherwise it
         # fires every tick with two planks in the bag and never collects more.

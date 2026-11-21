@@ -115,7 +115,7 @@ class Engine:
                             "live_status", "urgent"):
                     self.board.cache[key] = None
                 self.board.cache["known_drops"] = []
-                self.board.cache["known_stations"] = {}
+                self.board.forget_all_stations()
                 self.board.cache["scanned"].clear()
                 self.board.cache["failed_targets"].clear()
                 self.board.cache["loop_history"].clear()
@@ -1247,6 +1247,12 @@ class Engine:
                     try:
                         if action == "dig" and outcome.get("status") == "success":
                             self.world.update(cell, "air", source="action")
+                            # A dug station is gone: drop it from the memory.
+                            try:
+                                for _name in self.board.STATION_NAMES:
+                                    self.board.forget_station(_name, cell)
+                            except Exception:  # noqa: BLE001
+                                pass
                         elif (action == "dig" and err in ("nothing_to_dig",
                                                           "not_diggable")):
                             # The cell is air: cache that, otherwise the model
@@ -1255,6 +1261,12 @@ class Engine:
                         elif action == "place" and outcome.get("status") == "success":
                             item = str((args or {}).get("item") or "block")
                             self.world.update(cell, item, source="action")
+                            # Remember stations we place ourselves: walking
+                            # out of scan range must not "forget" the table.
+                            try:
+                                self.board.remember_station(item, cell)
+                            except Exception:  # noqa: BLE001
+                                pass
                         elif action == "dig":
                             # failed dig: the cell may still be what we think
                             pass
