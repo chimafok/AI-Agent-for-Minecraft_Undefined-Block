@@ -1000,7 +1000,7 @@ class Engine:
             # refused?" check read the initial None and the refused-dig
             # blacklist never fired (178 identical unsafe_floor digs).
             err = (outcome.get("error") or {}).get("code")
-            if action == "tunnel" and err:
+            if action in ("tunnel", "descend") and err:
                 # Policy table decides which codes invalidate the heading.
                 policy = failure.POLICY.get(err) or {}
                 if "tunnel" in (policy.get("block") or ()):
