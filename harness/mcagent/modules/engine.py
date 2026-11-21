@@ -297,12 +297,17 @@ class Engine:
             self.route = None
 
         # Stalled for too long: walk somewhere else before any other decision.
-        # This is what actually changes the position when every other action
-        # "succeeds" without moving (find_blocks/descend loops).
+        # _wander() is an engine helper returning a REAL action tuple; running
+        # "wander" as if it were an API action produced 83 invalid_decision
+        # failures and no movement at all.
         if self.clock() < self._force_wander_until:
-            self._show("B", 计划="wander", 理由="no progress: move somewhere else")
-            self._run_locked("action", ("wander", {}))
-            return None
+            step = self._wander(snap, self._task)
+            if step:
+                self._show("B", 计划=f"{step[0]}（换位置）",
+                           理由="no progress: move somewhere else",
+                           参数=step[1] if len(step) > 1 else {})
+                self._run_locked("action", step)
+                return None
 
         urgent = self.board.pop_urgent()
         threat = urgent or safety.evaluate(snap)
