@@ -110,9 +110,15 @@ class FailurePolicyBlacklistTest(unittest.TestCase):
         from mcagent.modules.failure import POLICY
         self.assertIn("descend", POLICY["cave_ahead"]["block"])
 
-    def test_need_crafting_table_blocks_craft(self):
+    def test_need_crafting_table_does_not_block_2x2_craft(self):
+        """Regression: blacklisting "craft" broke planks/sticks too.
+
+        A table is only required for 3x3 recipes; 2x2 recipes must stay
+        craftable or the whole tool chain dies.
+        """
         from mcagent.modules.failure import POLICY
-        self.assertIn("craft", POLICY["need_crafting_table"]["block"])
+        self.assertNotIn("craft", POLICY["need_crafting_table"]["block"])
+        self.assertTrue(POLICY["need_crafting_table"].get("no_same_args"))
 
 
 if __name__ == "__main__":

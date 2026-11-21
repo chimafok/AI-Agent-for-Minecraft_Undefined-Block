@@ -73,8 +73,12 @@ POLICY = {
     "no_furnace":    {"kind": "replan", "block": ()},
     "missing_ingredients": {"kind": "replan", "block": ()},
     "need_move":     {"kind": "retarget", "block": ()},
+    # Only THIS recipe needs the table: blacklisting the whole craft action
+    # also blocked planks/sticks (2x2, no table needed), which broke the entire
+    # tool chain - the regression that made every later run worse than the
+    # earlier one.
     "need_crafting_table": {"kind": "retarget", "no_same_args": True,
-                            "block": ("craft",)},
+                            "block": ()},
     "no_window":     {"kind": "retarget", "no_same_args": True, "block": ()},
     "probe_unknown": {"kind": "retarget", "no_same_args": True,
                       "block": ("dig",)},
