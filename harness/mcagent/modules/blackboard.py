@@ -198,10 +198,10 @@ class Blackboard:
         and station list describe another part of the world; keeping them is
         what made the loop dig at coordinates 300 blocks behind it.
         """
+        # Review #3: bump the generation so any in-flight sweep result is
+        # discarded instead of resurrecting blocks from the old position.
+        self.bump_generation()
         with self._lock:
-            # Review #3: bump the generation so any in-flight sweep result is
-            # discarded instead of resurrecting blocks from the old position.
-            self.cache["scan_gen"] = int(self.cache.get("scan_gen") or 0) + 1
             self.cache["scanned"].clear()
             self.cache["failed_targets"].clear()
             self.cache["known_drops"] = []

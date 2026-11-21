@@ -818,6 +818,16 @@ def scan_ore_candidates(snapshot) -> list[Candidate]:
     if not isinstance(pos, list):
         return []
     counts = (snapshot.data.get("inventory") or {}).get("counts") or {}
+    # Review #3: the sweep belongs to one world generation.  Remember which one
+    # produced the cached hits so a respawn invalidates them.
+    if board is not None:
+        try:
+            gen = board.scan_generation()
+            if board.cache.get("scan_ore_gen") != gen:
+                board.cache["scan_ore_gen"] = gen
+                board.cache["scan_ore_seen"] = set()
+        except Exception:  # noqa: BLE001
+            pass
     out = []
     for name, priority in SCAN_ORES.items():
         hit = model.find((name,), origin=pos, max_dist=6)
