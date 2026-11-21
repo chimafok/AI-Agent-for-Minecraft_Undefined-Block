@@ -20,8 +20,8 @@ from mcagent.modules import api_action           # noqa: E402
 from mcagent.modules import control_nav as cn    # noqa: E402
 
 ROUTE = [
-    ("walk", [-106, 73, -1295], 90),
-    ("walk", [-105, 60, -1220], 120),
+    ("walk", [-106, 68, -1295], 120),
+    ("walk", [-105, 60, -1220], 150),
     ("dig", [-117, 63, -1221], 20),
 ]
 

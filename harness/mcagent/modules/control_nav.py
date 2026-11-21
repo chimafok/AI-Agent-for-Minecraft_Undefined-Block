@@ -181,7 +181,7 @@ def _axis_offsets(dx: int, dz: int) -> list[tuple[int, int]]:
         + [(0, 1)] * max(0, dz) + [(0, -1)] * max(0, -dz)
 
 
-def path_candidates(start, target, *, lateral=(0, 3, -3, 6, -6, 10, -10)) -> list[list]:
+def path_candidates(start, target, *, lateral=(0, 3, -3, 6, -6, 10, -10, 15, -15, 20, -20, 30, -30)) -> list[list]:
     """Candidate detour routes (straight first, then sideways shifts)."""
     sx, sy, sz = (int(v) for v in start)
     tx, ty, tz = (int(v) for v in target)
@@ -372,7 +372,7 @@ class _CountsSnapshot:
         self.board = None
 
 
-def walk_plan(api, start, target, *, max_check=6):
+def walk_plan(api, start, target, *, max_check=12):
     """Cheapest safe detour route: (cost, route) or inf."""
     best_cost, best_route = float("inf"), None
     for route in path_candidates(start, target)[:max_check]:
