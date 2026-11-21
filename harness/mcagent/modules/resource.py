@@ -738,10 +738,19 @@ def bridge_candidates(snapshot) -> list[Candidate]:
     for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
         ahead = [x + dx, y - 1, z + dz]
         ahead_name = str(model.get(ahead) or "")
-        if ahead_name in ("air", "cave_air", "void_air"):
-            out.append(Candidate("place", {"item": material, "pos": ahead},
-                                 74.0, f"bridge with {material}", "bridge"))
-            break
+        if ahead_name not in ("air", "cave_air", "void_air"):
+            continue
+        # A block placed in mid-air is refused ("no_support"), which is what
+        # made a bridge candidate fire 83 times in a row.  Only bridge when
+        # the cell below the target is solid (i.e. we extend a floor).
+        support = str(model.get([ahead[0], ahead[1] - 1, ahead[2]]) or "")
+        if support in ("air", "cave_air", "void_air", "unknown", ""):
+            continue
+        if board is not None and board.failure("place", tuple(ahead)):
+            continue
+        out.append(Candidate("place", {"item": material, "pos": ahead},
+                             74.0, f"bridge with {material}", "bridge"))
+        break
     return out
 
 

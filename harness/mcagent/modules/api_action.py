@@ -334,6 +334,22 @@ class ActionRunner:
         return None
 
     def _check_place(self, args: dict) -> dict | None:
+        # Placement needs support: a block under the target cell, or the target
+        # cell itself touching one (the server's exact rule varies by build).
+        pos = (args or {}).get("pos")
+        if isinstance(pos, list) and len(pos) == 3:
+            try:
+                below = self._safe_probe([int(pos[0]), int(pos[1]) - 1,
+                                           int(pos[2])])
+                below_name = str(below.get("name") or "")
+            except (MinecraftError, TransportError, ValueError):
+                below_name = ""
+            if below_name in ("air", "cave_air", "void_air"):
+                return _failed("no_support",
+                               f"nothing under {pos} for a placed block")
+        return self._check_place_basic(args)
+
+    def _check_place_basic(self, args: dict) -> dict | None:
         item = args.get("item")
         if not item:
             return _failed("bad_args", "place needs an item")

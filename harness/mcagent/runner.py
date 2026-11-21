@@ -140,7 +140,9 @@ def wait_for_session_ready(api, *, timeout_seconds, keep_connected=False, on_sta
         raise ValueError("启动等待预算必须为有限正数")
     deadline = clock() + timeout_seconds
     last_error, attempts = None, 0
-    for attempt in range(3 if keep_connected else 1):
+    # 2 attempts, not 3: a disconnected bot should fail fast instead of
+    # leaving the launcher blocked for 3 x ready_timeout (135s).
+    for attempt in range(2 if keep_connected else 1):
         remaining = deadline - clock()
         if remaining <= 0:
             break

@@ -34,6 +34,14 @@ POLICY = {
                        "block": ("dig",)},
     "not_diggable":   {"kind": "retarget", "no_same_args": True,
                        "block": ("dig",)},
+    # Placing into thin air: the server refuses every time (83 identical
+    # attempts in one run).  The spot must be blacklisted, not retried.
+    "no_support":     {"kind": "retarget", "no_same_args": True,
+                       "block": ("place",)},
+    "occupied":       {"kind": "retarget", "no_same_args": True,
+                       "block": ("place",)},
+    "too_high":       {"kind": "retarget", "no_same_args": True,
+                       "block": ("place",)},
     # Composite actions that completed without moving: the target cell is
     # unreachable, not "unhandled" - retarget instead of asking the model.
     "no_progress":    {"kind": "retarget", "no_same_args": True,

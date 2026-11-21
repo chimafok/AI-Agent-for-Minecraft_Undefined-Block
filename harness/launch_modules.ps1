@@ -20,6 +20,45 @@ $runsDir = Join-Path $testDir "runs"
 
 New-Item -ItemType Directory -Force -Path $runsDir | Out-Null
 
+# Refuse to start when the bot is not in the world: the runner would sit in
+# wait_for_session_ready for 90s and the console would look hung.
+$onlineCheck = @"
+import json, time, urllib.request, sys
+BASE = "$ApiUrl"
+def req(p, d=None, m="POST", t=None):
+    h = {"Content-Type": "application/json"}
+    if t: h["Authorization"] = "Bearer " + t
+    r = urllib.request.Request(BASE + "/" + p, json.dumps(d or {}).encode() if m == "POST" else None, h, method=m)
+    return json.loads(urllib.request.urlopen(r, timeout=15).read())
+try:
+    tok = req("auth/login", {"username": "$User", "password": "$Pass"}).get("token")
+except Exception as exc:
+    print("login failed:", exc)
+    sys.exit(4)
+# login creates the session; the bot needs a moment to spawn into the world
+for i in range(12):
+    try:
+        res = (req("status", m="GET", t=tok).get("result") or {})
+        if res.get("pos"):
+            print("bot ready at", res.get("pos"))
+            sys.exit(0)
+    except Exception:
+        pass
+    time.sleep(2)
+print("bot session exists but the bot is not in a world")
+sys.exit(3)
+"@
+$onlineCheckFile = Join-Path $testDir "online_check.py"
+Set-Content -Path $onlineCheckFile -Value $onlineCheck -Encoding UTF8
+python -B $onlineCheckFile
+$online = $LASTEXITCODE
+if ($online -ne 0) {
+    Write-Host "BOT OFFLINE: connect $User to the world first (exit $online)" -ForegroundColor Red
+    exit 3
+}
+Write-Host "bot online, starting..." -ForegroundColor DarkGray
+
+
 # Clean stale windows from previous runs.  Console windows report
 # MainWindowHandle = 0, so Get-Process/MainWindowTitle cannot see them:
 # the close helper enumerates real windows instead.
