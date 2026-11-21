@@ -850,7 +850,8 @@ class Engine:
             # blacklist never fired (178 identical unsafe_floor digs).
             err = (outcome.get("error") or {}).get("code")
             if action == "dig" and err in ("unsafe_floor", "lava_nearby",
-                                           "nothing_to_dig", "not_diggable"):
+                                           "nothing_to_dig", "not_diggable",
+                                           "stalled"):
                 # A refused dig is not retried: report it to the failure module
                 # (already recorded in _handle_failure), remember the cell for
                 # the backoff, AND drop it from the target cache so the planner
