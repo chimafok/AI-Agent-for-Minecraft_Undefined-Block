@@ -568,16 +568,34 @@ class Controller:
     def _walk(self, target, *, jump=False, sprint=True):
         """One control step toward the target: aim and move in one call.
 
-        A jump needs more than a normal step: with ms=250 the next command
-        replaced it mid-air and the bot hopped in place instead of landing on
-        the block (that is the "stuck at the hill foot" loop).
+        Jump rules (verified on the server): the bot clears exactly ONE block.
+        A two-block wall must be routed around (or bridged), never hopped at -
+        that caused the "hopping at the hill foot" loop.  A jump also needs
+        enough airtime, so it holds longer than a normal step.
         """
         args = self._aim_args(target)
         if not args:
             return {"status": "failed", "error": {"code": "no_position"}}
+        if jump and not self._can_jump_here(target):
+            return _failed("cannot_jump",
+                           f"step at {target} is higher than one block")
         return self._control(forward=True, sprint=sprint and not jump,
                              jump=jump, ms=520 if jump else STEP_MS,
                              wait=True, **args)
+
+    def _can_jump_here(self, target) -> bool:
+        """True when the step between here and target is at most 1 block up."""
+        here = self._pos()
+        if here is None:
+            return False
+        hx, hy, hz = (int(round(v)) for v in here)
+        tx, ty, tz = (int(round(v)) for v in target)
+        if ty - hy > 1:
+            return False            # too high to jump
+        # the block in front at head level must be clear to hop onto it
+        if _name(self.api, [tx, ty, tz]) not in AIR:
+            return False
+        return True
 
     def _eye_yaw(self) -> float:
         """Current yaw in radians (mineflayer), 0 when unknown."""
@@ -687,7 +705,11 @@ class Controller:
                             int(here[1]) - int(nxt[1])) <= 1:
                         break
                     need_jump = int(nxt[1]) - int(round(here[1])) >= 1
-                    self._walk([nxt[0], nxt[1] + 1, nxt[2]], jump=need_jump)
+                    out = self._walk([nxt[0], nxt[1] + 1, nxt[2]],
+                                     jump=need_jump)
+                    if out.get("status") != "success":
+                        replanned = True   # wall too high: let A* reroute
+                        break
                 else:
                     replanned = True     # could not reach this cell
                 if replanned:
@@ -772,7 +794,7 @@ class Controller:
             # descend by walking into the dug step; ascend with a jump.
             # Several control steps may be needed to actually land on the
             # next cell (the mock and the real bot both move <1 block/step).
-            jump = (not descending) and ty > py
+            jump = (not descending) and ty > py and ty - py <= 1
             dest = [feet[0], feet[1] + 1, feet[2]]
             # one control step is well under a block; loop until the bot is
             # really standing on the next cell (or give up on this step)
