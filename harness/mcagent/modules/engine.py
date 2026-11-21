@@ -732,12 +732,15 @@ class Engine:
                 # here is how the bot mined air.  Walk instead.
                 return self._wander(snap, task)
             if name in ("air", "cave_air", "void_air"):
-                # Standing on a slab/ledge: the cell below is air, so digging
-                # it is a guaranteed nothing_to_dig loop.  Look for solid
-                # ground nearby instead.
-                return ("find_blocks",
-                        {"types": ["stone", "dirt", "grass_block",
-                                   "cobblestone"], "radius": 16, "limit": 6})
+                # Standing on a slab/ledge/tree: the cell below is air.  Asking
+                # find_blocks for "stone/dirt/grass" here searched the same
+                # patch over and over (195 identical queries in one run) -
+                # search does not fix a missing floor.  Fall, or walk away.
+                if self._snap is not None and self._drop_below(self._snap):
+                    self.record({"type": "drop_to_ground", "step": self.step,
+                                 "why": "air underfoot in work step"})
+                    return self._wander(snap, task)
+                return self._wander(snap, task)
             if resource.can_mine(name, counts):
                 return ("dig", {"pos": under, "collect": True})
             # Cannot dig the ground: the fallback used to issue that dig anyway
