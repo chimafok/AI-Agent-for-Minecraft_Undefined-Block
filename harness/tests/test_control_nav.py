@@ -321,15 +321,14 @@ class WaterGroundTest(unittest.TestCase):
         self.assertFalse(cn.standing_ok(api, [0, 64, 5]))
 
     def test_water_target_retreats_to_nearest_ground(self):
-        # target sits over water; ground is 4 blocks back towards the bot
+        # target sits over water; real ground is on the bot's side of the pond
         blocks = {}
-        for x in range(0, 6):
+        for x in range(1, 6):
             blocks[(x, 63, 5)] = "water"
-        for x in range(0, 4):
-            blocks[(x, 63 - 0, 5)] = "water"
         blocks[(0, 63, 5)] = "grass_block"      # ground near the bot side
-        api = FakeApi(pos=(0, 64, 0), blocks=blocks)
-        cell, carve = cn.resolve_target(api, [5, 64, 5], from_pos=[0, 64, 0])
-        # must not land on/in water
+        api = FakeApi(pos=(0, 64, 5), blocks=blocks)
+        cell, carve = cn.resolve_target(api, [5, 64, 5], from_pos=[0, 64, 5])
         below = api.blocks.get((cell[0], cell[1] - 1, cell[2]))
         self.assertNotEqual(below, "water", f"landed on water at {cell}")
+        self.assertEqual(cell, [0, 64, 5],
+                         "must retreat to the ground on our side")
