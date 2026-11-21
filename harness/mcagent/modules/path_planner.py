@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import heapq
 
+from .block_shapes import SOLID
+
 AIR = ("air", "cave_air", "void_air", "")
 DANGER = ("lava", "flowing_lava", "fire", "magma_block", "powder_snow")
 MAX_DROP = 3
@@ -156,12 +158,13 @@ class Walker:
 
     def standable(self, cell) -> bool:
         x, y, z = (int(v) for v in cell)
-        if self.name((x, y, z)) not in AIR:
+        if self.name((x, y, z)) in SOLID:
             return False
-        if self.name((x, y + 1, z)) not in AIR:
+        if self.name((x, y + 1, z)) in SOLID:
             return False
         below = self.name((x, y - 1, z))
-        return below not in AIR and below not in DANGER
+        # floor must be a real solid block (not a flower/torch/water)
+        return below in SOLID and below not in DANGER
 
     def invalidate(self):
         self._cache.clear()
@@ -214,11 +217,10 @@ class Walker:
                     if not self.standable(ncell):
                         continue
                     if dy == 1:
-                        # one-block hop: headroom above the take-off cell and
-                        # above the landing cell (same rule as _can_jump_here)
-                        if self.name((x, y + 1, z)) not in AIR:
+                        # one-block hop: headroom above take-off and landing
+                        if self.name((x, y + 1, z)) in SOLID:
                             continue
-                        if self.name((nx, y + dy + 1, nz)) not in AIR:
+                        if self.name((nx, y + dy + 1, nz)) in SOLID:
                             continue
                     if dy < 0:
                         blocked = any(

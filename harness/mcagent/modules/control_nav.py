@@ -27,6 +27,7 @@ import math
 from concurrent.futures import ThreadPoolExecutor
 
 from . import resource
+from .block_shapes import SOLID
 
 # --- constants ------------------------------------------------------------
 EYE_HEIGHT = 1.62
@@ -124,7 +125,7 @@ def line_of_sight(api, src, target, *, eye=EYE_HEIGHT, step=0.25):
                        .get("name") or "")
         except Exception:  # noqa: BLE001
             continue
-        if name not in TRANSPARENT:
+        if name in SOLID:
             return False, list(cell)
     return True, None
 
@@ -156,8 +157,9 @@ def standing_ok(api, cell) -> bool:
     feet = _name(api, [x, y, z])
     head = _name(api, [x, y + 1, z])
     below = _name(api, [x, y - 1, z])
-    return (feet in AIR and head in AIR
-            and below not in AIR and below not in WATER_HARD)
+    # feet/head must have no solid block; the floor must BE solid
+    return (feet not in SOLID and head not in SOLID
+            and below in SOLID and below not in WATER_HARD)
 
 
 WATER_HARD = ("water", "flowing_water")
