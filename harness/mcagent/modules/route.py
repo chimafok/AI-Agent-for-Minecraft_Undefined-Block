@@ -229,7 +229,7 @@ def plan_mine(api, status, *, target_y: int, mode: str = "auto",
                      reason=f"jump down {depth}")
     if mode == "staircase":
         return Route("mine",
-                     [Step("tunnel", {"strategy": "stair", "length": drop + 2},
+                     [Step("tunnel", {"strategy": "stair", "length": min(drop + 2, 8)},
                            why="staircase down", stop="lava or cave ahead")],
                      reason=f"staircase down {drop}")
     # auto: staircase for short drops (safe), shaft for long ones

@@ -553,7 +553,7 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
                 if not stuck:
                     out.append(Candidate("descend",
                                          {"target_y": layer + 2,
-                                          "max_steps": 10},
+                                          "max_steps": 6},
                                          83.0,
                                          f"descend toward y={layer}",
                                          "route"))

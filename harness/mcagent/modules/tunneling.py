@@ -97,24 +97,14 @@ def dig_toward(self, target, *, height: int = 2,
                     if not solid:
                         return _failed("cave_ahead",
                                        f"natural cave at {cell}")
-            # An air cell cannot be dug.  That happens constantly in the real
-            # world (a 1-block air gap under a tree, a ledge) and treating it
-            # as a hard failure killed every descend attempt.  Skip it: an
-            # empty cell means we can walk/fall into it and keep going.
-            try:
-                probe_name = str((self.api.observe(
-                    "get_block", {"pos": cell}) or {}).get("name") or "")
-            except (MinecraftError, TransportError, ValueError):
-                probe_name = ""
-            if probe_name in ("air", "cave_air", "void_air"):
-                self._call("move_to", {"pos": cell, "range": 0,
-                                        "timeout_ms": 1500})
-                continue
             out = self._call("dig", {"pos": cell, "collect": True})
             err_code = (out.get("error") or {}).get("code")
             if out.get("status") != "success":
                 if err_code in ("nothing_to_dig", "not_diggable"):
-                    # raced with world state: treat like air and keep going
+                    # an air cell: walk/fall into it and keep going (a 1-block
+                    # air gap used to abort every descend)
+                    self._call("move_to", {"pos": cell, "range": 0,
+                                            "timeout_ms": 1200})
                     continue
                 return out
             dug += 1
