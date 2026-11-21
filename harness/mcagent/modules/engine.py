@@ -177,6 +177,12 @@ class Engine:
         self._maybe_reset_for_move(snap)
         try:
             self.env.update((snap.data or {}).get("status") or {})
+            # One shared context: every module holds the same api object, so
+            # publishing the environment here is how they all see it.
+            try:
+                self.api.env = self.env
+            except Exception:  # noqa: BLE001
+                pass
         except Exception:  # noqa: BLE001
             pass
         if self.world is None:

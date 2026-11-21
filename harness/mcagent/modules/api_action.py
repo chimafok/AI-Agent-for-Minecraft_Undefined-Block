@@ -20,6 +20,9 @@ from . import probe
 class ActionRunner:
     def __init__(self, api, *, sleep=time.sleep, clock=time.monotonic):
         self.api = api
+        # shared environment model (re-synced by the engine every tick); a
+        # module must never silently skip work just because env is missing.
+        self.env = getattr(api, "env", None)
         self.sleep = sleep
         self.clock = clock
         self._executor = DirectExecutor(api, sleep=sleep, clock=clock)

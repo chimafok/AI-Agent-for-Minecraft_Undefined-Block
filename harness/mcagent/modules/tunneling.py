@@ -72,13 +72,16 @@ def dig_toward(self, target, *, height: int = 2,
             if stop_on_cave:
                 # Biome-aware: the environment model knows if we are already
                 # in a cave biome; block shape alone was misleading.
-                env = getattr(self, "env", None)
+                env = (getattr(self, "env", None)
+                       or getattr(getattr(self, "api", None), "env", None))
                 if env is not None and env.in_cave():
                     return _failed("cave_ahead",
                                    f"cave biome {env.biome} at {cell}")
                 # Above ground the sky is "air" - that is not a cave.  Only
                 # judge the 3-air-cell pattern while we are underground.
-                if env is None or not env.underground():
+                # IMPORTANT: an unknown environment must NOT skip the dig
+                # (that made descend "succeed" 85 times without digging once).
+                if env is not None and not env.underground():
                     continue
                 # A single empty cell above is normal (under a tree, a ledge,
                 # a doorway).  Only 3+ consecutive air cells mean an actual
