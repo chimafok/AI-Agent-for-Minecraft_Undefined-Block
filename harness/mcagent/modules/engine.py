@@ -196,6 +196,20 @@ class Engine:
                               step=self.step, resources=self.resources,
                               force_inventory=self._inv_dirty)
         self._snap = snap                  # everything below reads self._snap
+        # OPERATOR STOP: absolutely first.  Nothing (watchdog, safety, tasks,
+        # model, routes) may run when the operator asked to stop.
+        stop = self._stop_signal()
+        if stop:
+            self.record({"type": "operator_stop", "step": self.step,
+                         "signal": stop})
+            self._show("C", 执行="STOP", 结果="操作员停止",
+                       失败原因=str(stop.get("message") or stop))
+            try:
+                self.api.act("stop", {})
+            except (MinecraftError, TransportError, ValueError):
+                pass
+            self._operator_stopped = True
+            return None
         self._maybe_reset_for_move(snap)
         self._check_progress(snap)
         # REVIEW #1: Engine is the single arbiter.  Immediate danger and
@@ -236,19 +250,6 @@ class Engine:
                                  "center": pos})
                 except Exception:  # noqa: BLE001
                     self.world = None
-        # Operator stop has the highest priority in the whole agent: no safety
-        # rule, swim, magma or planner check runs before this one.
-        stop = self._stop_signal()
-        if stop:
-            self.record({"type": "operator_stop", "step": self.step,
-                         "signal": stop})
-            self._show("C", 执行="STOP", 结果="操作员停止",
-                       失败原因=str(stop.get("message") or stop))
-            try:
-                self.api.act("stop", {})
-            except Exception:  # noqa: BLE001
-                pass
-            self._operator_stopped = True
             return None
         world = snap.data
         self.events_seq = max(self.events_seq,

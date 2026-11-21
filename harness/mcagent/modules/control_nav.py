@@ -704,8 +704,10 @@ class Controller:
                 if not walker.standable(nxt) or walker.is_blocked(nxt):
                     replanned = True
                     break
-                ok = self._exec_step(nxt)
-                if not ok:
+                res = self._exec_step(nxt)
+                if res == "stopped":
+                    return _failed("stopped", "operator stop")
+                if res != "ok":
                     # report the failure back to the planner: blacklist the
                     # cell so the next plan routes around it
                     walker.block(nxt)
@@ -868,36 +870,41 @@ class Controller:
                 return cand
         return None
 
-    def _exec_step(self, cell) -> bool:
+    def _exec_step(self, cell) -> str:
         """Walk exactly onto ``cell``: flat / one-block hop / drop.
 
-        Returns False when the step is impossible from here or the bot stalls;
-        the caller turns that into a blacklist entry so the planner reroutes
-        instead of retrying the same dead cell.
+        Returns "ok", "failed" or "stopped".  ``stopped`` must never become a
+        blacklist entry: the operator's stop has the highest priority.
         """
         for _ in range(14):
+            if self._stop_requested():
+                return "stopped"
             here = self._pos()
             if here is None:
-                return False
+                return "failed"
             if (dist_h(here, cell) <= 0.8
                     and abs(int(round(here[1])) - int(cell[1])) <= 1):
-                return True
+                return "ok"
             hy = int(round(here[1]))
             dy = int(cell[1]) - hy
             if dy > 1:
-                return False                    # too high to jump
+                return "failed"                 # too high to jump
             if _name(self.api, [cell[0], cell[1], cell[2]]) not in AIR:
-                return False                    # cell itself blocked
+                return "failed"                 # cell itself blocked
             dest = [cell[0], cell[1] + 1, cell[2]]
             self._look_at(dest)
             jump = dy == 1
             self._control(forward=True, sprint=not jump, jump=jump,
                           ms=520 if jump else STEP_MS, wait=True)
+        if self._stop_requested():
+            return "stopped"
         here = self._pos()
         if here is None:
-            return False
-        return (dist_h(here, cell) <= 1.2
-                and abs(int(round(here[1])) - int(cell[1])) <= 1)
+            return "failed"
+        if (dist_h(here, cell) <= 1.2
+                and abs(int(round(here[1])) - int(cell[1])) <= 1):
+            return "ok"
+        return "failed"
 
     def _carve_to_stand(self, cell):
         """Two-stage approach to an underground target (planned up front).
@@ -1091,6 +1098,8 @@ class Controller:
         attempts = 0
         fails = 0
         while self.r.clock() < deadline:
+            if self._stop_requested():
+                return _failed("stopped", "operator stop")
             attempts += 1
             here = self._pos()
             if here is not None and dist(here, pos) > DIG_REACH:
