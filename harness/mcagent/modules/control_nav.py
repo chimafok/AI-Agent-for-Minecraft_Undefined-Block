@@ -627,8 +627,8 @@ class Controller:
             # PLAN THE WHOLE ROUTE FIRST (standable cells only)
             path = walker.plan(pos, real)
             if not path or len(path) < 2:
-                # no standable route: closed loop with dig/bridge fallback
-                return self._loop_walk(real, deadline)
+                # no standable route: dig a walkable tunnel through (rbot style)
+                return self._tunnel_to(real, deadline)
             replanned = False
             for idx in range(1, len(path)):
                 if self._stop_requested():
@@ -663,6 +663,69 @@ class Controller:
         return _failed("move_timeout",
                        f"stopped {short:.1f} blocks short (replans={replans})")
 
+    def _tunnel_to(self, target, deadline) -> dict:
+        """Dig a 2-high walkable tunnel to the target (rbot 'dig forward').
+
+        Whatever is in the way gets dug through: per step, clear the cell in
+        front at feet level and one above (the walkable bore), bridge the floor
+        if it is a hole, then take one step forward.  Handles descending by
+        digging the floor down first (strategy A: XZ right, then down) and
+        level walking (strategy B: Y right, then over).
+        """
+        digs = 0
+        while self.r.clock() < deadline:
+            if self._stop_requested():
+                return _failed("stopped", "operator stop")
+            pos = self._pos()
+            if pos is None:
+                return _failed("no_position", "status has no position")
+            tx, ty, tz = (int(round(v)) for v in target)
+            px, py, pz = (int(round(v)) for v in pos)
+            if abs(tx - px) <= 1 and abs(tz - pz) <= 1 and abs(ty - py) <= 1:
+                return {"status": "success",
+                        "result": {"arrived": True, "tunnel_digs": digs}}
+            yaw = look_angles(pos, [tx, ty + 1, tz])[0]
+            rad = math.radians(0.0)
+            dx = int(round(-math.sin(yaw)))
+            dz = int(round(-math.cos(yaw)))
+            if ty < py:
+                # strategy A: we are above the tunnel level -> dig the floor
+                step_y = py - 1
+                feet = [px + dx, step_y, pz + dz]
+                head = [px + dx, step_y + 1, pz + dz]
+            else:
+                step_y = py
+                feet = [px + dx, step_y, pz + dz]
+                head = [px + dx, step_y + 1, pz + dz]
+            cleared = True
+            for c in (feet, head):
+                name = _name(self.api, c)
+                if name in AIR:
+                    continue
+                if name in DANGER_BLOCKS or name in UNBREAKABLE:
+                    return _failed("tunnel_blocked",
+                                   f"{name} at {c} cannot be dug")
+                out = self.dig(c, max_s=min(DIG_TIMEOUT_S, 8.0))
+                if out.get("status") != "success":
+                    cleared = False
+                    break
+                digs += 1
+            if not cleared:
+                # blocked sideways: angle around it (rbot also stop-and-retry)
+                self._control(left=True, ms=STEP_MS, wait=True)
+                continue
+            # keep a floor under the next cell so the tunnel stays walkable
+            floor = [feet[0], feet[1] - 1, feet[2]]
+            if _name(self.api, floor) in AIR:
+                counts = self._counts()
+                material = placeable_material(counts)
+                if material and resource.has_placement_support(
+                        lambda c: _block(self.api, c), floor):
+                    self._call("place", {"item": material, "pos": floor})
+            jump = ty > py
+            self._walk([feet[0], feet[1] + 1, feet[2]], jump=jump)
+        return _failed("tunnel_timeout", f"{digs} blocks dug, not there yet")
+
     def _standable_above(self, cell):
         """Nearest standable cell straight above (x, z), searching upward."""
         x, y, z = (int(v) for v in cell)
@@ -691,6 +754,12 @@ class Controller:
                 walker = self._walker()
                 walker.invalidate()
                 path = walker.plan(pos, above)
+                if not path or len(path) < 2:
+                    # cannot walk there: dig a tunnel above the target
+                    got = self._tunnel_to(above, self.r.clock() + 40.0)
+                    if got.get("status") != "success":
+                        return
+                    path = [above]
                 if path:
                     for nxt in path[1:]:
                         here = self._pos()
