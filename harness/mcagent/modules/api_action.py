@@ -240,6 +240,27 @@ class ActionRunner:
         if hazard in self._LIQUIDS:
             return _failed("unsafe_floor",
                            f"digging {pos} opens into {hazard}")
+        # Void guard: nobody survives a fall through thin skyblock islands.
+        # If the target is under our feet and the next 6 cells are all air,
+        # the dig would drop us out of the world.
+        try:
+            fell = []
+            for dy in range(1, 7):
+                cell = [int(pos[0]), int(pos[1]) - dy, int(pos[2])]
+                name_d = str((self._safe_probe(cell)).get("name") or "")
+                fell.append(name_d)
+            under_us = (
+                isinstance((self.api.observe("status", None) or {}).get("pos"),
+                           list)
+                and int(pos[1]) == int(round(
+                    (self.api.observe("status", None) or {}).get("pos")[1]))
+                - 1)
+            if under_us and all(n in ("air", "cave_air", "void_air")
+                                for n in fell):
+                return _failed("void_below",
+                               f"digging {pos} drops us into the void")
+        except (MinecraftError, TransportError, ValueError):
+            pass
         if isinstance(feet, list) and len(feet) == 3:
             at_feet = (int(pos[0]) == int(round(feet[0]))
                        and int(pos[2]) == int(round(feet[2]))
