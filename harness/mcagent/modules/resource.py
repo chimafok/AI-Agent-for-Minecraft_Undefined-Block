@@ -786,6 +786,56 @@ def clearance_candidates(snapshot) -> list[Candidate]:
     return out
 
 
+# Ores the 5-block get_block sweep can see right now.  Worth digging even when
+# the current route wants something else: coal feeds the furnace, iron feeds
+# the pickaxe, and the later ores are pure score.
+SCAN_ORES = {
+    "coal_ore": 78.0, "deepslate_coal_ore": 78.0,
+    "iron_ore": 80.0, "deepslate_iron_ore": 80.0,
+    "copper_ore": 74.0, "deepslate_copper_ore": 74.0,
+    "gold_ore": 76.0, "deepslate_gold_ore": 76.0,
+    "redstone_ore": 76.0, "deepslate_redstone_ore": 76.0,
+    "lapis_ore": 75.0, "deepslate_lapis_ore": 75.0,
+    "diamond_ore": 90.0, "deepslate_diamond_ore": 90.0,
+    "emerald_ore": 82.0, "deepslate_emerald_ore": 82.0,
+    "ancient_debris": 92.0,
+}
+
+
+def scan_ore_candidates(snapshot) -> list[Candidate]:
+    """Dig what the get_block sweep already sees.
+
+    WorldModel sweeps radius 5 with get_block every 30s.  Those hits used to be
+    consumed only through route_candidates (which looks at the ONE material the
+    route needs), so an ore seen by the sweep was ignored unless it happened to
+    be ``next``.  This source gives every valuable visible ore its own weight.
+    """
+    model = getattr(snapshot, "world_model", None)
+    if model is None:
+        return []
+    board = getattr(snapshot, "board", None)
+    pos = (snapshot.data.get("status") or {}).get("pos")
+    if not isinstance(pos, list):
+        return []
+    counts = (snapshot.data.get("inventory") or {}).get("counts") or {}
+    out = []
+    for name, priority in SCAN_ORES.items():
+        hit = model.find((name,), origin=pos, max_dist=6)
+        if not hit:
+            continue
+        cell = hit.get("pos")
+        if not isinstance(cell, list) or len(cell) != 3:
+            continue
+        if board is not None and board.failure("dig", cell):
+            continue
+        if not can_mine(name, counts):
+            continue
+        out.append(Candidate("dig", {"pos": list(cell), "collect": True},
+                             priority, f"scan: dig visible {name}",
+                             "scan"))
+    return out
+
+
 def cached_gather_candidates(snapshot) -> list[Candidate]:
     """Turn a remembered find_blocks hit into a dig.
 
@@ -874,6 +924,7 @@ def candidates(snapshot, board=None, task=None) -> list[Candidate]:
     items.extend(tool_candidates(snapshot))
     items.extend(bridge_candidates(snapshot))
     items.extend(clearance_candidates(snapshot))
+    items.extend(scan_ore_candidates(snapshot))
     items.extend(cached_gather_candidates(snapshot))
     items.extend(reclaim_station_candidates(snapshot, task))
     items.extend(gather_candidates(snapshot))
