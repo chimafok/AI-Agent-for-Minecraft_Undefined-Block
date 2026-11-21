@@ -704,6 +704,10 @@ class Controller:
                 if name in DANGER_BLOCKS or name in UNBREAKABLE:
                     return _failed("tunnel_blocked",
                                    f"{name} at {c} cannot be dug")
+                if not can_drop(name, self._counts()):
+                    return _failed("no_tool",
+                                   f"cannot dig {name} at {c} (no suitable "
+                                   f"tool in the bag)")
                 out = self.dig(c, max_s=min(DIG_TIMEOUT_S, 8.0))
                 if out.get("status") != "success":
                     cleared = False
@@ -813,6 +817,8 @@ class Controller:
             name = _name(self.api, c)
             if name in AIR:
                 continue
+            if not can_drop(name, self._counts()):
+                return
             self.dig(c, max_s=DIG_TIMEOUT_S)
         if _name(self.api, [x, y - 1, z]) in AIR:
             counts = self._counts()
