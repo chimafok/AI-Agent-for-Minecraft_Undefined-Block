@@ -489,6 +489,17 @@ class Controller:
         except (TypeError, ValueError):
             return 0.0
 
+    def _side_step(self, pos, target):
+        """One short step perpendicular to the target direction."""
+        here = self._pos()
+        if here is None:
+            return
+        yaw = look_angles([here[0], here[1], here[2]],
+                          [target[0], here[1] + 1.6, target[2]])[0]
+        # strafe left/right relative to the current aim
+        self._look_at([target[0], target[1] + 1, target[2]])
+        self._control(left=True, ms=STEP_MS, wait=True)
+
     def _counts(self) -> dict:
         try:
             inv = self.api.observe("inventory", None) or {}
@@ -507,76 +518,73 @@ class Controller:
 
     # -- movement -------------------------------------------------------
     def move_to(self, target, *, timeout_s=None) -> dict:
+        """Walk to the target in a closed loop, always facing it.
+
+        No waypoint list: every round re-aims at the final target so the net
+        displacement is exactly (target - start) - the waypoint planner drifted
+        off to +X/+Z after side-steps, which is what sent the bot the wrong way.
+        Obstacles are handled by _unstuck (dig/bridge/side-step).
+        """
         pos = self._pos()
         if pos is None:
             return _failed("no_position", "status has no position")
         real = resolve_target(self.api, target)
         if real is None:
             return _failed("no_target", f"no non-air target near {target}")
-        if dist_h(pos, real) < ARRIVE_DIST:
+        if dist_h(pos, real) < ARRIVE_DIST and abs(
+                int(pos[1]) - int(real[1])) <= 2:
             return {"status": "success", "result": {"arrived": True}}
-        counts = self._counts()
-        # A different Y is not walkable with control keys alone: dig a
-        # staircase down, or jump/place up, before the horizontal plan.
-        if abs(int(real[1]) - int(pos[1])) > 1:
-            level = self._change_level(int(real[1]), real, timeout_s)
-            if level.get("status") != "success":
-                return level
+        if timeout_s is None:
+            timeout_s = 2.0 + dist_h(pos, real) * 0.4
+        deadline = self.r.clock() + timeout_s
+        stuck = 0
+        last = pos
+        while self.r.clock() < deadline:
+            if self._stop_requested():
+                return _failed("stopped", "operator stop")
             pos = self._pos()
             if pos is None:
                 return _failed("no_position", "status has no position")
             if dist_h(pos, real) < ARRIVE_DIST:
+                if abs(int(pos[1]) - int(real[1])) > 2:
+                    lvl = self._change_level(int(real[1]), real,
+                                             min(20.0,
+                                                 deadline - self.r.clock()))
+                    if lvl.get("status") != "success":
+                        return lvl
+                    continue
                 return {"status": "success", "result": {"arrived": True}}
-        plan = plan_route(self.api, pos, real, counts)
-        if plan is None:
-            return _failed("no_route", "walk/dig/bridge all infeasible")
-        if timeout_s is None:
-            timeout_s = 2.0 + dist_h(pos, real) * 0.3
-        deadline = self.r.clock() + timeout_s
-        strategy = plan["strategy"]
-        if strategy == "walk":
-            for wp in plan["payload"]:
-                out = self._move_to_point(wp, deadline)
-                if out.get("status") != "success":
-                    return out
-            here = self._pos()
-            if here is None or dist_h(here, real) > ARRIVE_DIST + 1.0:
-                return _failed("move_short",
-                               f"walk finished {dist_h(here, real):.1f} blocks "
-                               f"from {real}")
-            return {"status": "success", "result": {"arrived": True,
-                                                    "via": "walk"}}
-        if strategy == "dig":
-            for cell in plan["payload"]:
-                out = self.dig(cell)
-                if out.get("status") != "success":
-                    return out
-            return self._move_to_point(real, deadline)
-        # bridge: walk onto each placed block
-        if strategy == "bridge":
-            material = resource.best_stack_block(_CountsSnapshot(counts))
-            for cell in plan["payload"]:
-                placed = self._call("place", {"item": material, "pos": cell})
-                if placed.get("status") != "success":
-                    # placement refused (no support after all): just walk,
-                    # the walk plan may still get us there
-                    for wp in path_candidates(pos, real)[:2]:
-                        self._move_to_point(wp[-1], deadline)
-                    return {"status": "success",
-                            "result": {"arrived": True, "via": "walk-fallback"}}
-                self._move_to_point([cell[0], cell[1] + 1, cell[2]], deadline)
-            return {"status": "success", "result": {"arrived": True,
-                                                    "via": "bridge"}}
-        return _failed("no_route", f"unknown strategy {strategy}")
+            if last is not None and dist_h(pos, last) < STUCK_DIST:
+                stuck += 1
+            else:
+                stuck = 0
+                last = pos
+            if stuck >= STUCK_ROUNDS:
+                self._unstuck(pos, real)
+                stuck = 0
+                continue
+            # always face the final target: this is what keeps sum(dx) exact
+            self._look_at([real[0], real[1] + 1, real[2]])
+            ahead = self._ahead_cell(pos, self._eye_yaw())
+            jump = False
+            if ahead is not None and _block(self.api, ahead) not in AIR:
+                jump = True
+            self._control(forward=True, sprint=not jump, jump=jump,
+                          ms=STEP_MS, wait=True)
+        return _failed("move_timeout",
+                       f"stopped {dist_h(pos, real):.1f} blocks short")
 
-    def _heading_cell(self, pos, target, *, down=0):
-        # aim by coordinates first so the bridge sets the true yaw
-        self._look_at([target[0], target[1] + 1, target[2]])
-        rad = self._eye_yaw()
-        dx = int(round(-math.sin(rad)))
-        dz = int(round(-math.cos(rad)))
-        x, y, z = (int(v) for v in pos)
-        return [x + dx, y + down, z + dz], rad
+    def _stop_requested(self) -> bool:
+        """True when the operator typed stop in chat (test-only signal)."""
+        try:
+            ev = self.api.observe("events", None) or {}
+            for e in ev.get("events") or []:
+                text = str(e.get("text") or e.get("message") or "").lower()
+                if "stop" in text or "停" in text:
+                    return True
+        except Exception:  # noqa: BLE001
+            pass
+        return False
 
     def _change_level(self, target_y: int, target, timeout_s) -> dict:
         """Move to another Y: staircase down (dig) or jump/place up."""
@@ -713,8 +721,9 @@ class Controller:
             placed = self._call("place", {"item": material, "pos": ahead})
             if placed.get("status") == "success":
                 return None
-        # no support for a block here: side-step instead
-        self._control(left=True, ms=STEP_MS, wait=True)
+        # no support for a block here: side-step perpendicular to the target
+        # (left/right relative to the aim, so the net direction stays correct)
+        self._side_step(pos, target)
         return None
 
     # -- digging --------------------------------------------------------
