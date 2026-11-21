@@ -73,22 +73,21 @@ class ProgressWatchdogTest(unittest.TestCase):
         self.assertTrue(any(r.get("type") == "no_progress"
                             for r in e.records))
 
-    def test_walking_around_is_not_progress(self):
-        """Review #4: A->B->A must not reset the stall counter.
+    def test_walking_around_does_not_reset_after_a_stall_event(self):
+        """Review #4: with a task pending, position alone is not progress.
 
-        Only completing a step or gaining a milestone item counts; otherwise
-        pacing back and forth hides a bot that is achieving nothing.
+        One stall event fires (counter resets to 0), then walking to a new
+        block must not look like progress: the counter keeps counting.
         """
-        e = _engine()
+        e = _engine(next_step="stone")
         snap_a = _Snap((-15, 67, -1289))
-        for _ in range(Engine.PROGRESS_STALL_STEPS):
+        for _ in range(Engine.PROGRESS_STALL_STEPS + 1):
             e._check_progress(snap_a)
-        stalled_before = e._progress_steps
-        self.assertGreater(stalled_before, 0)
-        e._check_progress(_Snap((-14, 67, -1289)))   # moved, same bag/task
-        self.assertGreaterEqual(
-            e._progress_steps, stalled_before,
-            "walking without completing a step must not reset the counter")
+        self.assertGreaterEqual(e._stall_events, 1, "a stall event must fire")
+        e._check_progress(_Snap((-14, 67, -1289)))     # walked one block
+        self.assertEqual(e._progress_steps, 1,
+                         "walking must keep counting after the event reset")
+        self.assertEqual(e._stall_events, 1)
 
     def test_new_task_step_resets_the_counter(self):
         e = _engine()
@@ -106,13 +105,15 @@ class ProgressWatchdogTest(unittest.TestCase):
         e._check_progress(_Snap((-15, 67, -1289), {"cobblestone": 4}))
         self.assertEqual(e._progress_steps, 0)
 
-    def test_long_stall_asks_the_model(self):
+    def test_repeated_stalls_ask_the_model(self):
         e = _engine()
         snap = _Snap((-15, 67, -1289))
-        for _ in range(Engine.PROGRESS_HARD_STEPS + 1):
+        for _ in range(2 * (Engine.PROGRESS_STALL_STEPS + 1)):
             e._check_progress(snap)
         self.assertTrue(e._model_pending,
-                        "a long stall must escalate to the model")
+                        "a second stall event must escalate to the model")
+        self.assertTrue(any(r.get("type") == "no_progress_escalate"
+                            for r in e.records))
         self.assertTrue(any(r.get("type") == "no_progress_escalate"
                             for r in e.records))
 

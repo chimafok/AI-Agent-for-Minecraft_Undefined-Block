@@ -1508,12 +1508,13 @@ class Engine:
             self.board.cache["search_stage"] = None
         except Exception:  # noqa: BLE001
             pass
-        # --- hard break: ask the model what to do ---
-        if n >= self.PROGRESS_HARD_STEPS:
+        # --- hard break: after the second stall event ask the model ---
+        # (the per-tick counter resets on every event, so counting events is
+        # what actually means "still stuck after trying to recover")
+        if self._stall_events >= 2:
             self._model_pending = True
-            self._progress_steps = 0
             self.record({"type": "no_progress_escalate", "step": self.step,
-                         "why": "asked the model after a long stall"})
+                         "why": "asked the model after repeated stalls"})
 
     def _failure_key(self, kind: str, args: dict):
         """Blacklist key for one (action, args) pair."""
