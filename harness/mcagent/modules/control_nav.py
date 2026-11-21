@@ -544,7 +544,7 @@ class Controller:
     def _control(self, **kw):
         return self._call("control", kw)
 
-    YAW_DEAD_ZONE = 0.20      # ~11.5 degrees: keep the current heading
+    YAW_DEAD_ZONE = 0.45      # ~26 degrees: keep the current heading
 
     def _aim_args(self, target, *, level=False):
         """yaw/pitch (radians) toward the target, with a smoothing dead zone.
@@ -582,15 +582,20 @@ class Controller:
         z = float(target[2]) + 0.5
         return self._call("look", {"x": x, "y": y, "z": z})
 
-    def _walk(self, target, *, jump=False, sprint=True):
+    def _walk(self, target, *, jump=False, sprint=True, aim=None):
         """One control step toward the target: aim and move in one call.
+
+        ``aim`` may point further along the route than ``target``: aiming at a
+        point 1 block away made the heading whip every step (the "spinning
+        around" look); aiming at the final goal keeps it stable.
+        """
 
         Jump rules (verified on the server): the bot clears exactly ONE block.
         A two-block wall must be routed around (or bridged), never hopped at -
         that caused the "hopping at the hill foot" loop.  A jump also needs
         enough airtime, so it holds longer than a normal step.
         """
-        args = self._aim_args(target, level=not jump)
+        args = self._aim_args(aim or target, level=not jump)
         if not args:
             return {"status": "failed", "error": {"code": "no_position"}}
         if jump and not self._can_jump_here(target):
@@ -747,7 +752,8 @@ class Controller:
                 if not walker.standable(nxt) or walker.is_blocked(nxt):
                     replanned = True
                     break
-                res = self._exec_step(nxt)
+                res = self._exec_step(nxt, aim=[real[0], real[1] + 1,
+                                                real[2]])
                 if res == "stopped":
                     return _failed("stopped", "operator stop")
                 if res != "ok":
@@ -1012,7 +1018,7 @@ class Controller:
                 return True
         return False
 
-    def _exec_step(self, cell) -> str:
+    def _exec_step(self, cell, aim=None) -> str:
         """Walk exactly onto ``cell``: flat / one-block hop / drop.
 
         Returns "ok", "failed" or "stopped".  ``stopped`` must never become a
@@ -1034,7 +1040,7 @@ class Controller:
             if _name(self.api, [cell[0], cell[1], cell[2]]) not in AIR:
                 return "failed"                 # cell itself blocked
             jump = dy == 1
-            self._walk([cell[0], cell[1] + 1, cell[2]], jump=jump)
+            self._walk([cell[0], cell[1] + 1, cell[2]], jump=jump, aim=aim)
         if self._stop_requested():
             return "stopped"
         here = self._pos()
