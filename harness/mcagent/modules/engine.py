@@ -64,6 +64,10 @@ class Engine:
                                       "smelt", "use_item", "equip", "drop",
                                       "window/act", "attack", "interact"}
         self._inv_dirty = True
+        # Latest real status, refreshed right after every action.  The snapshot
+        # is from the start of the tick, so between actions it is stale; the
+        # swim/floating/combat checks read this instead.
+        self._live_status = None
         self._bunker_failures = 0
         self._bunker_disabled_until = 0.0
         if planner is not None:
@@ -194,7 +198,7 @@ class Engine:
 
         # In water the walk controller only bobs in place; swim to the shore
         # before doing anything else.
-        swim_status = world.get("status") or {}
+        swim_status = self._live_status or world.get("status") or {}
         oxygen = swim_status.get("oxygen")
         in_water = (swim_status.get("in_water") or swim_status.get("swimming")
                     or (isinstance(oxygen, (int, float)) and oxygen < 300))
@@ -686,6 +690,16 @@ class Engine:
                        失败原因=reason)
         finally:
             timer.cancel()
+            try:
+                live = self.api.observe("status", None)
+                if isinstance(live, dict):
+                    self._live_status = live
+                    if self.world is not None:
+                        cell = (args or {}).get("pos")
+                        if isinstance(cell, list) and len(cell) == 3:
+                            pass
+            except (MinecraftError, TransportError, ValueError):
+                pass
             if action in self._inv_changing_actions:
                 self._inv_dirty = True
             if self.world is not None:
