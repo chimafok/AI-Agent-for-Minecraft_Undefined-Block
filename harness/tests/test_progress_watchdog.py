@@ -22,10 +22,16 @@ class _Snap:
         }
 
 
-def _engine():
+class _Task:
+    def __init__(self, nxt):
+        self.needs = {"next": nxt}
+
+
+def _engine(next_step="stone"):
     """Engine without touching the network: only what the watchdog needs."""
     e = Engine.__new__(Engine)
     e.step = 0
+    e._task = _Task(next_step)
     e.records = []
     e.record = lambda row: e.records.append(row)
     e._progress_sig = None
@@ -67,16 +73,31 @@ class ProgressWatchdogTest(unittest.TestCase):
         self.assertTrue(any(r.get("type") == "no_progress"
                             for r in e.records))
 
-    def test_moving_resets_the_counter(self):
+    def test_walking_around_is_not_progress(self):
+        """Review #4: A->B->A must not reset the stall counter.
+
+        Only completing a step or gaining a milestone item counts; otherwise
+        pacing back and forth hides a bot that is achieving nothing.
+        """
+        e = _engine()
+        snap_a = _Snap((-15, 67, -1289))
+        for _ in range(Engine.PROGRESS_STALL_STEPS - 1):
+            e._check_progress(snap_a)
+        e._check_progress(_Snap((-14, 67, -1289)))   # moved, same bag/task
+        self.assertEqual(e._progress_steps,
+                         Engine.PROGRESS_STALL_STEPS,
+                         "walking without completing a step must not reset")
+
+    def test_new_task_step_resets_the_counter(self):
         e = _engine()
         for _ in range(Engine.PROGRESS_STALL_STEPS - 1):
             e._check_progress(_Snap((-15, 67, -1289)))
-        e._check_progress(_Snap((-14, 67, -1289)))   # moved one block
+        e._task = _Task("iron_ore")          # the route advanced
+        e._check_progress(_Snap((-15, 67, -1289)))
         self.assertEqual(e._progress_steps, 0)
-        self.assertEqual(e._force_wander_until, 0.0)
 
-    def test_bag_change_counts_as_progress(self):
-        """Picking items up is progress even if the position did not move."""
+    def test_milestone_item_counts_as_progress(self):
+        """Picking up cobblestone is progress even if the position is unchanged."""
         e = _engine()
         for _ in range(Engine.PROGRESS_STALL_STEPS - 1):
             e._check_progress(_Snap((-15, 67, -1289), {"cobblestone": 3}))

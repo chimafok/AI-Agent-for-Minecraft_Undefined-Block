@@ -195,6 +195,18 @@ class Engine:
                               force_inventory=self._inv_dirty)
         self._maybe_reset_for_move(snap)
         self._check_progress(snap)
+        # REVIEW #1: Engine is the single arbiter.  Immediate danger and
+        # combat outrank every task-level decision (model, existing route,
+        # new route, candidates).  Without this a route with a next step every
+        # tick starves the safety path and the bot never reacts to a mob.
+        try:
+            _urgent_threat = safety.evaluate(snap)
+        except (MinecraftError, TransportError, ValueError):
+            _urgent_threat = None
+        if _urgent_threat is not None:
+            self._engage_threat(snap, _urgent_threat)
+            return None
+
         try:
             self.env.update((snap.data or {}).get("status") or {})
             # One shared context: every module holds the same api object, so
@@ -774,6 +786,37 @@ class Engine:
         if not nxt:
             return False
         return any(step in nxt for step in self._UNDERGROUND_STEPS)
+
+    def _engage_threat(self, snap, threat) -> None:
+        """Cancel whatever is running and deal with the hostile.
+
+        Review #1: a preempt must not just *request* the lock - it must tell
+        the server to stop the current action, then take over with combat.
+        """
+        try:
+            self.api.act("stop")
+        except (MinecraftError, TransportError, ValueError):
+            pass
+        try:
+            self.lock.release("action")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            counts = ((snap.data or {}).get("inventory") or {}).get("counts") or {}
+            enemy = threat.mob or {}
+            dist = enemy.get("dist")
+            low_hp = int((snap.data.get("status") or {}).get("health") or 20) <= 8
+            if low_hp or (isinstance(dist, (int, float)) and dist < 4
+                          and enemy.get("name") in ("creeper", "zombie",
+                                                    "husk", "spider")):
+                step = combat.flee(self.api, snap, threat)
+            else:
+                step = combat.fight(self.api, snap, threat,
+                                    shield=combat.has_shield(counts))
+            if step:
+                self._run_locked("combat", step)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _wander(self, snap, task=None):
         """Nothing to do nearby: head out and load new terrain.
@@ -1368,6 +1411,31 @@ class Engine:
     PROGRESS_STALL_STEPS = 12      # ticks of zero change before acting
     PROGRESS_HARD_STEPS = 24       # ticks of zero change before forcing a model call
 
+    # Items whose count is a real subtask milestone (review #4: bag TOTAL is a
+    # bad signal - smelting in place keeps the total flat while progressing,
+    # and walking A->B->A makes the position look busy without progress).
+    _MILESTONE_ITEMS = (
+        "oak_log", "birch_log", "spruce_log", "jungle_log", "acacia_log",
+        "dark_oak_log", "mangrove_log", "cherry_log", "pale_oak_log",
+        "stone", "cobblestone", "raw_iron", "iron_ingot", "coal", "charcoal",
+        "diamond", "diamond_ore", "iron_ore", "gold_ore", "redstone",
+        "stick", "oak_planks", "crafting_table", "furnace", "torch",
+        "wooden_pickaxe", "stone_pickaxe", "iron_pickaxe",
+        "wooden_sword", "stone_sword", "iron_sword",
+    )
+
+    def _progress_signature(self, snap):
+        """What actually means progress: the route step + milestone items."""
+        try:
+            task = self._task
+            nxt = str((getattr(task, "needs", None) or {}).get("next") or "")
+            counts = ((snap.data or {}).get("inventory") or {}).get("counts") or {}
+            marks = tuple(int(counts.get(n, 0) or 0)
+                          for n in self._MILESTONE_ITEMS)
+            return (nxt, marks)
+        except (TypeError, ValueError):
+            return None
+
     def _check_progress(self, snap) -> None:
         """Break "successful but nothing changes" loops.
 
@@ -1376,19 +1444,7 @@ class Engine:
         the model is never consulted.  Watching the world signature (position
         and total item count) is the only reliable signal.
         """
-        try:
-            status = (snap.data or {}).get("status") or {}
-            inv = (snap.data or {}).get("inventory") or {}
-            pos = status.get("pos")
-            counts = inv.get("counts") or {}
-            bag_total = sum(int(v or 0) for v in counts.values())
-            if isinstance(pos, list) and len(pos) == 3:
-                sig = (round(float(pos[0]), 1), round(float(pos[1]), 1),
-                       round(float(pos[2]), 1), bag_total)
-            else:
-                sig = None
-        except (TypeError, ValueError):
-            return
+        sig = self._progress_signature(snap)
         if sig is None:
             return
         if sig != self._progress_sig:
@@ -1403,7 +1459,8 @@ class Engine:
         self._stall_events += 1
         self.record({"type": "no_progress", "step": self.step,
                      "stalled_steps": n, "event": self._stall_events,
-                     "pos": status.get("pos")})
+                     "pos": (getattr(self, "_snap", None) and
+                             (self._snap.data.get("status") or {}).get("pos"))})
         self.route = None
         self._task = None
         # Clear the blacklists: the point is NOT to retry the same thing, it is
