@@ -599,6 +599,8 @@ class Controller:
             return False            # too high to jump
         if _name(self.api, [tx, dest_y, tz]) not in AIR:
             return False            # destination blocked
+        if _name(self.api, [tx, dest_y + 1, tz]) not in AIR:
+            return False            # no headroom at the landing cell
         return True
 
     def _eye_yaw(self) -> float:

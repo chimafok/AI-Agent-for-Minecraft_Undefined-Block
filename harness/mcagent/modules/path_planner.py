@@ -98,10 +98,8 @@ class Walker:
                     if not self.standable(ncell):
                         continue
                     if dy == 1:
-                        # A one-block hop is legal when the take-off has head
-                        # room.  Demanding two air cells above both cells
-                        # rejected most normal hills (leaves/grass overhead)
-                        # and that is why A* kept falling back to tunnelling.
+                        # one-block hop: headroom above the take-off cell and
+                        # above the landing cell (same rule as _can_jump_here)
                         if self.name((x, y + 1, z)) not in AIR:
                             continue
                         if self.name((nx, y + dy + 1, nz)) not in AIR:
