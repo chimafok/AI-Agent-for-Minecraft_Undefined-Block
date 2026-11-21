@@ -544,9 +544,27 @@ class Controller:
             material = resource.best_stack_block(_CountsSnapshot(counts))
             if material:
                 for cell in plan["payload"][:8]:
-                    if resource.has_placement_support(
+                    here = self._pos()
+                    if here is None:
+                        break
+                    if dist_h(here, cell) < 1.2:
+                        # already at the cell: step onto the placed block
+                        self._look_at([cell[0], cell[1] + 1, cell[2]])
+                        self._control(forward=True, jump=True, ms=STEP_MS,
+                                      wait=True)
+                        continue
+                    if not resource.has_placement_support(
                             lambda c: _block(self.api, c), cell):
-                        self._call("place", {"item": material, "pos": cell})
+                        continue
+                    placed = self._call("place", {"item": material,
+                                                  "pos": cell})
+                    if placed.get("status") != "success":
+                        continue
+                    # walk onto the block we just placed (the missing step:
+                    # placing without stepping left the bot standing still)
+                    self._look_at([cell[0], cell[1] + 1, cell[2]])
+                    self._control(forward=True, jump=True, ms=STEP_MS,
+                                  wait=True)
         pos = self._pos() or pos
         if timeout_s is None:
             timeout_s = 2.0 + dist_h(pos, real) * 0.4
@@ -705,6 +723,9 @@ class Controller:
                 lambda c: _block(self.api, c), ahead):
             placed = self._call("place", {"item": material, "pos": ahead})
             if placed.get("status") == "success":
+                # step onto the fresh block instead of standing next to it
+                self._look_at([ahead[0], ahead[1] + 1, ahead[2]])
+                self._control(forward=True, jump=True, ms=STEP_MS, wait=True)
                 return None
         # no support for a block here: side-step perpendicular to the target
         # (left/right relative to the aim, so the net direction stays correct)
