@@ -74,6 +74,13 @@ class FakeRunner:
         self.clock = clock or time.monotonic
 
     def _call(self, name, args):
+        if name == "dig":
+            # the server dig removes the block (control "hit" cannot)
+            cell = tuple((args or {}).get("pos") or ())
+            self.api.blocks[cell] = "air"
+            self.api.calls.append(("dig", dict(args or {})))
+            return {"status": "success", "result": {"dug": "block"},
+                    "error": None}
         try:
             res = self.api.act(name, args)
         except Exception as exc:  # noqa: BLE001
@@ -171,8 +178,8 @@ class DigTest(unittest.TestCase):
         out = cn.Controller(runner).dig([1, 64, 0], max_s=10)
         self.assertEqual(out.get("status"), "success", out)
         self.assertEqual(api.blocks[(1, 64, 0)], "air")
-        self.assertTrue(any(c[0] == "control" and c[1].get("hit")
-                            for c in api.calls), "must hold the hit key")
+        self.assertTrue(any(c[0] == "dig" for c in api.calls),
+                        "block breaking must go through the server dig")
 
     def test_no_drop_block_is_refused(self):
         # no pickaxe -> stone would drop nothing -> refuse

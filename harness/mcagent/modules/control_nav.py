@@ -400,6 +400,26 @@ class Controller:
     def _control(self, **kw):
         return self._call("control", kw)
 
+    def _look_at(self, target, *, centre=True):
+        """Aim at a world point with /look (the bridge converts to yaw/pitch).
+
+        The control action's yaw/pitch are RADIANS in mineflayer convention;
+        passing degrees aimed the bot at the wrong place entirely (hit missed
+        the block), so aiming always goes through /look with coordinates.
+        """
+        x = float(target[0]) + (0.5 if centre else 0.0)
+        y = float(target[1]) + (0.5 if centre else 0.0)
+        z = float(target[2]) + (0.5 if centre else 0.0)
+        return self._call("look", {"x": x, "y": y, "z": z})
+
+    def _eye_yaw(self) -> float:
+        """Current yaw in radians (mineflayer), 0 when unknown."""
+        yaw = self._status().get("yaw")
+        try:
+            return float(yaw)
+        except (TypeError, ValueError):
+            return 0.0
+
     def _counts(self) -> dict:
         try:
             inv = self.api.observe("inventory", None) or {}
@@ -471,12 +491,13 @@ class Controller:
         return _failed("no_route", f"unknown strategy {strategy}")
 
     def _heading_cell(self, pos, target, *, down=0):
-        yaw = yaw_to(pos, target)
-        rad = math.radians(yaw)
+        # aim by coordinates first so the bridge sets the true yaw
+        self._look_at([target[0], target[1] + 1, target[2]])
+        rad = self._eye_yaw()
         dx = int(round(-math.sin(rad)))
-        dz = int(round(math.cos(rad)))
+        dz = int(round(-math.cos(rad)))
         x, y, z = (int(v) for v in pos)
-        return [x + dx, y + down, z + dz], yaw
+        return [x + dx, y + down, z + dz], rad
 
     def _change_level(self, target_y: int, target, timeout_s) -> dict:
         """Move to another Y: staircase down (dig) or jump/place up."""
@@ -543,19 +564,21 @@ class Controller:
             if stuck >= STUCK_ROUNDS:
                 self._unstuck(pos, target)
                 stuck = 0
-            yaw = yaw_to(pos, target)
-            ahead = self._ahead_cell(pos, yaw)
+            # aim by coordinates, then walk straight ahead
+            self._look_at([target[0], target[1] + 1, target[2]])
+            ahead = self._ahead_cell(pos, self._eye_yaw())
             jump = False
             if ahead is not None and _block(self.api, ahead) not in AIR:
                 jump = True
             self._control(forward=True, sprint=not jump, jump=jump,
-                          yaw=yaw, ms=STEP_MS, wait=True)
+                          ms=STEP_MS, wait=True)
         return _failed("move_timeout", "did not arrive in time")
 
-    def _ahead_cell(self, pos, yaw, *, steps=1):
-        rad = math.radians(yaw)
+    def _ahead_cell(self, pos, yaw=None, *, steps=1):
+        """Cell in front of the bot (yaw in radians, 0 = -Z in mineflayer)."""
+        rad = float(yaw) if yaw is not None else self._eye_yaw()
         dx = -math.sin(rad)
-        dz = math.cos(rad)
+        dz = -math.cos(rad)
         return [int(round(pos[0] + dx * steps)),
                 int(round(pos[1])),
                 int(round(pos[2] + dz * steps))]
@@ -599,14 +622,18 @@ class Controller:
             out = self.move_to(pos, timeout_s=min(8.0, max_s))
             if out.get("status") != "success":
                 return _failed("too_far", f"cannot reach {pos}")
+        # Verified on the live server: control {"hit": true} swings/attacks but
+        # never breaks a block.  Breaking needs the server dig action, so the
+        # control layer owns movement only; this keeps the reach/timeout/drop
+        # rules and asks the server to dig.
+        self._look_at(pos)
         while self.r.clock() < deadline:
-            here = self._pos()
-            if here is None:
-                return _failed("no_position", "status has no position")
-            yaw = yaw_to_centre(here, pos)
-            pitch = pitch_to(here, pos)
-            self._control(hit=True, yaw=yaw, pitch=pitch,
-                          hit_interval_ms=200, ms=HIT_MS, wait=True)
+            out = self._call("dig", {"pos": list(pos), "collect": True})
+            if out.get("status") == "success":
+                if _block(self.api, pos) in AIR:
+                    self._pickup(pos)
+                    return {"status": "success",
+                            "result": {"dug": name, "pos": pos}}
             if self.r.clock() + 1.0 < deadline:
                 self.r.sleep(1.0)
             if _block(self.api, pos) in AIR:
