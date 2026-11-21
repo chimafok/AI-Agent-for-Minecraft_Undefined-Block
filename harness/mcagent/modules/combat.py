@@ -88,7 +88,13 @@ def fight(api, snapshot, threat, *, shield: bool = False):
 
 
 def flee(api, snapshot, threat):
-    """Run straight away from the threat, then bunker when far enough."""
+    """Run away from the threat, then bunker when far enough.
+
+    Sprint forward facing AWAY from the mob instead of walking backwards: back
+    movement is half speed and the old 900ms step meant the bot could not
+    change direction for almost a second (a creeper fuse is 1.5s).  A 400ms
+    step lets the next tick re-aim, which is what "dodge and turn" needs.
+    """
     status = snapshot.data.get("status") or {}
     home = status.get("pos")
     mob = threat.mob or {}
@@ -96,11 +102,13 @@ def flee(api, snapshot, threat):
     if isinstance(dist, (int, float)) and dist >= FLEE_SAFE_RADIUS:
         return bunker(api, snapshot)
     if not isinstance(home, list) or not isinstance(mob.get("pos"), list):
-        return ("control", {"back": True, "sprint": True, "ms": 800,
+        return ("control", {"back": True, "sprint": True, "ms": 400,
                             "wait": True})
-    yaw = _yaw_from(home, mob.get("pos"))      # face the mob, run backwards
-    return ("control", {"back": True, "sprint": True, "yaw": yaw,
-                        "ms": 900, "wait": True})
+    mob_pos = mob.get("pos")
+    away = [home[0] - mob_pos[0], home[1], home[2] - mob_pos[2]]
+    yaw = _yaw_to(home, away)      # face away from the mob and sprint
+    return ("control", {"forward": True, "sprint": True, "yaw": yaw,
+                        "ms": 400, "wait": True})
 
 
 def bunker(api, snapshot):
