@@ -275,7 +275,7 @@ class Strategy:
         name = held.get("name")
         diamond_goal = goal in DIAMOND_GOALS
         diamond_tools = [item for item in (*picks, offhand) if item.get("name") in PICKS[2:]]
-        if worn_pick(held):
+        if worn_pick(held) and (name != "wooden_pickaxe" or self.preferred_mining_tier(inventory, bag, 1) == 1):
             same = [item for item in (*picks, offhand) if item.get("name") == name]
             if same and not worn_pick(same[0]) and not offhand:
                 # 挖掘速度相同时，API 优先使用背包里排在前面的镐。
@@ -310,12 +310,19 @@ class Strategy:
         # 副手里已有同级或更高级的镐，或者正在使用盾牌等物品时，保留当前配置。
         if offhand and stored not in lower and stored not in PICK_SWAP_MATERIALS:
             return action
-        # 取回高级镐后，当前方块仍没有合格的低级镐可采，就直接挖。
-        if not any(bag[pick] or pick == stored for pick in lower[tier - 1:]):
+        # 只有非木镐能接手当前方块时，才把最高级的镐收进副手。
+        if not any(bag[pick] or pick == stored for pick in lower[max(1, tier - 1):]):
             return action
         reserve = Action("equip", {"item": highest, "slot": "off-hand"},
                          f"将最高级的镐 {highest} 留在副手", "offhand", highest)
         return action if self.probe.deferred(reserve.name, action_key(reserve)) else reserve
+
+    @staticmethod
+    def preferred_mining_tier(inventory, bag, tier):
+        offhand = (inventory.get("offhand") or {}).get("name")
+        if tier == 1 and (offhand in PICKS[1:] or any(bag[pick] for pick in PICKS[1:])):
+            return 2
+        return tier
 
     @staticmethod
     def restore_mining_pick(inventory, bag, tier):
@@ -847,6 +854,7 @@ class Strategy:
 
     async def gather(self, snap, inventory, bag, item, *, pick_up=True, local_only=False):
         types, tier = GATHER[item]
+        tier = self.preferred_mining_tier(inventory, bag, tier)
         home = cell(snap.pos)
         stone_stairs = item == "@stone" and self.enclosed_mining and self.probe.cube_batch
         finishing_stair = stone_stairs and self.stone_step and self.stone_step[0] == home
@@ -909,6 +917,7 @@ class Strategy:
                     await self.safe_ore_face(snap, point)):
                 continue
             collected, required_tier = (item, tier) if name in types else MINE_ORES[name]
+            required_tier = self.preferred_mining_tier(inventory, bag, required_tier)
             if (self.controlled_collection and (collected in MINERAL_DROPS or item == "@planks")
                     and math.dist(snap.pos, point) > 4):
                 continue
@@ -1188,11 +1197,13 @@ class Strategy:
                     if above.get("name") in {"sand", "gravel", "red_sand"}:
                         break
                     pick = (inventory.get("held") or {}).get("name")
-                    if pick not in PICKS:
-                        selected = next((n for n in PICKS if bag[n]), None)
+                    tier = self.preferred_mining_tier(inventory, bag, 1)
+                    eligible = PICKS[tier - 1:]
+                    if pick not in eligible:
+                        selected = next((n for n in eligible if bag[n]), None)
                         if selected:
                             return Action("equip", {"item": selected, "slot": "hand"}, "装备开巷用镐", "held", selected)
-                        return self.restore_mining_pick(inventory, bag, 1)
+                        return self.restore_mining_pick(inventory, bag, tier)
                     return Action("dig", {"pos": list(point), "collect": True}, "开凿短支巷",
                                   "dig", block=name, evidence=point)
             if (await self.probe.floor_check(snap, here)).safe and not self.probe.deferred("move_to", here):
@@ -1354,6 +1365,7 @@ class Strategy:
         if blocks[-1]["name"] in {"sand", "red_sand", "gravel"}:
             return None
         drop, tier = MINE_ORES.get(block, ("", 1 if block in STAIR_ROCK else 0))
+        tier = self.preferred_mining_tier(inventory, bag, tier)
         if collect_stone and block in STONE:
             drop = "@stone"
         if drop and not await self.safe_ore_face(snap, point):
