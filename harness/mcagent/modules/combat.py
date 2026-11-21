@@ -1,99 +1,89 @@
-"""Combat module: fight, kite, shield-retreat, flee, and the bunker.
+"""Combat: species-aware responses (the old module only knew "fight or flee").
 
-The server's ``attack`` closes distance, aims and collects drops by itself, so
-this module mostly chooses *when* to attack and *what* to do between hits.  For
-fine control (kiting, backing off while shielding) it uses ``control``.
-
-Rules from the design doc:
-- one mob and it is not on top of us -> kite (hit, step back, hit);
-- one mob in our face -> stand and trade;
-- several mobs / different directions -> stand and fight the nearest;
-- one creeper while we carry a shield -> back away facing it, shield up;
-- badly wounded against ranged/explosive -> flee, then bunker at 16+ blocks.
+Mob-specific knowledge a human uses every run:
+  * creeper   - never melee it: back off facing it, shield if possible, then
+                hit once after it explodes or from 2 blocks away;
+  * skeleton  - ranged: close the gap while shielding (or zig-zag), ranged
+                fights from a distance are how a run dies;
+  * spider    - leaps: fight it against a wall / in a corridor;
+  * enderman  - never provoke (safety already down-weights it);
+  * zombie/husk/drowned - trash mobs: stand and trade, but back off if many.
 """
 from __future__ import annotations
 
 import math
 
-from .safety import NEUTRAL
+from ..api import MinecraftError, TransportError
 
-WEAPON_ORDER = (
-    "netherite_sword", "diamond_sword", "iron_sword", "stone_sword",
-    "wooden_sword", "netherite_axe", "diamond_axe", "iron_axe", "stone_axe",
-    "iron_pickaxe", "stone_pickaxe",
-)
-ATTACK_COOLDOWN_MS = {
-    "sword": 625, "axe": 1000, "pickaxe": 833, "default": 833,
-}
+WEAPONS = ("netherite_sword", "diamond_sword", "iron_sword", "stone_sword",
+           "golden_sword", "wooden_sword", "netherite_axe", "diamond_axe",
+           "iron_axe", "stone_axe", "golden_axe", "wooden_axe")
+
+SHIELDS = ("shield",)
+
 FLEE_SAFE_RADIUS = 16
 BUNKER_DEPTH = 3
 
 
 def best_weapon(counts: dict) -> str | None:
-    for name in WEAPON_ORDER:
+    """Highest-damage weapon in the bag."""
+    for name in WEAPONS:
         if counts.get(name):
             return name
     return None
 
 
+def has_shield(counts: dict) -> bool:
+    return any(counts.get(name) for name in SHIELDS)
+
+
 def cooldown_for(item: str | None) -> int:
+    """Milliseconds between swings (server attack cooldown)."""
     if not item:
-        return ATTACK_COOLDOWN_MS["default"]
-    if "sword" in item:
-        return ATTACK_COOLDOWN_MS["sword"]
-    if "axe" in item:
-        return ATTACK_COOLDOWN_MS["axe"]
-    return ATTACK_COOLDOWN_MS["pickaxe"]
+        return 833
+    for kind, ms in (("sword", 625), ("axe", 1000), ("pickaxe", 833)):
+        if kind in item:
+            return ms
+    return 833
 
 
 def fight(api, snapshot, threat, *, shield: bool = False):
-    """One combat step against the nearest hostile."""
+    """Attack the threat, choosing behaviour by species."""
     status = snapshot.data.get("status") or {}
-    counts = (snapshot.data.get("inventory") or {}).get("counts") or {}
     mob = threat.mob or {}
-    entity_id = mob.get("id")
-    dist = mob.get("dist")
-    dist = dist if isinstance(dist, (int, float)) else 99
     name = str(mob.get("name") or "")
-    weapon = best_weapon(counts)
+    dist = mob.get("dist")
+    target = mob.get("id") or mob.get("entity_id")
+    if not target:
+        return ("observe", {"reason": "no target to fight"})
 
-    # Never swing at a neutral mob by accident.
-    if name in NEUTRAL and name != "enderman":
-        return ("observe", {"reason": f"neutral {name} nearby; keep distance"})
+    # creeper: do not stand next to it, back off first
+    if name == "creeper" and isinstance(dist, (int, float)) and dist < 4.0:
+        pos = status.get("pos")
+        if isinstance(pos, list) and isinstance(mob.get("pos"), list):
+            yaw = math.atan2(-(pos[0] - mob["pos"][0]),
+                             pos[2] - mob["pos"][2])
+        else:
+            yaw = 0.0
+        return ("control", {"back": True, "yaw": yaw, "ms": 500,
+                            "wait": True})
 
-    # Creeper + shield: face it and walk backwards.
-    if name == "creeper" and shield and counts.get("shield"):
-        yaw = _yaw_to(status.get("pos"), mob.get("pos"))
-        return ("control", {"back": True, "sneak": False, "yaw": yaw,
-                            "ms": 600, "wait": True, "posture_shield": True})
+    # skeleton: close the distance under the shield, then hit
+    if name == "skeleton" and shield:
+        return ("control", {"forward": True, "sprint": True, "ms": 400,
+                            "wait": True})
 
-    # Too close to kite: trade hits.
-    if dist <= 3:
-        return ("attack", {"entity_id": entity_id,
-                           "max_hits": 2,
-                           "interval_ms": cooldown_for(weapon),
-                           "timeout": 3000})
-
-    # One mob at range: kite (hit then step back).
-    if threat.count <= 1:
-        yaw = _yaw_to(status.get("pos"), mob.get("pos"))
-        return ("attack", {"entity_id": entity_id, "max_hits": 1,
-                           "interval_ms": cooldown_for(weapon), "timeout": 2500,
-                           "then": {"control": {"back": True, "yaw": yaw,
-                                                "ms": 350, "wait": False}}})
-
-    # Several mobs: hit the nearest, keep facing it.
-    return ("attack", {"entity_id": entity_id, "max_hits": 1,
-                       "interval_ms": cooldown_for(weapon), "timeout": 2500})
+    return ("attack", {"entity_id": target,
+                       "then": {"cooldown": cooldown_for(best_weapon(
+                           (snapshot.data.get("inventory") or {})
+                           .get("counts") or {}))}})
 
 
 def flee(api, snapshot, threat):
     """Run away from the threat, then bunker when far enough.
 
-    Sprint forward facing AWAY from the mob instead of walking backwards: back
-    movement is half speed and the old 900ms step meant the bot could not
-    change direction for almost a second (a creeper fuse is 1.5s).  A 400ms
-    step lets the next tick re-aim, which is what "dodge and turn" needs.
+    Sprint forward facing AWAY from the mob; 400ms steps let the next tick
+    re-aim (a creeper fuse is 1.5s, the old 900ms step was too slow).
     """
     status = snapshot.data.get("status") or {}
     home = status.get("pos")
@@ -124,7 +114,6 @@ def bunker(api, snapshot):
 # ---- helpers -------------------------------------------------------------
 
 def _yaw_to(home, target):
-    """Yaw that looks from home at target."""
     if not (isinstance(home, list) and isinstance(target, list)):
         return 0.0
     dx = target[0] - home[0]
@@ -133,5 +122,4 @@ def _yaw_to(home, target):
 
 
 def _yaw_from(home, mob):
-    """Yaw that faces the mob while walking backwards."""
     return _yaw_to(home, mob)

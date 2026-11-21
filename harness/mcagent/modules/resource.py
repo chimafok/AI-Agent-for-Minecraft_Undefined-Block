@@ -108,6 +108,12 @@ def supply_candidates(snapshot) -> list[Candidate]:
         if isinstance(food, (int, float)) and food <= 8:
             out.append(Candidate("wait", {"ms": 500},
                                  90.0, "hungry but no food in bag", "supply"))
+    # Hunger: eat before anything else.  The old module only waited (which
+    # never helps); eating is a real action now.
+    food = (snapshot.data.get("status") or {}).get("food")
+    if isinstance(food, (int, float)) and food <= 14:
+        if any(int(counts.get(name, 0) or 0) > 0 for name in FOODS):
+            out.append(Candidate("eat", {}, 88.0, "hungry: eat food", "supply"))
     if not counts.get("stone_sword") and not counts.get("iron_sword"):
         if counts.get("cobblestone", 0) >= 2 and counts.get("stick", 0) >= 1:
             out.append(Candidate("craft", {"item": "stone_sword", "count": 1},
@@ -259,6 +265,11 @@ def tool_candidates(snapshot) -> list[Candidate]:
 # world, and "underground" when they are found by digging.  Surface targets may
 # use the cheap wide find_blocks; underground targets rely on get_block scans
 # plus our own tunnel.
+FOODS = ("cooked_beef", "cooked_porkchop", "cooked_chicken",
+         "cooked_mutton", "cooked_salmon", "cooked_cod", "bread",
+         "baked_potato", "apple", "golden_apple", "carrot", "potato",
+         "beef", "porkchop", "chicken", "mutton", "salmon", "cod",
+         "melon_slice", "sweet_berries")
 SURFACE_TARGETS = {"log", "coal", "crafting_table", "stick", "furnace",
                    "wooden_pickaxe", "stone_pickaxe", "grass", "flower",
                    "sand"}

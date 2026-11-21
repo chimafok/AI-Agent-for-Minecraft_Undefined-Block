@@ -179,6 +179,7 @@ class ActionRunner:
             "craft": self._check_craft,
             "craft_manual": self._check_craft_manual,
             "smelt": self._check_smelt,
+            "eat": self._check_eat,
             "attack": self._check_attack,
             "interact": self._check_interact,
             "equip": self._check_item,
@@ -559,6 +560,8 @@ class ActionRunner:
             return self._post_check(action, args, self._smelt(args))
         if action == "descend":
             return self._descend(args)
+        if action == "eat":
+            return self._post_check(action, args, self._eat(args or {}))
         if action == "tunnel":
             # Generic digger: shape comes from args (straight/stair/fishbone);
             # the old fixed 1x2 corridor is just one of its strategies.
@@ -587,6 +590,26 @@ class ActionRunner:
         self.last_result = outcome.get("result")
         self.last_error = outcome.get("error")
         return outcome
+
+    def _eat(self, args: dict) -> dict:
+        """Eat a food item: equip it and use it.
+
+        ``use_item`` is the server primitive (right-click with the item in
+        hand); the engine's success signal is the hunger bar going up, which
+        the next status tick reports.
+        """
+        item = str(args.get("item") or "")
+        counts = self._live_counts()
+        if item and int(counts.get(item, 0) or 0) <= 0:
+            return _failed("missing_ingredients", f"no {item} to eat")
+        foods = [name for name in self._FOODS
+                 if int(counts.get(name, 0) or 0) > 0]
+        if not item:
+            if not foods:
+                return _failed("no_food", "no food in the bag")
+            item = foods[0]
+        self._call("equip", {"item": item})
+        return self._call("use_item", {"item": item})
 
     # ---- composite: tunnel ------------------------------------------------
 
@@ -809,6 +832,12 @@ class ActionRunner:
 
     # ---- composite: smelt -------------------------------------------------
 
+    # Food items, best first: eat cooked before raw.
+    _FOODS = ("cooked_beef", "cooked_porkchop", "cooked_chicken",
+              "cooked_mutton", "cooked_salmon", "cooked_cod", "bread",
+              "baked_potato", "apple", "golden_apple", "carrot", "potato",
+              "beef", "porkchop", "chicken", "mutton", "salmon", "cod",
+              "melon_slice", "sweet_berries")
     _FUELS = ("coal", "charcoal", "oak_planks", "birch_planks",
               "spruce_planks", "jungle_planks", "acacia_planks",
               "dark_oak_planks", "oak_log", "birch_log", "spruce_log",
