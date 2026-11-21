@@ -589,12 +589,18 @@ class Controller:
                        f"stopped {dist_h(pos, real):.1f} blocks short")
 
     def _stop_requested(self) -> bool:
-        """True when the operator typed stop in chat (test-only signal)."""
+        """True when the OPERATOR typed stop (exact chat line only).
+
+        Matching a bare substring fired on any chat line containing "stop"
+        (other players, system messages), aborting a healthy run.  Only the
+        operator's own chat message counts: "<alysac> stop" or "stop".
+        """
         try:
             ev = self.api.observe("events", None) or {}
             for e in ev.get("events") or []:
-                text = str(e.get("text") or e.get("message") or "").lower()
-                if "stop" in text or "停" in text:
+                text = str(e.get("text") or e.get("message") or "").strip()
+                low = text.lower()
+                if low in ("stop", "停", "<alysac> stop", "alysac: stop"):
                     return True
         except Exception:  # noqa: BLE001
             pass
