@@ -1093,7 +1093,7 @@ class Controller:
         blacklist entry: the operator's stop has the highest priority.
         """
         hops = 0
-        for _ in range(10):
+        for _ in range(6):
             if self._stop_requested():
                 return "stopped"
             here = self._pos()
@@ -1155,7 +1155,7 @@ class Controller:
         side_x = -math.cos(yaw)
         side_z = math.sin(yaw)
         hx, hy, hz = (int(round(v)) for v in here)
-        for dist in (1, 2, 3, 4, 5):
+        for dist in (1, 2, 3):
             for sign in (1, -1):
                 nx = hx + int(round(side_x * dist * sign))
                 nz = hz + int(round(side_z * dist * sign))

@@ -92,7 +92,7 @@ def plan_greedy(walker, start, target, *, max_steps=400):
     return None
 
 
-def plan_hybrid(walker, start, target, *, stride=4, max_steps=500):
+def plan_hybrid(walker, start, target, *, stride=8, max_steps=500):
     """A* coarse route + greedy per-segment verification (user design).
 
     1. A* produces a rough route to the goal (global shape, avoids walls).
