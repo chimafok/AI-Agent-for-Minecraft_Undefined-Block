@@ -375,7 +375,7 @@ execute(action, args)
 
 **输入**：`{status, inventory, recent_failure}`
 **输出**：`{action, args, reason}` 或 `None`
-**限频**：10s；**超时**：3s（worker 线程硬超时）
+**限频**：10s；**超时**：12s（原 3s，比 DeepSeek 正常延迟短，导致模型永远返回 None——已修）
 
 **问题**（复查重点）
 - 真实跑里 `model_decision=0`（叫了 6 次没返回决策）→ **需要确认 LLM 调用是否真的成功**（API key/网络/解析）
@@ -482,14 +482,14 @@ biome + 深度 → `cave/surface/underground/deep`，通过 `api.env` 共享。
 ## 9. 复查发现的问题（重要）
 
 ### 🔴 高优先级（会导致"不动/空转"）
-1. **`llm.py` 真实调用无决策**：叫了 6 次 `model_decision=0`。需确认：API key 是否传入、`_parse_decision` 是否解析成功、3s 超时是否太短。
+1. ~~**`llm.py` 真实调用无决策**~~ **已修**：根因是 `timeout_s=3.0`，比 DeepSeek 的 2-8s 延迟还短，每次都超时返回 None。改为 12s。
 2. **`route.py` 的 escape/travel/collect 未接入**：只有 `plan_mine` 被调用；逃跑仍走 `combat.flee`（不走 `route.plan_escape`）。
 3. **`engine._plan_route_for` 只处理"低于目标层"**：`pos.y > layer+6` 才规划 mine；若已到层，直接走候选（鱼骨未用上）。
 4. **`tunneling.dig_toward` 的行为依赖 `api.env`**：ActionRunner 从 `api.env` 取（engine 每 tick 设置）；若独立测试/其他入口，env 为 None → 走保守分支（已修，但仍脆弱）。
 5. **`thinking.underground_alternative` 死代码**：定义了没调用。
 
 ### 🟡 中优先级（浪费/重复）
-6. **`resource.route_candidates` 与 `tool_candidates` 的 craft 重叠**：两条路都可能生成 craft，`NEEDS_TABLE` 只在 route 侧生效。
+6. ~~**`resource.route_candidates` 与 `tool_candidates` 的 craft 重叠**~~ **已修**：`tool_candidates` 现在先查可用的工作台，没有就不生成 3x3 工具的 craft。
 7. **`find_blocks` 的结果会返回 dirt/grass**（`BLOCKS_FOR` 的 stone 只有 stone/cobblestone，但某些 gather 会请求组合），`cached_gather_candidates` 的 `valuable` 白名单会过滤掉——**行为正确但浪费一次搜索**。
 8. **`status` 的 `feet/head` 缺失**导致每次都要 `get_block` 探测脚下（额外 API 调用）。
 9. **`blackboard.cache["urgent"]` 是单槽**：安全线程与 planner 可能互相覆盖。
