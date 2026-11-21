@@ -519,6 +519,13 @@ class Engine:
         if isinstance(home, list) and home[1] > 16:
             under = [int(home[0]), int(home[1] - 1), int(home[2])]
             try:
+                if self.board.failure("dig", under) is not None:
+                    # This cell was already refused (water/lava under it):
+                    # never re-propose it, walk instead.
+                    return self._wander(snap, task)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
                 block = self.api.observe("get_block", {"pos": under}) or {}
                 name = str(block.get("name") or "")
             except (MinecraftError, TransportError, ValueError):
