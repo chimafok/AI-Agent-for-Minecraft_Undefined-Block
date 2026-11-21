@@ -606,21 +606,33 @@ class Controller:
                 self._control(forward=True, jump=True, yaw=yaw,
                               ms=STEP_MS, wait=True)
             else:
-                # place a block under us to climb one level
-                counts = self._counts()
-                material = resource.best_stack_block(_CountsSnapshot(counts))
-                if not material:
-                    return _failed("no_material", "cannot climb without blocks")
-                feet, yaw = self._heading_cell(pos, target)
-                if not resource.has_placement_support(
-                        lambda c: _block(self.api, c), feet):
-                    # nothing to attach the block to: walk around instead
-                    self._control(left=True, ms=STEP_MS, wait=True)
-                    continue
-                place = self._call("place", {"item": material, "pos": feet})
-                if place.get("status") != "success":
-                    self._control(left=True, ms=STEP_MS, wait=True)
-                    continue
+                # Climbing: open a step in front (dig the cell at our feet
+                # level and the one above it), then jump up.  Digging a stair
+                # needs no materials, which matters between two hills.
+                ahead, yaw = self._heading_cell(pos, target)
+                above = [ahead[0], ahead[1] + 1, ahead[2]]
+                cleared = True
+                for cell in (ahead, above):
+                    name = _block(self.api, cell)
+                    if name in AIR:
+                        continue
+                    out = self.dig(cell, max_s=6.0)
+                    if out.get("status") != "success":
+                        cleared = False
+                        break
+                if not cleared:
+                    # cannot dig the step: try placing a block under us
+                    counts = self._counts()
+                    material = resource.best_stack_block(
+                        _CountsSnapshot(counts))
+                    placed = None
+                    if material and resource.has_placement_support(
+                            lambda c: _block(self.api, c), ahead):
+                        placed = self._call("place", {"item": material,
+                                                      "pos": ahead})
+                    if not placed or placed.get("status") != "success":
+                        self._control(left=True, ms=STEP_MS, wait=True)
+                        continue
                 self._control(forward=True, jump=True, yaw=yaw,
                               ms=STEP_MS, wait=True)
         return _failed("level_timeout", f"could not reach y={target_y}")
