@@ -102,7 +102,11 @@ class Engine:
         # A fresh run starts from a clean slate: no remembered blocks, no
         # blacklists, no search stage from a previous (possibly different)
         # world.
+        import os as _os
+        _fresh = _os.environ.get("MC_AGENT_FRESH_START", "1") in ("1", "true", "yes")
         try:
+            if not _fresh:
+                raise RuntimeError("fresh start disabled")
             self.board.reset_for_new_position()
             with self.board._lock:
                 for key in ("wander_failures", "swim_attempts",
