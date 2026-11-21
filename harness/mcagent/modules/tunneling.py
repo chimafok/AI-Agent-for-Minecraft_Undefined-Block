@@ -77,11 +77,14 @@ def dig_toward(self, target, *, height: int = 2,
                 if env is not None and env.in_cave():
                     return _failed("cave_ahead",
                                    f"cave biome {env.biome} at {cell}")
-                # Above ground the sky is "air" - that is not a cave.  Only
-                # judge the 3-air-cell pattern while we are underground.
-                # IMPORTANT: an unknown environment must NOT skip the dig
-                # (that made descend "succeed" 85 times without digging once).
-                if env is not None and not env.underground():
+                # Sky above a surface dig is "air" and must not count as a
+                # cave.  The judgement is about the CELL being dug (its depth),
+                # not about where the bot stands right now: judging by the
+                # bot's position skipped every downward dig from the surface
+                # (descend "succeeded" 85 times without digging once).
+                from .env import SEA_LEVEL
+                if (env is not None and env.on_surface()
+                        and cell[1] >= SEA_LEVEL - 8):
                     continue
                 # A single empty cell above is normal (under a tree, a ledge,
                 # a doorway).  Only 3+ consecutive air cells mean an actual
