@@ -576,7 +576,19 @@ class Engine:
                 except Exception:  # noqa: BLE001
                     hit = None
             if hit and resource.can_mine(hit["name"], counts):
-                return ("dig", {"pos": hit["pos"], "collect": True})
+                # The cached hit may be stale: verify the block right now
+                # before committing to a dig (the 30s sweep is candidates
+                # only, and decisions must be checked against the live world).
+                live = None
+                if self.world is not None:
+                    try:
+                        live = self.world.probe(hit["pos"])
+                    except Exception:  # noqa: BLE001
+                        live = hit["name"]
+                if live and live not in ("air", "cave_air", "void_air",
+                                         "unknown", ""):
+                    return ("dig", {"pos": hit["pos"], "collect": True})
+                return self._wander(snap, task)
             return self._wander(snap, task)
         if isinstance(home, list) and home[1] > 16:
             under = [int(home[0]), int(home[1] - 1), int(home[2])]
