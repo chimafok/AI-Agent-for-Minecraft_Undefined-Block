@@ -563,9 +563,16 @@ class Controller:
             if abs(dx) <= max_err and abs(dz) <= max_err:
                 return True
             dist = math.hypot(dx, dz)
-            yaw = math.atan2(-dx, -dz)       # mineflayer: 0 = -Z
-            ms = int(max(60, min(1500, dist / self.WALK_SPEED * 1000)))
-            self._control(forward=True, yaw=yaw, pitch=0.0, ms=ms, wait=True)
+            if dist < 0.8:
+                # tiny residual: step backwards along the current heading
+                # instead of spinning 180 degrees and walking forwards
+                ms = int(max(60, min(400, dist / self.WALK_SPEED * 1000)))
+                self._control(back=True, ms=ms, wait=True)
+            else:
+                yaw = math.atan2(-dx, -dz)       # mineflayer: 0 = -Z
+                ms = int(max(60, min(1500, dist / self.WALK_SPEED * 1000)))
+                self._control(forward=True, yaw=yaw, pitch=0.0, ms=ms,
+                              wait=True)
             moved = self._pos()
             if moved is None:
                 return False
@@ -1148,7 +1155,17 @@ class Controller:
             if cur_y <= y:
                 break
             step_y = cur_y - 1
-            hx, hz = int(round(here[0])), int(round(here[2]))
+            # keep the shaft vertical: drift back to the target column first
+            drift_x = x - here[0]
+            drift_z = z - here[2]
+            if math.hypot(drift_x, drift_z) > 0.45:
+                self._walk_exact(drift_x, drift_z)
+                here = self._pos()
+                if here is None:
+                    return
+                hx, hz = int(round(here[0])), int(round(here[2]))
+            else:
+                hx, hz = x, z
             cleared = True
             for dy in (0, 1):
                 c = [hx, step_y + dy, hz]
@@ -1163,7 +1180,8 @@ class Controller:
                     break
             if not cleared:
                 return
-            self._control(forward=True, jump=True, ms=520, wait=True)
+            # drop straight into the shaft (no forward walking)
+            self._control(jump=True, ms=520, wait=True)
         # final: clear the target cell itself so standing_ok can hold
         for dy in (0, 1):
             c = [x, y + dy, z]
