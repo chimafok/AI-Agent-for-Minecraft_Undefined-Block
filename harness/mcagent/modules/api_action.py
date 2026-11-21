@@ -125,6 +125,8 @@ class ActionRunner:
         vanished, a craft whose output never entered the bag).  Reporting that
         as success hid real failures from the failure handler.
         """
+        if not isinstance(out, dict):
+            return _failed("no_result", "action produced no result")
         if out.get("status") != "success":
             return out
         result = out.get("result") or {}
@@ -772,6 +774,12 @@ class ActionRunner:
     _LIQUIDS = ("lava", "water", "flowing_lava", "flowing_water")
 
     def _descend(self, args: dict) -> dict:
+        out = self._descend_inner(args)
+        if not isinstance(out, dict):
+            return _failed("descend_no_result", "descend produced no result")
+        return out
+
+    def _descend_inner(self, args: dict) -> dict:
         # Unified path: descend is just "dig toward a lower Y at our own
         # column".  dig_toward handles the vertical/horizontal choice, cave
         # and liquid stops.
