@@ -693,6 +693,23 @@ class Controller:
         walker = self._walker()
         walker.invalidate()
         replans = 0
+        # If we are dropping (fell off a ledge), wait until we land: planning
+        # or digging mid-air does nothing (0 digs, tunnel_timeout).
+        last_y = None
+        settle = 0
+        while self.r.clock() < deadline and settle < 12:
+            if self._stop_requested():
+                return _failed("stopped", "operator stop")
+            pos = self._pos()
+            if pos is None:
+                break
+            y = float(pos[1])
+            if last_y is not None and y < last_y - 0.4:
+                settle += 1
+                self.r.sleep(0.3)
+                last_y = y
+                continue
+            break
         while self.r.clock() < deadline:
             if self._stop_requested():
                 return _failed("stopped", "operator stop")
@@ -807,6 +824,21 @@ class Controller:
         """
         ty = int(target[1])
         digs = 0
+        last_y = None
+        settle = 0
+        while self.r.clock() < deadline and settle < 12:
+            if self._stop_requested():
+                return _failed("stopped", "operator stop")
+            pos = self._pos()
+            if pos is None:
+                break
+            y = float(pos[1])
+            if last_y is not None and y < last_y - 0.4:
+                settle += 1
+                self.r.sleep(0.3)
+                last_y = y
+                continue
+            break
         for _ in range(64):
             if self.r.clock() >= deadline:
                 return _failed("tunnel_timeout",
