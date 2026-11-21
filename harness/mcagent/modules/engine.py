@@ -857,6 +857,13 @@ class Engine:
                     mode = "staircase"
                 if layer > 20 and pos[1] - layer > 20:
                     mode = "shaft"
+                # a descend that keeps failing must not be re-planned forever:
+                # route around it with the staircase, which needs no floor.
+                try:
+                    if self.board.failure("descend", (0, 0, 0)) is not None:
+                        mode = "staircase"
+                except Exception:  # noqa: BLE001
+                    pass
                 return route_mod.plan("mine", self.api,
                                       snap.data.get("status"),
                                       target_y=layer, mode=mode)

@@ -30,6 +30,9 @@ def dig_toward(self, target, *, height: int = 2,
     if not (isinstance(target, (list, tuple)) and len(target) == 3):
         return _failed("bad_args", "target must be [x, y, z]")
     tx, ty, tz = (int(v) for v in target)
+    dug = 0
+    stuck = 0
+    last_pos = None
     for _ in range(80):
         try:
             status = self.api.observe("status", None) or {}
@@ -41,6 +44,17 @@ def dig_toward(self, target, *, height: int = 2,
         x, y, z = (int(v) for v in here)
         if (x, y, z) == (tx, ty, tz):
             return {"dug": 0, "reached": True, "pos": [x, y, z]}
+        # A route that does not move us is a dead one: after three identical
+        # positions stop instead of "succeeding" forever (descend ran 85
+        # times without changing Y in one run).
+        if (x, y, z) == last_pos:
+            stuck += 1
+            if stuck >= 3:
+                return {"dug": dug, "reached": False, "stuck": True,
+                        "pos": [x, y, z]}
+        else:
+            stuck = 0
+            last_pos = (x, y, z)
         dx = (tx > x) - (tx < x)
         dy = (ty > y) - (ty < y)
         dz = (tz > z) - (tz < z)
@@ -53,7 +67,7 @@ def dig_toward(self, target, *, height: int = 2,
         if dz and (not dy or abs(ty - y) <= 1):
             steps.append([x, y, z + dz])
         if not steps:
-            return {"dug": 0, "reached": False, "pos": [x, y, z]}
+            return {"dug": dug, "reached": False, "pos": [x, y, z]}
         for cell in steps[:2]:
             if stop_on_cave:
                 # Biome-aware: the environment model knows if we are already
@@ -87,8 +101,13 @@ def dig_toward(self, target, *, height: int = 2,
             out = self._call("dig", {"pos": cell, "collect": True})
             if out.get("status") != "success":
                 return out
-            self._call("move_to", {"pos": cell, "range": 0,
-                                   "timeout_ms": 1500})
+            dug += 1
+            walked = self._call("move_to", {"pos": cell, "range": 0,
+                                            "timeout_ms": 1500})
+            if walked.get("status") != "success":
+                # could not step into the dug cell: position will not change,
+                # the stuck counter above ends this route quickly
+                continue
     return {"dug": 0, "reached": False, "pos": [x, y, z]}
 
 
