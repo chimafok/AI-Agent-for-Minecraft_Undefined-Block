@@ -457,6 +457,7 @@ class Controller:
     def __init__(self, runner):
         self.r = runner
         self.api = runner.api
+        self._in_move = False
 
     # -- helpers --------------------------------------------------------
     def _status(self) -> dict:
@@ -546,6 +547,15 @@ class Controller:
         off to +X/+Z after side-steps, which is what sent the bot the wrong way.
         Obstacles are handled by _unstuck (dig/bridge/side-step).
         """
+        if self._in_move:
+            return _failed("busy", "move_to already running")
+        self._in_move = True
+        try:
+            return self._move_to_inner(target, timeout_s)
+        finally:
+            self._in_move = False
+
+    def _move_to_inner(self, target, timeout_s):
         pos = self._pos()
         if pos is None:
             return _failed("no_position", "status has no position")
@@ -787,8 +797,15 @@ class Controller:
         deadline = self.r.clock() + max_s
         here = self._pos()
         if here is not None and dist(here, pos) > DIG_REACH:
-            out = self.move_to(pos, timeout_s=min(8.0, max_s))
-            if out.get("status") != "success":
+            # close the distance with plain steps: calling move_to() here
+            # recursed (move_to -> carve -> dig -> move_to -> ...).
+            for _ in range(8):
+                here = self._pos()
+                if here is None or dist(here, pos) <= DIG_REACH - 0.4:
+                    break
+                self._walk(pos)
+            here = self._pos()
+            if here is None or dist(here, pos) > DIG_REACH + 0.6:
                 return _failed("too_far", f"cannot reach {pos}")
         # Verified on the live server: control {"hit": true} swings/attacks but
         # never breaks a block.  Breaking needs the server dig action, so the
