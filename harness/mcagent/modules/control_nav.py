@@ -664,22 +664,28 @@ class Controller:
                        f"stopped {short:.1f} blocks short (replans={replans})")
 
     def _tunnel_to(self, target, deadline) -> dict:
-        """Dig a 2-high walkable tunnel to the target (rbot 'dig forward').
+        """Dig a 2-high walkable tunnel to the target.
 
-        Whatever is in the way gets dug through: per step, clear the cell in
-        front at feet level and one above (the walkable bore), bridge the floor
-        if it is a hole, then take one step forward.  Handles descending by
-        digging the floor down first (strategy A: XZ right, then down) and
-        level walking (strategy B: Y right, then over).
+        Two strategies (user spec):
+          A. target below: align X/Z at the current level first, then dig the
+             floor down cell by cell (vertical shaft/staircase);
+          B. target at/above this level: dig straight through at this Y
+             (horizontal bore) and only at the end climb to the target Y.
+        Every step keeps the bore 2 blocks high and a floor under the next
+        cell, so the bot can always walk it.
         """
+        ty = int(target[1])
         digs = 0
-        while self.r.clock() < deadline:
+        for _ in range(64):
+            if self.r.clock() >= deadline:
+                return _failed("tunnel_timeout",
+                               f"{digs} blocks dug, not there yet")
             if self._stop_requested():
                 return _failed("stopped", "operator stop")
             pos = self._pos()
             if pos is None:
                 return _failed("no_position", "status has no position")
-            tx, ty, tz = (int(round(v)) for v in target)
+            tx, _, tz = (int(round(v)) for v in target)
             px, py, pz = (int(round(v)) for v in pos)
             if abs(tx - px) <= 1 and abs(tz - pz) <= 1 and abs(ty - py) <= 1:
                 return {"status": "success",
@@ -687,15 +693,15 @@ class Controller:
             yaw = look_angles(pos, [tx, ty + 1, tz])[0]
             dx = int(round(-math.sin(yaw)))
             dz = int(round(-math.cos(yaw)))
-            if ty < py:
-                # strategy A: we are above the tunnel level -> dig the floor
+            descending = ty < py - 1
+            if descending:
+                # strategy A: X/Z first at the current level, then dig down
                 step_y = py - 1
-                feet = [px + dx, step_y, pz + dz]
-                head = [px + dx, step_y + 1, pz + dz]
             else:
+                # strategy B: horizontal bore at this Y
                 step_y = py
-                feet = [px + dx, step_y, pz + dz]
-                head = [px + dx, step_y + 1, pz + dz]
+            feet = [px + dx, step_y, pz + dz]
+            head = [px + dx, step_y + 1, pz + dz]
             cleared = True
             for c in (feet, head):
                 name = _name(self.api, c)
@@ -714,10 +720,10 @@ class Controller:
                     break
                 digs += 1
             if not cleared:
-                # blocked sideways: angle around it (rbot also stop-and-retry)
+                # blocked: step sideways and try again from a new angle
                 self._control(left=True, ms=STEP_MS, wait=True)
                 continue
-            # keep a floor under the next cell so the tunnel stays walkable
+            # keep a floor under the next cell so the bore stays walkable
             floor = [feet[0], feet[1] - 1, feet[2]]
             if _name(self.api, floor) in AIR:
                 counts = self._counts()
@@ -725,7 +731,8 @@ class Controller:
                 if material and resource.has_placement_support(
                         lambda c: _block(self.api, c), floor):
                     self._call("place", {"item": material, "pos": floor})
-            jump = ty > py
+            # descend by walking into the dug step; ascend with a jump
+            jump = (not descending) and ty > py
             self._walk([feet[0], feet[1] + 1, feet[2]], jump=jump)
         return _failed("tunnel_timeout", f"{digs} blocks dug, not there yet")
 
