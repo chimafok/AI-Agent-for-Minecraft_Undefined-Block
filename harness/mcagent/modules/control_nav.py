@@ -712,11 +712,15 @@ class Controller:
                     up = self._bridge_up(real, deadline)
                     if up.get("status") == "success":
                         return up
-                # horizontal fallback: scaffold-bridge over the gaps
-                sc = self._scaffold_walk(real, min(deadline,
-                                                   self.r.clock() + 25.0))
-                if sc.get("status") == "success":
-                    return sc
+                if int(real[1]) >= int(round(pos[1])) - 1:
+                    # only at/above our level: scaffold bridges the gaps.
+                    # A LOWER goal must NOT be scaffolded: placing blocks
+                    # under the next step would fill the very shaft we need
+                    # to descend through.
+                    sc = self._scaffold_walk(real, min(deadline,
+                                                       self.r.clock() + 25.0))
+                    if sc.get("status") == "success":
+                        return sc
                 return self._tunnel_to(real, deadline)
             replanned = False
             for idx in range(1, len(path)):
@@ -911,6 +915,10 @@ class Controller:
                     and abs(int(round(pos[1])) - int(target[1])) <= 1):
                 return {"status": "success",
                         "result": {"arrived": True, "scaffolded": placed}}
+            if int(target[1]) < int(round(pos[1])) - 1:
+                # descending target: bridging would seal the way down
+                return _failed("need_dig_down",
+                               "target is below: quit scaffolding, dig instead")
             hx, hy, hz = (int(round(v)) for v in pos)
             yaw = look_angles(pos, [target[0], hy + 1.6, target[2]])[0]
             dx = int(round(-math.sin(yaw)))
