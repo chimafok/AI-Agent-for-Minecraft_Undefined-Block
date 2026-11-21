@@ -20,6 +20,16 @@ $runsDir = Join-Path $testDir "runs"
 
 New-Item -ItemType Directory -Force -Path $runsDir | Out-Null
 
+# Clean stale windows from previous runs: every launch used to leave one
+# agent console and one stop-watcher powershell behind.
+Get-Process powershell -ErrorAction SilentlyContinue |
+    Where-Object { $_.MainWindowTitle -like "MC Agent*" } |
+    ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
+Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -match 'stop_watch' } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+
+
 # 1) Archive the previous trajectory (keep the last 5 runs)
 $traj = Join-Path $testDir "trajectory.jsonl"
 if (Test-Path $traj) {
@@ -96,25 +106,50 @@ $agentProc = Start-Process -FilePath "powershell.exe" `
     -ArgumentList "-NoExit", "-ExecutionPolicy", "Bypass", "-File", "`"$innerFile`"" `
     -WindowStyle Normal -PassThru
 
-# Snap the console to the right half of the screen (Aero-Snap style), so the
-# agent terminal never covers the game window.
-Start-Sleep -Milliseconds 600
-$snap = Join-Path $root "harness\snap_right.ps1"
-if (Test-Path $snap) {
-    $agentId = if ($agentProc) { $agentProc.Id } else { 0 }
-    Start-Process -FilePath "powershell.exe" `
-        -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$snap`"", "-ProcessId", "$agentId" `
-        -WindowStyle Hidden
+# Snap the console to the TOP-RIGHT QUARTER, inline: launching a helper
+# powershell left one more hidden process behind on every run.
+Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
+try {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class WinSnapInline {
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int cmd);
+}
+"@ -ErrorAction Stop
+} catch { }
+if ($agentProc) {
+    $deadline = (Get-Date).AddSeconds(15)
+    $hWnd = [IntPtr]::Zero
+    while ((Get-Date) -lt $deadline -and $hWnd -eq [IntPtr]::Zero) {
+        $p = Get-Process -Id $agentProc.Id -ErrorAction SilentlyContinue
+        if ($p -and $p.MainWindowHandle -ne [IntPtr]::Zero) { $hWnd = $p.MainWindowHandle }
+        else { Start-Sleep -Milliseconds 300 }
+    }
+    if ($hWnd -ne [IntPtr]::Zero) {
+        $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+        $w = [int]($wa.Width / 4)
+        $h = [int]($wa.Height / 2)
+        $x = $wa.X + $wa.Width - $w
+        [WinSnapInline]::ShowWindow($hWnd, 9) | Out-Null
+        Start-Sleep -Milliseconds 120
+        $null = [WinSnapInline]::SetWindowPos($hWnd, [IntPtr]::Zero, $x, $wa.Y, $w, $h, 0x0040 -bor 0x0010)
+        Write-Host "console snapped to the top-right quarter" -ForegroundColor DarkGray
+    }
 }
 
 # Test-only: watch the public chat for a stop word and force /stop.
 if ($env:MC_AGENT_TEST_STOP -eq "1") {
     $watcher = Join-Path $root "harness\stop_watch.py"
     if (Test-Path $watcher) {
-        Start-Process -FilePath "powershell.exe" `
-            -ArgumentList "-NoExit", "-ExecutionPolicy", "Bypass", "-Command", `
-                "`$env:MC_AGENT_API_URL='$ApiUrl'; `$env:MC_AGENT_USERNAME='$User'; `$env:MC_AGENT_PASSWORD='$Pass'; python -B `"$watcher`"" `
-            -WindowStyle Minimized
+        # PowerShell 5.1 has no -Environment: set them for the child instead.
+        $env:MC_AGENT_API_URL = $ApiUrl
+        $env:MC_AGENT_USERNAME = $User
+        $env:MC_AGENT_PASSWORD = $Pass
+        Start-Process -FilePath "python" `
+            -ArgumentList "-B", "`"$watcher`"" `
+            -WindowStyle Hidden
         Write-Host "chat stop watcher started (test mode)" -ForegroundColor DarkYellow
     }
 }

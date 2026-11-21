@@ -1,11 +1,10 @@
 param(
     [int]$ProcessId = 0,
     [string]$TitleLike = "*MC Agent*",
-    [int]$WaitSeconds = 25
+    [int]$WaitSeconds = 20
 )
 
-# Snap the agent console to the RIGHT HALF of the primary screen, the same
-# result as dragging the window to the right screen edge (Aero Snap).
+# Snap the agent console to the TOP-RIGHT QUARTER of the primary screen.
 Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
 
 $sig = @'
@@ -17,8 +16,6 @@ public static class WinSnap {
                                            int X, int Y, int cx, int cy, uint uFlags);
     [DllImport("user32.dll")]
     public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-    [DllImport("user32.dll")]
-    public static extern bool IsWindowVisible(IntPtr hWnd);
 }
 '@
 try { Add-Type -TypeDefinition $sig -ErrorAction Stop } catch { }
@@ -30,23 +27,16 @@ function Get-AgentWindow {
     param([int]$ProcId, [string]$Pattern)
     $deadline = (Get-Date).AddSeconds($WaitSeconds)
     while ((Get-Date) -lt $deadline) {
-        $procs = if ($ProcId -gt 0) {
-            Get-Process -Id $ProcId -ErrorAction SilentlyContinue
-        } else {
-            Get-Process -ErrorAction SilentlyContinue |
-                Where-Object { $_.MainWindowTitle -and $_.MainWindowTitle -like $Pattern }
+        if ($ProcId -gt 0) {
+            $p = Get-Process -Id $ProcId -ErrorAction SilentlyContinue
+            if ($p -and $p.MainWindowHandle -ne [IntPtr]::Zero) {
+                return $p.MainWindowHandle
+            }
         }
-        foreach ($p in $procs) {
-            $h = $p.MainWindowHandle
-            if ($h -ne [IntPtr]::Zero) { return $h }
-        }
-        # also scan by title (console windows sometimes report handle late)
         $byTitle = Get-Process -ErrorAction SilentlyContinue |
-            Where-Object { $_.MainWindowTitle -and $_.MainWindowTitle -like $Pattern } |
+            Where-Object { $_.MainWindowTitle -and $_.MainWindowTitle -like $Pattern -and $_.MainWindowHandle -ne [IntPtr]::Zero } |
             Select-Object -First 1
-        if ($byTitle -and $byTitle.MainWindowHandle -ne [IntPtr]::Zero) {
-            return $byTitle.MainWindowHandle
-        }
+        if ($byTitle) { return $byTitle.MainWindowHandle }
         Start-Sleep -Milliseconds 400
     }
     return [IntPtr]::Zero
@@ -54,24 +44,22 @@ function Get-AgentWindow {
 
 $hWnd = Get-AgentWindow -ProcId $ProcessId -Pattern $TitleLike
 if ($hWnd -eq [IntPtr]::Zero) {
-    Write-Host "snap_right: window not found (title like '$TitleLike')" -ForegroundColor DarkYellow
+    Write-Host "snap_right: window not found" -ForegroundColor DarkYellow
     exit 1
 }
 
 $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
-$half = [int]($wa.Width / 2)
-$x = $wa.X + $half
+$w = [int]($wa.Width / 4)
+$h = [int]($wa.Height / 2)
+$x = $wa.X + $wa.Width - $w
 $y = $wa.Y
-$w = $half
-$h = $wa.Height
 
-# restore first (a maximized window ignores SetWindowPos sizing)
 [WinSnap]::ShowWindow($hWnd, 9) | Out-Null      # SW_RESTORE
-Start-Sleep -Milliseconds 200
+Start-Sleep -Milliseconds 150
 $ok = [WinSnap]::SetWindowPos($hWnd, [IntPtr]::Zero, $x, $y, $w, $h,
                               ($SWP_SHOWWINDOW -bor $SWP_NOACTIVATE))
 if ($ok) {
-    Write-Host "snap_right: window snapped to right half ($w x $h at $x,$y)" -ForegroundColor Green
+    Write-Host "snap_right: snapped to top-right quarter ($w x $h at $x,$y)" -ForegroundColor Green
 } else {
     Write-Host "snap_right: SetWindowPos failed" -ForegroundColor DarkYellow
     exit 2

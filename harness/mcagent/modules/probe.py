@@ -361,11 +361,19 @@ def lava_nearby(api, *, radius: int = 10, limit: int = 3):
     return blocks[0]
 
 
-def nearby_stations(api, *, radius: int = 16, kinds=("crafting_table", "furnace", "chest")) -> dict:
-    """Find placed workstations around the bot (independent of the snapshot)."""
+def nearby_stations(api, *, radius: int = 16, kinds=None) -> dict:
+    """Find placed workstations and landmarks around the bot.
+
+    ``kinds`` defaults to every remembered functional block (see stations.py):
+    the old three-name list meant the bot never noticed the enchanting table
+    or the bed it had just placed.
+    """
+    if kinds is None:
+        from .stations import ALL_REMEMBERED
+        kinds = ALL_REMEMBERED
     try:
         found = api.observe("find_blocks", {"types": list(kinds),
-                                            "radius": radius, "limit": 8})
+                                            "radius": radius, "limit": 24})
     except (MinecraftError, TransportError, ValueError):
         return {}
     out = {}

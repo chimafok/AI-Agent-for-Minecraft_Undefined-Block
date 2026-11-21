@@ -615,6 +615,19 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
                                  "route"))
 
     if nxt in ("iron_ingot",):
+        # Use a remembered furnace when one is close enough; otherwise the
+        # smelt pre-check will ask for a table/furnace to be placed.
+        furnace_pos, _furnace_dist = (None, None)
+        if board is not None and isinstance(pos, list):
+            try:
+                furnace_pos, _furnace_dist = board.usable_station(
+                    "furnace", pos)
+            except Exception:  # noqa: BLE001
+                furnace_pos = None
+        if furnace_pos is not None:
+            out.append(Candidate("smelt", {"pos": furnace_pos}, 84.0,
+                                 "smelt at the remembered furnace", "route"))
+            return out
         stuck = (board is not None and board.failure("smelt", (0, 0, 0)))
         if not stuck:
             out.append(Candidate("smelt", {"item": "raw_iron", "count": 1},

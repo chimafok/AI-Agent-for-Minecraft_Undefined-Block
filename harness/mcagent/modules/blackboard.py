@@ -226,9 +226,9 @@ class Blackboard:
     # had placed itself as soon as it walked out of scan range ("no crafting
     # table within 32 blocks" right after crafting one).
 
-    STATION_NAMES = ("crafting_table", "furnace", "chest", "anvil")
-    STATION_LIMIT = 8
-    STATION_USABLE_DIST = 24.0     # walking further than this is not worth it
+    from .stations import (ALL_REMEMBERED as STATION_NAMES,
+                           USABLE_DIST as STATION_USABLE_DIST)
+    STATION_LIMIT = 12
 
     def remember_station(self, name: str, pos) -> None:
         if name not in self.STATION_NAMES:
