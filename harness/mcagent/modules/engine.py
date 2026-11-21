@@ -602,7 +602,9 @@ class Engine:
                         {"types": list(resource.BLOCKS_FOR["log"]),
                          "radius": 48, "limit": 8})
             if not name:
-                return ("dig", {"pos": under, "collect": True})
+                # The probe failed (chunk loading / API hiccup): digging blind
+                # here is how the bot mined air.  Walk instead.
+                return self._wander(snap, task)
             if name in ("air", "cave_air", "void_air"):
                 # Standing on a slab/ledge: the cell below is air, so digging
                 # it is a guaranteed nothing_to_dig loop.  Look for solid
