@@ -544,12 +544,29 @@ class Controller:
     def _control(self, **kw):
         return self._call("control", kw)
 
-    def _aim_args(self, target):
-        """yaw/pitch (radians) that point the bot at the target block."""
+    YAW_DEAD_ZONE = 0.20      # ~11.5 degrees: keep the current heading
+
+    def _aim_args(self, target, *, level=False):
+        """yaw/pitch (radians) toward the target, with a smoothing dead zone.
+
+        Without the dead zone every 250 ms step re-aimed at the next cell
+        centre and the head visibly whipped around.  ``level=True`` keeps the
+        pitch horizontal (walking looks ahead, not at the floor).
+        """
         here = self._pos()
         if here is None:
             return {}
         yaw, pitch = look_angles(here, target)
+        if level:
+            pitch = 0.0
+        try:
+            current = float(self._status().get("yaw"))
+        except (TypeError, ValueError):
+            current = None
+        if current is not None:
+            diff = (yaw - current + math.pi) % (2 * math.pi) - math.pi
+            if abs(diff) < self.YAW_DEAD_ZONE:
+                yaw = current              # already close: do not twitch
         return {"yaw": yaw, "pitch": pitch}
 
     def _look_at(self, target):
@@ -573,7 +590,7 @@ class Controller:
         that caused the "hopping at the hill foot" loop.  A jump also needs
         enough airtime, so it holds longer than a normal step.
         """
-        args = self._aim_args(target)
+        args = self._aim_args(target, level=not jump)
         if not args:
             return {"status": "failed", "error": {"code": "no_position"}}
         if jump and not self._can_jump_here(target):
@@ -891,11 +908,8 @@ class Controller:
                 return "failed"                 # too high to jump
             if _name(self.api, [cell[0], cell[1], cell[2]]) not in AIR:
                 return "failed"                 # cell itself blocked
-            dest = [cell[0], cell[1] + 1, cell[2]]
-            self._look_at(dest)
             jump = dy == 1
-            self._control(forward=True, sprint=not jump, jump=jump,
-                          ms=520 if jump else STEP_MS, wait=True)
+            self._walk([cell[0], cell[1] + 1, cell[2]], jump=jump)
         if self._stop_requested():
             return "stopped"
         here = self._pos()
