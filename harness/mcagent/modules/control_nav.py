@@ -1138,13 +1138,11 @@ class Controller:
                     # A* disagreed: walk greedily toward the shaft top, cell by
                     # cell, and abort if it cannot get there (never wander)
                     from .path_planner import plan_greedy
-                    got = False
                     for _ in range(3):
                         here = self._pos()
                         if here is None:
                             break
                         if dist_h(here, above) <= 1.2:
-                            got = True
                             break
                         seg = plan_greedy(walker, here, above)
                         if not seg or len(seg) < 2:
