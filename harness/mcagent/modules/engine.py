@@ -188,12 +188,72 @@ class Engine:
                     and below_name in ("air", "cave_air", "void_air", ""))
         if floating:
             here = fl_status.get("pos") or [0, 64, 0]
-            under = [int(here[0]), int(here[1]) - 1, int(here[2])]
-            self._show("A", 观察=f"浮空（脚下 {feet_name or '?'}，悬空）")
-            self._show("B", 计划="下到地面", 理由="脚下没有支撑",
-                       参数={"dig": under})
-            self._run_locked("navigate", ("dig", {"pos": under,
-                                                  "collect": True}))
+            x, y, z = (int(v) for v in here)
+            # Probe downward until something solid shows up: a 1-2 block step
+            # is fine to drop, but a cave shaft or lava must never be walked
+            # into, and that is invisible from the surface cell alone.
+            depth = 0
+            hazard = None
+            for dy in range(1, 11):
+                try:
+                    block = self.api.observe("get_block",
+                                             {"pos": [x, y - dy, z]}) or {}
+                except (MinecraftError, TransportError, ValueError):
+                    break
+                name = str(block.get("name") or "")
+                if name in ("air", "cave_air", "void_air"):
+                    depth += 1
+                    continue
+                if name in ("lava", "water", "flowing_lava",
+                            "flowing_water"):
+                    hazard = name
+                break
+            self._show("A", 观察=f"浮空（脚下 {feet_name or '?'}，"
+                                f"下方 {depth} 格后是 {hazard or '地面'}）")
+            if hazard is not None:
+                # Never drop into liquid: bridge to a neighbour instead.
+                self._show("B", 计划="搭桥离开", 理由=f"下方是 {hazard}",
+                           参数={"from": [x, y, z]})
+                side = None
+                for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    try:
+                        cell = self.api.observe("get_block",
+                                                {"pos": [x + dx, y - 1,
+                                                         z + dz]}) or {}
+                    except (MinecraftError, TransportError, ValueError):
+                        continue
+                    if str(cell.get("name") or "") not in (
+                            "air", "cave_air", "void_air", "lava", "water"):
+                        side = [x + dx, y - 1, z + dz]
+                        break
+                if side is not None:
+                    self._run_locked("navigate", ("move_to",
+                                                  {"pos": side, "range": 0}))
+                return None
+            if depth <= 3:
+                # Shallow step down: dig the cell below and land on the floor.
+                under = [x, y - 1, z]
+                self._show("B", 计划="下到地面", 理由=f"下方只有 {depth} 格",
+                           参数={"dig": under})
+                self._run_locked("navigate", ("dig", {"pos": under,
+                                                      "collect": True}))
+                return None
+            # Deep shaft: do NOT jump.  Bridge one block forward and walk that
+            # way; the shaft stays where it is.
+            self._show("B", 计划="绕开深井", 理由=f"下方是 {depth} 格深的洞",
+                       参数={"from": [x, y, z]})
+            for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                target = [x + dx, y, z + dz]
+                try:
+                    cell = self.api.observe("get_block",
+                                            {"pos": target}) or {}
+                except (MinecraftError, TransportError, ValueError):
+                    continue
+                if str(cell.get("name") or "") in ("air", "cave_air",
+                                                   "void_air", ""):
+                    self._run_locked("navigate",
+                                     ("move_to", {"pos": target, "range": 0}))
+                    return None
             return None
 
         # In water the walk controller only bobs in place; swim to the shore
