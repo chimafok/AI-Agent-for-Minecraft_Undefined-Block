@@ -97,7 +97,7 @@ RETARGET = RETARGET_CODES
 
 
 class FailureHandler:
-    def __init__(self, *, max_retries: int = 3):
+    def __init__(self, *, max_retries: int = 3, sleep=None, clock=None):
         self.max_retries = max_retries
         self.retries = 0
         self.consecutive_failures = 0
