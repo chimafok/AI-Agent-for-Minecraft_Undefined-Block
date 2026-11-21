@@ -770,7 +770,10 @@ class Controller:
                                                        self.r.clock() + 25.0))
                     if sc.get("status") == "success":
                         return sc
-                return self._tunnel_to(real, deadline)
+                # surface goal: detour instead of digging a tunnel
+                self._control(left=True, ms=STEP_MS, wait=True)
+                walker.invalidate()
+                continue
             replanned = False
             for idx in range(1, len(path)):
                 if self._stop_requested():
