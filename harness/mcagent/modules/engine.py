@@ -532,6 +532,7 @@ class Engine:
         after three failures it digs out instead of walking into a wall again.
         """
         home = (snap.data.get("status") or {}).get("pos")
+        counts = (snap.data.get("inventory") or {}).get("counts") or {}
         if not isinstance(home, list) or len(home) != 3:
             return ("find_blocks", {"types": ["stone", "dirt"], "radius": 32,
                                     "limit": 8})
@@ -539,15 +540,47 @@ class Engine:
         with self.board._lock:
             failures = int(self.board.cache.get("wander_failures") or 0)
         if failures >= 3:
-            # Every heading blocked: break out in the direction the objective
-            # lives in.  Going down is right for ore, but a surface objective
-            # (wood, animals, a village) needs us to climb out instead.
+            # Every heading blocked: break out toward the objective's layer,
+            # but NEVER dig a cell that is air.  The old version dug y+1
+            # blindly, and on flat meadow that cell is air: the bot mined the
+            # same empty block 40 times while standing still (seen in the
+            # video).  Probe first, try the other vertical direction, then a
+            # side dig, and walk away if nothing is diggable.
             wants_depth = self._objective_is_underground(task)
-            if wants_depth:
-                cell = [int(home[0]), int(home[1]) - 1, int(home[2])]
-            else:
-                cell = [int(home[0]), int(home[1]) + 1, int(home[2])]
-            return ("dig", {"pos": cell, "collect": True})
+            for dy in ([-1, +1] if wants_depth else [+1, -1]):
+                cell = [int(home[0]), int(home[1]) + dy, int(home[2])]
+                try:
+                    block = self.api.observe("get_block",
+                                             {"pos": cell}) or {}
+                    name = str(block.get("name") or "")
+                except (MinecraftError, TransportError, ValueError):
+                    name = ""
+                if name in ("air", "cave_air", "void_air", ""):
+                    continue
+                if resource.can_mine(name, counts):
+                    with self.board._lock:
+                        self.board.cache["wander_failures"] = 0
+                    return ("dig", {"pos": cell, "collect": True})
+            for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                cell = [int(home[0]) + dx, int(home[1]), int(home[2]) + dz]
+                try:
+                    block = self.api.observe("get_block",
+                                             {"pos": cell}) or {}
+                    name = str(block.get("name") or "")
+                except (MinecraftError, TransportError, ValueError):
+                    name = ""
+                if (name and name not in ("air", "cave_air", "void_air")
+                        and resource.can_mine(name, counts)):
+                    with self.board._lock:
+                        self.board.cache["wander_failures"] = 0
+                    return ("dig", {"pos": cell, "collect": True})
+            # Nothing diggable: reset and walk elsewhere (no recursion).
+            with self.board._lock:
+                self.board.cache["wander_failures"] = 0
+            step = self.WANDER_STRIDE
+            ax = step if home[0] >= 0 else -step
+            return ("move_to", {"pos": [int(home[0]) + ax, int(home[1]),
+                                        int(home[2])], "range": 2})
         step = self.WANDER_STRIDE
         ax = step if home[0] >= 0 else -step
         az = step if home[2] >= 0 else -step
