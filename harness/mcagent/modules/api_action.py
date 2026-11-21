@@ -524,6 +524,11 @@ class ActionRunner:
         return self._post_check(action, args, self._call(action, args))
 
     def _call(self, action: str, args: dict) -> dict:
+        if action == "move_to":
+            # Cap the server pathfinder budget: holding the action lock for its
+            # full 8s default is what made turning on the fly feel locked up.
+            args = dict(args or {})
+            args.setdefault("timeout_ms", 4000)
         outcome = self._executor.execute({"action": action, "args": args},
                                          {}, deadline=None)
         self.last_result = outcome.get("result")
