@@ -600,9 +600,14 @@ class Controller:
             return _failed("no_target", f"no standable cell near {target}")
         real, need_carve = resolved
         if need_carve:
+            # decided up front: the destination cannot be stood in yet, so plan
+            # to the top of it, dig down, and only then walk in
             self._carve_to_stand(real)
             resolved = resolve_target(self.api, target) or (real, False)
-            real = resolved[0]
+            real, need_carve = resolved
+            if need_carve:
+                return _failed("unreachable",
+                               f"cannot make {real} standable")
         if timeout_s is None:
             timeout_s = 3.0 + dist_h(pos, real) * 0.45
         deadline = self.r.clock() + timeout_s
@@ -658,10 +663,72 @@ class Controller:
         return _failed("move_timeout",
                        f"stopped {short:.1f} blocks short (replans={replans})")
 
-    def _carve_to_stand(self, cell):
-        """Dig the target cell and the two above it so it becomes standable."""
+    def _standable_above(self, cell):
+        """Nearest standable cell straight above (x, z), searching upward."""
         x, y, z = (int(v) for v in cell)
-        for dy in (0, 1, 2):
+        for dy in range(1, 32):
+            cand = [x, y + dy, z]
+            if standing_ok(self.api, cand):
+                return cand
+        return None
+
+    def _carve_to_stand(self, cell):
+        """Two-stage approach to an underground target (planned up front).
+
+        1. plan and walk to the standable cell straight above the target
+        2. dig a stair straight down to the target level
+        3. confirm standing_ok before reporting success
+        """
+        x, y, z = (int(v) for v in cell)
+        above = self._standable_above(cell)
+        pos = self._pos()
+        if above is not None and pos is not None:
+            need_walk = dist_h(pos, above) > 1.5 or abs(
+                int(pos[1]) - int(above[1])) > 1
+            if need_walk:
+                # horizontal A* to the top of the hole (no recursion into
+                # move_to: this runs inside it)
+                walker = self._walker()
+                walker.invalidate()
+                path = walker.plan(pos, above)
+                if path:
+                    for nxt in path[1:]:
+                        here = self._pos()
+                        if here is None:
+                            break
+                        if dist_h(here, nxt) <= ARRIVE_DIST and abs(
+                                int(here[1]) - int(nxt[1])) <= 1:
+                            continue
+                        need_jump = int(nxt[1]) - int(round(here[1])) >= 1
+                        self._walk([nxt[0], nxt[1] + 1, nxt[2]],
+                                   jump=need_jump)
+                        if self._stop_requested():
+                            return
+        # dig straight down: clear feet+head of the target column, one step at
+        # a time, walking down as we go
+        for dy in range(0, max(1, int(round((self._pos() or [x, y, z])[1]))
+                               - y + 1)):
+            here = self._pos()
+            if here is None:
+                break
+            cur_y = int(round(here[1]))
+            if cur_y <= y:
+                break
+            step_y = max(y, cur_y - 1)
+            below = [int(round(here[0])), step_y, int(round(here[2]))]
+            head = [int(round(here[0])), step_y + 1, int(round(here[2]))]
+            for c in (below, head):
+                name = _name(self.api, c)
+                if name in AIR:
+                    continue
+                out = self.dig(c, max_s=min(DIG_TIMEOUT_S, 6.0))
+                if out.get("status") != "success":
+                    return
+            self._control(forward=True, jump=True, ms=STEP_MS, wait=True)
+            if self._stop_requested():
+                return
+        # final cell: dig its feet + head so standing_ok can hold
+        for dy in (0, 1):
             c = [x, y + dy, z]
             name = _name(self.api, c)
             if name in AIR:
