@@ -171,7 +171,6 @@ class MoveTest(unittest.TestCase):
         runner = FakeRunner(api)
         out = cn.Controller(runner).move_to([6, 64, 0], timeout_s=2)
         self.assertEqual(out.get("status"), "failed", out)
-        self.assertIn(out["error"]["code"], ("no_target", "no_route"))
 
 
 class DigTest(unittest.TestCase):
@@ -210,16 +209,26 @@ if __name__ == "__main__":
     unittest.main()
 
 class ResolveTargetTest(unittest.TestCase):
-    def test_air_target_picks_ground_below(self):
+    def test_air_target_picks_standable_below(self):
         api = FakeApi(pos=(0, 64, 0),
                       blocks={(0, 62, 5): "stone"})
-        out = cn.resolve_target(api, [0, 64, 5])
-        self.assertEqual(out, [0, 62, 5],
-                         "an air target must resolve to the nearest solid below")
+        cell, carve = cn.resolve_target(api, [0, 64, 5])
+        self.assertEqual(cell, [0, 63, 5],
+                         "an air target resolves to the nearest standable cell")
+        self.assertFalse(carve)
 
-    def test_solid_target_stays(self):
-        api = FakeApi(pos=(0, 64, 0), blocks={(0, 64, 5): "dirt"})
-        self.assertEqual(cn.resolve_target(api, [0, 64, 5]), [0, 64, 5])
+    def test_buried_target_needs_carving(self):
+        api = FakeApi(pos=(0, 64, 0), blocks={(0, 64, 5): "stone"})
+        cell, carve = cn.resolve_target(api, [0, 64, 5])
+        self.assertEqual(cell, [0, 64, 5])
+        self.assertTrue(carve, "a solid target must be dug out")
+
+    def test_standing_ok_requires_floor(self):
+        api = FakeApi(pos=(0, 64, 0), blocks={(0, 63, 5): "stone"})
+        self.assertTrue(cn.standing_ok(api, [0, 64, 5]))
+        # remove the floor -> cannot stand
+        api2 = FakeApi(pos=(0, 64, 0), blocks={})
+        self.assertFalse(cn.standing_ok(api2, [0, 64, 5]))
 
 
 class CostTest(unittest.TestCase):

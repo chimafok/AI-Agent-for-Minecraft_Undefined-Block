@@ -138,41 +138,54 @@ def dist_h(a, b) -> float:
     return math.sqrt((a[0] - b[0]) ** 2 + (a[2] - b[2]) ** 2)
 
 
-def resolve_target(api, target) -> list | None:
-    """The nearest non-air cell for a target, preferring straight DOWN.
-
-    Walking onto an air cell is impossible: the user rule is to pick the
-    closest solid cell instead, checking downward first.
-    """
-    target = [int(v) for v in target]
+def _name(api, cell) -> str:
     try:
-        name = str((api.observe("get_block",
-                                {"pos": target}) or {}).get("name") or "")
+        return str((api.observe("get_block", {"pos": list(cell)}) or {})
+                   .get("name") or "")
     except Exception:  # noqa: BLE001
-        return target
-    if name not in AIR:
-        return target
-    x, y, z = target
-    for dy in range(1, 6):          # straight down first
-        cell = [x, y - dy, z]
-        try:
-            name = str((api.observe("get_block", {"pos": cell}) or {})
-                       .get("name") or "")
-        except Exception:  # noqa: BLE001
-            name = ""
-        if name not in AIR:
-            return cell
-    for dx, dy, dz in ((1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1),
-                       (0, 1, 0)):
-        cell = [x + dx, y + dy, z + dz]
-        try:
-            name = str((api.observe("get_block", {"pos": cell}) or {})
-                       .get("name") or "")
-        except Exception:  # noqa: BLE001
-            name = ""
-        if name not in AIR:
-            return cell
-    return None
+        return ""
+
+
+def standing_ok(api, cell) -> bool:
+    """Can the bot stand here?  Feet and head air, support below.
+
+    A teleport-style target can be inside a hill (or a cave floor): being able
+    to *stand* there is what "arrived" means, not merely being near the cell.
+    """
+    x, y, z = (int(v) for v in cell)
+    feet = _name(api, [x, y, z])
+    head = _name(api, [x, y + 1, z])
+    below = _name(api, [x, y - 1, z])
+    return feet in AIR and head in AIR and below not in AIR
+
+
+def resolve_target(api, target) -> tuple | None:
+    """Resolve a target to a standable cell.
+
+    Returns (cell, need_carve):
+      * standable          -> (cell, False)
+      * solid / buried     -> (cell, True)   caller digs the cell (and above)
+      * air without floor  -> nearest standable below, else (cell, True)
+    """
+    cell = [int(v) for v in target]
+    if standing_ok(api, cell):
+        return cell, False
+    x, y, z = cell
+    feet_name = _name(api, cell)
+    if feet_name not in AIR:
+        return cell, True               # buried: dig it out
+    # air but no floor: look down for a standable cell
+    for dy in range(1, 6):
+        cand = [x, y - dy, z]
+        if standing_ok(api, cand):
+            return cand, False
+    # nothing standable below: carve a spot here (need floor below, so try
+    # one block down first - if the floor is air this becomes a bridge job)
+    for dy in range(1, 4):
+        cand = [x, y - dy, z]
+        if _name(api, [x, y - dy - 1, z]) not in AIR:
+            return cand, True
+    return cell, True
 
 
 # --- walking routes -------------------------------------------------------
@@ -536,9 +549,14 @@ class Controller:
         pos = self._pos()
         if pos is None:
             return _failed("no_position", "status has no position")
-        real = resolve_target(self.api, target)
-        if real is None:
-            return _failed("no_target", f"no non-air target near {target}")
+        resolved = resolve_target(self.api, target)
+        if resolved is None:
+            return _failed("no_target", f"no standable cell near {target}")
+        real, need_carve = resolved
+        if need_carve:
+            # the target is inside a wall / has no floor: get close, then dig
+            # the cell (and the two above it) so the bot can stand there
+            self._carve_to_stand(real)
         if (dist_h(pos, real) <= ARRIVE_DIST
                 and abs(int(pos[1]) - int(real[1])) <= 1):
             return {"status": "success", "result": {"arrived": True}}
@@ -613,6 +631,24 @@ class Controller:
             self._walk([real[0], real[1] + 1, real[2]], jump=jump)
         return _failed("move_timeout",
                        f"stopped {dist_h(pos, real):.1f} blocks short")
+
+    def _carve_to_stand(self, cell):
+        """Dig the target cell and the two above it so it becomes standable."""
+        x, y, z = (int(v) for v in cell)
+        # first get within dig reach (the dig itself walks closer when needed)
+        for dy in (0, 1, 2):
+            c = [x, y + dy, z]
+            name = _name(self.api, c)
+            if name in AIR:
+                continue
+            self.dig(c, max_s=DIG_TIMEOUT_S)
+        # the floor must remain solid; if it is air, bridge one block in
+        if _name(self.api, [x, y - 1, z]) in AIR:
+            counts = self._counts()
+            material = resource.best_stack_block(_CountsSnapshot(counts))
+            if material and resource.has_placement_support(
+                    lambda c: _block(self.api, c), [x, y - 1, z]):
+                self._call("place", {"item": material, "pos": [x, y - 1, z]})
 
     def _stop_requested(self) -> bool:
         """True when the OPERATOR typed stop (exact chat line only).
