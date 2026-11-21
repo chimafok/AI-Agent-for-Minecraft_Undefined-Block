@@ -7,6 +7,8 @@ the parallel readers consistent and cheap.
 """
 from __future__ import annotations
 
+import threading
+
 from ..perception import observe_world
 from .blackboard import Blackboard, Snapshot
 
@@ -74,6 +76,39 @@ def _normalize_inventory(world: dict) -> None:
         counts[key] = counts.get(key, 0) + int(item.get("count") or 0)
     inventory["counts"] = counts
     world["inventory"] = inventory
+
+
+class LiveObserver(threading.Thread):
+    """Poll status+entities every ``interval`` seconds, off the main loop.
+
+    The tick already reads a snapshot, but it does so synchronously between
+    actions; while a dig runs there is no new observation at all.  This thread
+    keeps ``board.cache["live_status"]`` fresh so the swim/magma/hurt checks
+    and the planner can read a current view while the action is in flight.
+    Observation calls take no action lock, so this is free parallelism.
+    """
+
+    def __init__(self, api, board, *, interval: float = 0.5, radius: int = 16):
+        super().__init__(name="live-observer", daemon=True)
+        self.api = api
+        self.board = board
+        self.interval = interval
+        self.radius = radius
+        self._stop = threading.Event()
+        self.last_status = None
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.last_status = self.api.observe("status", None) or {}
+                with self.board._lock:
+                    self.board.cache["live_status"] = self.last_status
+            except Exception:  # noqa: BLE001 - observer must never die
+                pass
+            self._stop.wait(self.interval)
 
 
 class ResourceCache:

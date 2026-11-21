@@ -54,6 +54,7 @@ class Engine:
         self.ore_scanner = None
         self.world = None
         self._model_pending = False
+        self.observer = None
         self._operator_stopped = False
         self._task = None
         self._snap = None
@@ -80,6 +81,13 @@ class Engine:
     # ---- main loop -------------------------------------------------------
 
     def run(self):
+        if getattr(self, "observer", None) is None:
+            try:
+                self.observer = state_mod.LiveObserver(self.api, self.board)
+                self.observer.start()
+                self.record({"type": "live_observer", "why": "started"})
+            except Exception:  # noqa: BLE001
+                self.observer = None
         if self.safety_monitor is None:
             try:
                 self.safety_monitor = safety.SafetyMonitor(
@@ -801,6 +809,35 @@ class Engine:
 
     # ---- execution -------------------------------------------------------
 
+    def _prefetch(self, action: str, args: dict) -> None:
+        """Warm the next step's data while the action blocks on the API.
+
+        Runs on a throwaway thread; observation calls take no action lock, so
+        this is genuinely parallel with the dig/move/walk in flight.
+        """
+        task = self._task
+        nxt = str((getattr(task, "needs", None) or {}).get("next") or "")
+        if not nxt:
+            return
+        if nxt in ("iron_ore", "raw_iron", "diamond", "stone", "coal"):
+            types = list(resource.BLOCKS_FOR.get(nxt) or ())
+        else:
+            types = list(resource.BLOCKS_FOR.get("log") or ())
+        if not types:
+            return
+        try:
+            found = self.api.observe("find_blocks",
+                                     {"types": types, "radius": 32,
+                                      "limit": 8}) or {}
+        except Exception:  # noqa: BLE001
+            return
+        blocks = found.get("blocks") or []
+        if blocks:
+            keep = tuple(resource.BLOCKS_FOR.get(nxt) or ())
+            self.board.remember_drops(blocks, keep=keep)
+            self.record({"type": "prefetch", "step": self.step,
+                         "next": nxt, "count": len(blocks)})
+
     def _run_locked(self, kind: str, action_tuple) -> None:
         if not isinstance(action_tuple, tuple) or len(action_tuple) != 2:
             return
@@ -823,6 +860,12 @@ class Engine:
             self.resources.get(force=True)
         except Exception:  # noqa: BLE001
             pass
+        prefetcher = None
+        if action in ("dig", "move_to", "control", "craft", "craft_manual"):
+            prefetcher = threading.Thread(target=self._prefetch,
+                                          args=(action, args or {}),
+                                          daemon=True)
+            prefetcher.start()
         try:
             outcome = self.runner.execute(action, args or {})
             if action == "find_blocks" and outcome.get("status") == "success":
@@ -943,6 +986,8 @@ class Engine:
                        结果=("成功" if result == "success" else "失败"),
                        失败原因=reason)
         finally:
+            if prefetcher is not None:
+                prefetcher.join(timeout=1.0)
             timer.cancel()
             try:
                 live = self.api.observe("status", None)
