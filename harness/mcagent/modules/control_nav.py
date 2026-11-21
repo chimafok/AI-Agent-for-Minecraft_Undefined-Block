@@ -471,15 +471,25 @@ class Controller:
         return {"yaw": yaw, "pitch": pitch}
 
     def _look_at(self, target):
-        """Turn toward a block using control's own yaw/pitch (no /look call).
+        """Aim at a block with /look (coordinates).
 
-        One action instead of look+act also removes any question about the
-        action lock: control sets the keys and release them itself.
+        control {yaw,pitch} alone is rejected by the API - it needs at least
+        one key ("bad_args: set at least one of forward/.../hit"), which made
+        every aim silently fail and the bot walk along a stale heading (that
+        is how z drifted 70 blocks).  /look takes no action lock.
         """
+        x = float(target[0]) + 0.5
+        y = float(target[1]) + 0.5
+        z = float(target[2]) + 0.5
+        return self._call("look", {"x": x, "y": y, "z": z})
+
+    def _walk(self, target, *, jump=False, sprint=True):
+        """One control step toward the target: aim and move in one call."""
         args = self._aim_args(target)
         if not args:
             return {"status": "failed", "error": {"code": "no_position"}}
-        return self._control(ms=60, wait=True, **args)
+        return self._control(forward=True, sprint=sprint and not jump,
+                             jump=jump, ms=STEP_MS, wait=True, **args)
 
     def _eye_yaw(self) -> float:
         """Current yaw in radians (mineflayer), 0 when unknown."""
@@ -549,9 +559,8 @@ class Controller:
                         break
                     if dist_h(here, cell) < 1.2:
                         # already at the cell: step onto the placed block
-                        self._look_at([cell[0], cell[1] + 1, cell[2]])
-                        self._control(forward=True, jump=True, ms=STEP_MS,
-                                      wait=True)
+                        self._walk([cell[0], cell[1] + 1, cell[2]],
+                                   jump=True)
                         continue
                     if not resource.has_placement_support(
                             lambda c: _block(self.api, c), cell):
@@ -562,9 +571,7 @@ class Controller:
                         continue
                     # walk onto the block we just placed (the missing step:
                     # placing without stepping left the bot standing still)
-                    self._look_at([cell[0], cell[1] + 1, cell[2]])
-                    self._control(forward=True, jump=True, ms=STEP_MS,
-                                  wait=True)
+                    self._walk([cell[0], cell[1] + 1, cell[2]], jump=True)
         pos = self._pos() or pos
         if timeout_s is None:
             timeout_s = 2.0 + dist_h(pos, real) * 0.4
@@ -595,14 +602,13 @@ class Controller:
                 self._unstuck(pos, real)
                 stuck = 0
                 continue
-            # always face the final target: this is what keeps sum(dx) exact
-            self._look_at([real[0], real[1] + 1, real[2]])
-            ahead = self._ahead_cell(pos, self._eye_yaw())
+            # always face the final target: this is what keeps dx AND dz exact
+            aim_yaw = look_angles(pos, [real[0], real[1] + 1, real[2]])[0]
+            ahead = self._ahead_cell(pos, aim_yaw)
             jump = False
             if ahead is not None and _block(self.api, ahead) not in AIR:
                 jump = True
-            self._control(forward=True, sprint=not jump, jump=jump,
-                          ms=STEP_MS, wait=True)
+            self._walk([real[0], real[1] + 1, real[2]], jump=jump)
         return _failed("move_timeout",
                        f"stopped {dist_h(pos, real):.1f} blocks short")
 
@@ -724,8 +730,7 @@ class Controller:
             placed = self._call("place", {"item": material, "pos": ahead})
             if placed.get("status") == "success":
                 # step onto the fresh block instead of standing next to it
-                self._look_at([ahead[0], ahead[1] + 1, ahead[2]])
-                self._control(forward=True, jump=True, ms=STEP_MS, wait=True)
+                self._walk([ahead[0], ahead[1] + 1, ahead[2]], jump=True)
                 return None
         # no support for a block here: side-step perpendicular to the target
         # (left/right relative to the aim, so the net direction stays correct)
