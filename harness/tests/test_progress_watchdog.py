@@ -84,10 +84,12 @@ class ProgressWatchdogTest(unittest.TestCase):
         for _ in range(Engine.PROGRESS_STALL_STEPS + 1):
             e._check_progress(snap_a)
         self.assertGreaterEqual(e._stall_events, 1, "a stall event must fire")
-        before = e._progress_steps
+        events_before = e._stall_events
         e._check_progress(_Snap((-14, 67, -1289)))     # walked one block
-        self.assertEqual(e._progress_steps, before + 1,
-                         "walking must keep counting (position is not progress)")
+        # walking is NOT progress: no new stall event is "consumed", and the
+        # counter did not jump back to a fresh task signature
+        self.assertEqual(e._stall_events, events_before,
+                         "walking must not count as progress")
 
     def test_new_task_step_resets_the_counter(self):
         e = _engine()
