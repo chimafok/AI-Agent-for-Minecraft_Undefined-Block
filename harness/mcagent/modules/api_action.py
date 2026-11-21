@@ -830,6 +830,45 @@ class ActionRunner:
         return out
 
     def _descend_inner(self, args: dict) -> dict:
+        if (args or {}).get("drop"):
+            # "jump" method: digging down has stalled, so fall to the land
+            # below.  Water is a safe landing (no fall damage); lava never is.
+            try:
+                here = (self.api.observe("status", None) or {}).get("pos")
+            except (MinecraftError, TransportError, ValueError):
+                here = None
+            if not (isinstance(here, list) and len(here) == 3):
+                return _failed("no_position", "cannot read the position")
+            from . import probe
+            try:
+                floor = probe.floor_check(self.api, here, depth=64)
+            except (MinecraftError, TransportError, ValueError):
+                return _failed("probe_unknown", "cannot probe below")
+            if floor.get("hazard") in ("lava", "flowing_lava"):
+                return _failed("hazard_below",
+                               f"cannot drop: {floor.get('hazard')} below")
+            depth = 0
+            for entry in (floor.get("below") or []):
+                if str(entry.get("name") or "") in ("air", "cave_air",
+                                                    "void_air"):
+                    depth += 1
+                else:
+                    break
+            if depth < 3:
+                return _failed("no_progress",
+                               f"nothing to drop through (air depth {depth})")
+            self._call("control", {"forward": True, "jump": True,
+                                   "ms": 700, "wait": True})
+            try:
+                after = (self.api.observe("status", None) or {}).get("pos")
+            except (MinecraftError, TransportError, ValueError):
+                after = None
+            if not (isinstance(after, list) and after[1] < here[1] - 1):
+                return _failed("no_progress",
+                               f"drop did not move us (y={here[1]})")
+            return {"status": "success",
+                    "result": {"dropped": True, "from": here, "to": after},
+                    "error": None}
         # Unified path: descend is just "dig toward a lower Y at our own
         # column".  dig_toward handles the vertical/horizontal choice, cave
         # and liquid stops.
