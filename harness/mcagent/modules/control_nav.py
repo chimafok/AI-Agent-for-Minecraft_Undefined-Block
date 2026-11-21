@@ -566,12 +566,18 @@ class Controller:
         return self._call("look", {"x": x, "y": y, "z": z})
 
     def _walk(self, target, *, jump=False, sprint=True):
-        """One control step toward the target: aim and move in one call."""
+        """One control step toward the target: aim and move in one call.
+
+        A jump needs more than a normal step: with ms=250 the next command
+        replaced it mid-air and the bot hopped in place instead of landing on
+        the block (that is the "stuck at the hill foot" loop).
+        """
         args = self._aim_args(target)
         if not args:
             return {"status": "failed", "error": {"code": "no_position"}}
         return self._control(forward=True, sprint=sprint and not jump,
-                             jump=jump, ms=STEP_MS, wait=True, **args)
+                             jump=jump, ms=520 if jump else STEP_MS,
+                             wait=True, **args)
 
     def _eye_yaw(self) -> float:
         """Current yaw in radians (mineflayer), 0 when unknown."""
