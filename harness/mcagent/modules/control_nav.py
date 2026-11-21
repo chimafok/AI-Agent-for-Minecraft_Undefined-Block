@@ -64,12 +64,6 @@ def pitch_to(src, dst, *, eye=EYE_HEIGHT) -> float:
     return math.degrees(math.atan2(dy, horiz))
 
 
-def yaw_to_centre(src, dst) -> float:
-    dx = (float(dst[0]) + 0.5) - float(src[0])
-    dz = (float(dst[2]) + 0.5) - float(src[2])
-    return math.degrees(math.atan2(-dx, dz))
-
-
 def dist(a, b) -> float:
     return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2
                      + (a[2] - b[2]) ** 2)

@@ -140,3 +140,13 @@ def _yaw_from(home, mob):
 def at_surface(pos) -> bool:
     return isinstance(pos, (list, tuple)) and len(pos) == 3 and pos[1] >= SEA_LEVEL - 8
 ```
+
+## `control_nav.py` → `yaw_to_centre`
+**删除原因**：瞄准改用 `/look {x,y,z}` 坐标，不再需要手算 yaw
+
+```python
+def yaw_to_centre(src, dst) -> float:
+    dx = (float(dst[0]) + 0.5) - float(src[0])
+    dz = (float(dst[2]) + 0.5) - float(src[2])
+    return math.degrees(math.atan2(-dx, dz))
+```
