@@ -645,6 +645,42 @@ _NOT_CLEARABLE = ("air", "cave_air", "void_air", "bedrock", "water",
                   "flowing_water", "lava", "flowing_lava", "obsidian")
 
 
+_BRIDGE_BLOCKS = ("dirt", "cobblestone", "oak_planks", "birch_planks",
+                  "spruce_planks", "jungle_planks", "acacia_planks",
+                  "dark_oak_planks", "mangrove_planks", "cherry_planks",
+                  "stone", "andesite", "diorite", "granite")
+
+
+def bridge_candidates(snapshot) -> list[Candidate]:
+    """On an island edge (air on all sides, solid under us) bridge outward.
+
+    Skyblock-like maps have no path to the next island; the only way across
+    is to place blocks ahead and walk on them, one cell at a time.
+    """
+    model = getattr(snapshot, "world_model", None)
+    counts = (snapshot.data.get("inventory") or {}).get("counts") or {}
+    pos = (snapshot.data.get("status") or {}).get("pos")
+    if model is None or not isinstance(pos, list):
+        return []
+    material = None
+    for name in _BRIDGE_BLOCKS:
+        if int(counts.get(name, 0) or 0) > 0:
+            material = name
+            break
+    if material is None:
+        return []
+    x, y, z = (int(v) for v in pos)
+    out = []
+    for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        ahead = [x + dx, y - 1, z + dz]
+        ahead_name = str(model.get(ahead) or "")
+        if ahead_name in ("air", "cave_air", "void_air"):
+            out.append(Candidate("place", {"item": material, "pos": ahead},
+                                 74.0, f"bridge with {material}", "bridge"))
+            break
+    return out
+
+
 def clearance_candidates(snapshot) -> list[Candidate]:
     """Clear whatever blocks the target we are trying to reach.
 
@@ -769,6 +805,7 @@ def candidates(snapshot, board=None, task=None) -> list[Candidate]:
     items.extend(route_candidates(snapshot, task))
     items.extend(supply_candidates(snapshot))
     items.extend(tool_candidates(snapshot))
+    items.extend(bridge_candidates(snapshot))
     items.extend(clearance_candidates(snapshot))
     items.extend(cached_gather_candidates(snapshot))
     items.extend(reclaim_station_candidates(snapshot, task))
