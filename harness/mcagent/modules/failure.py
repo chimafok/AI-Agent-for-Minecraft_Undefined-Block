@@ -31,7 +31,7 @@ POLICY = {
                          "block": ("dig",)},
     # ---- path/target problems ----------------------------------------------
     "nothing_to_dig": {"kind": "retarget", "no_same_args": True,
-                       "block": ("dig",)},
+                       "block": ("dig", "descend", "tunnel")},
     "not_diggable":   {"kind": "retarget", "no_same_args": True,
                        "block": ("dig",)},
     # Placing into thin air: the server refuses every time (83 identical

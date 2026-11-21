@@ -64,6 +64,15 @@ class Engine:
         self._snap = None
         self._last_failure = None
         self._last_pos = None
+        # Progress watchdog: position + bag unchanged for many steps means the
+        # loop is "succeeding" at actions that change nothing (find_blocks ran
+        # 195 times while the bot stood still).  Failures never fire because
+        # the actions DO succeed, so this watchdog is the only thing that can
+        # break that loop.
+        self._progress_sig = None
+        self._progress_steps = 0
+        self._stall_events = 0
+        self._force_wander_until = 0.0
         self.resources = state_mod.ResourceCache(api)
         # Any of these change the bag, so the next decision must not trust the
         # cached counts (a stale cache made the agent craft planks it already
@@ -175,6 +184,7 @@ class Engine:
                               step=self.step, resources=self.resources,
                               force_inventory=self._inv_dirty)
         self._maybe_reset_for_move(snap)
+        self._check_progress(snap)
         try:
             self.env.update((snap.data or {}).get("status") or {})
             # One shared context: every module holds the same api object, so
@@ -285,6 +295,14 @@ class Engine:
                     self._run_locked("action", step.as_tuple())
                     return None
             self.route = None
+
+        # Stalled for too long: walk somewhere else before any other decision.
+        # This is what actually changes the position when every other action
+        # "succeeds" without moving (find_blocks/descend loops).
+        if self.clock() < self._force_wander_until:
+            self._show("B", 计划="wander", 理由="no progress: move somewhere else")
+            self._run_locked("action", ("wander", {}))
+            return None
 
         urgent = self.board.pop_urgent()
         threat = urgent or safety.evaluate(snap)
@@ -1287,6 +1305,64 @@ class Engine:
             pass
         self.record({"type": "watchdog", "step": self.step, "action": action,
                      "why": f"action ran longer than {self.max_action_seconds}s"})
+
+    PROGRESS_STALL_STEPS = 12      # ticks of zero change before acting
+    PROGRESS_HARD_STEPS = 24       # ticks of zero change before forcing a model call
+
+    def _check_progress(self, snap) -> None:
+        """Break "successful but nothing changes" loops.
+
+        Every failure-based detector misses this case: find_blocks returns
+        success 195 times while the bot stands still, so no policy fires and
+        the model is never consulted.  Watching the world signature (position
+        and total item count) is the only reliable signal.
+        """
+        try:
+            status = (snap.data or {}).get("status") or {}
+            inv = (snap.data or {}).get("inventory") or {}
+            pos = status.get("pos")
+            counts = inv.get("counts") or {}
+            bag_total = sum(int(v or 0) for v in counts.values())
+            if isinstance(pos, list) and len(pos) == 3:
+                sig = (round(float(pos[0]), 1), round(float(pos[1]), 1),
+                       round(float(pos[2]), 1), bag_total)
+            else:
+                sig = None
+        except (TypeError, ValueError):
+            return
+        if sig is None:
+            return
+        if sig != self._progress_sig:
+            self._progress_sig = sig
+            self._progress_steps = 0
+            return
+        self._progress_steps += 1
+        n = self._progress_steps
+        if n < self.PROGRESS_STALL_STEPS:
+            return
+        # --- soft break: drop the plan and force a different area ---
+        self._stall_events += 1
+        self.record({"type": "no_progress", "step": self.step,
+                     "stalled_steps": n, "event": self._stall_events,
+                     "pos": status.get("pos")})
+        self.route = None
+        self._task = None
+        # Clear the blacklists: the point is NOT to retry the same thing, it is
+        # to move somewhere else entirely.  Clearing only drops the "do not
+        # retry" marks, so the planner re-proposes the same spot; forcing a
+        # wander for a few seconds physically relocates the bot.
+        self._force_wander_until = self.clock() + 6.0
+        try:
+            self.board.cache["urgent"] = None
+            self.board.cache["search_stage"] = None
+        except Exception:  # noqa: BLE001
+            pass
+        # --- hard break: ask the model what to do ---
+        if n >= self.PROGRESS_HARD_STEPS:
+            self._model_pending = True
+            self._progress_steps = 0
+            self.record({"type": "no_progress_escalate", "step": self.step,
+                         "why": "asked the model after a long stall"})
 
     def _failure_key(self, kind: str, args: dict):
         """Blacklist key for one (action, args) pair."""
