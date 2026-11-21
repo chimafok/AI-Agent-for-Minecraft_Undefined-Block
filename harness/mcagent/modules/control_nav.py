@@ -37,8 +37,9 @@ STEP_MS = 250              # one control step
 HIT_MS = 400               # one dig burst
 STUCK_ROUNDS = 3
 STUCK_DIST = 0.15
-DANGER_BLOCKS = ("water", "flowing_water", "lava", "flowing_lava", "fire",
-                 "magma_block", "cactus", "powder_snow")
+# Water is passable (swim); only lava/fire/powder snow are fatal.  Treating
+# water as a wall made a valley lake block every route between two hills.
+DANGER_BLOCKS = ("lava", "flowing_lava", "fire", "magma_block", "powder_snow")
 AIR = ("air", "cave_air", "void_air", "")
 
 # cost weights (default 1 each, as specified)
@@ -231,9 +232,12 @@ def scan_path(api, start, route) -> str | None:
                         below = str((api.observe("get_block",
                                                  {"pos": [x, y - 1, z]}) or {})
                                     .get("name") or "")
+                        below2 = str((api.observe("get_block",
+                                                  {"pos": [x, y - 2, z]}) or {})
+                                     .get("name") or "")
                     except Exception:  # noqa: BLE001
-                        below = ""
-                    if below in AIR:
+                        below = below2 = ""
+                    if below in AIR and below2 in AIR:
                         return f"pit at {cell}"
         prev = wp
     return None
@@ -535,6 +539,11 @@ class Controller:
                 out = self._move_to_point(wp, deadline)
                 if out.get("status") != "success":
                     return out
+            here = self._pos()
+            if here is None or dist_h(here, real) > ARRIVE_DIST + 1.0:
+                return _failed("move_short",
+                               f"walk finished {dist_h(here, real):.1f} blocks "
+                               f"from {real}")
             return {"status": "success", "result": {"arrived": True,
                                                     "via": "walk"}}
         if strategy == "dig":
