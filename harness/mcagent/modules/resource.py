@@ -722,6 +722,7 @@ def bridge_candidates(snapshot) -> list[Candidate]:
     is to place blocks ahead and walk on them, one cell at a time.
     """
     model = getattr(snapshot, "world_model", None)
+    board = getattr(snapshot, "board", None)
     counts = (snapshot.data.get("inventory") or {}).get("counts") or {}
     pos = (snapshot.data.get("status") or {}).get("pos")
     if model is None or not isinstance(pos, list):
