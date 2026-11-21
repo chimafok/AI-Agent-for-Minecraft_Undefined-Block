@@ -182,7 +182,9 @@ class Engine:
             # Keep the observation line even on the swim shortcut, otherwise
             # the log has B/C lines with no context of where the bot was.
             wp = swim_status.get("pos")
-            self._show("A", 观察=f"位置{wp} 在水里（feet={feet or head or '?'}） "
+            feet_now = str(swim_status.get("feet") or swim_status.get("head")
+                           or "?")
+            self._show("A", 观察=f"位置{wp} 在水里（feet={feet_now}） "
                                 f"血{liquify(swim_status.get('health'))} "
                                 f"氧气{liquify(swim_status.get('oxygen'))}")
             step = None
