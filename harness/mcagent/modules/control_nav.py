@@ -743,10 +743,16 @@ class Controller:
             pos = self._pos()
             if pos is None:
                 return _failed("no_position", "status has no position")
-            if dist_h(pos, real) <= ARRIVE_DIST and abs(
-                    int(pos[1]) - int(real[1])) <= 1:
-                return {"status": "success",
-                        "result": {"arrived": True, "replans": replans}}
+            if abs(int(pos[1]) - int(real[1])) <= 1:
+                gap_x = real[0] - pos[0]
+                gap_z = real[2] - pos[2]
+                if 0.55 < math.hypot(gap_x, gap_z) <= 4.0:
+                    # close the last few blocks exactly, no per-cell probing
+                    self._walk_exact(gap_x, gap_z)
+                    pos = self._pos() or pos
+                if dist_h(pos, real) <= ARRIVE_DIST:
+                    return {"status": "success",
+                            "result": {"arrived": True, "replans": replans}}
             # PLAN THE WHOLE ROUTE FIRST (standable cells only)
             # user algorithm first: greedy one-cell probe toward the goal.
             # It guarantees sum(dx)=dX etc. and never makes big loops.
