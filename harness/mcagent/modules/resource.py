@@ -639,12 +639,18 @@ LEAVES = ("oak_leaves", "birch_leaves", "spruce_leaves", "jungle_leaves",
           "flowering_azalea_leaves", "mangrove_roots")
 
 
-def clearance_candidates(snapshot) -> list[Candidate]:
-    """Dig the leaf/block that hides the log we are trying to reach.
+# Blocks that never need clearing: they are either air-like or lethal.
+_NOT_CLEARABLE = ("air", "cave_air", "void_air", "bedrock", "water",
+                  "flowing_water", "lava", "flowing_lava", "obsidian")
 
-    A trunk with a leaf canopy on top cannot be chopped from below and the
-    log drop can end up stuck in the leaves; clearing the cell above the
-    target first is how a player does it.
+
+def clearance_candidates(snapshot) -> list[Candidate]:
+    """Clear whatever blocks the target we are trying to reach.
+
+    Generalized from "leaves above a log": if the cell directly above a wanted
+    block is occupied, digging from below cannot work (the drop stays inside
+    the top block, or the swing never lands).  Clear the cover first - for a
+    log that is leaves, for an ore under dirt it is the dirt.
     """
     board = getattr(snapshot, "board", None)
     model = getattr(snapshot, "world_model", None)
@@ -654,19 +660,24 @@ def clearance_candidates(snapshot) -> list[Candidate]:
     pos = (snapshot.data.get("status") or {}).get("pos")
     if not isinstance(pos, list):
         return []
+    wanted = set()
+    for names in BLOCKS_FOR.values():
+        wanted.update(names)
     out = []
-    for block in board.drops()[:4]:
+    for block in board.drops()[:6]:
         cell = block.get("pos")
         name = str(block.get("name") or "")
-        if not cell or name not in BLOCKS_FOR.get("log", ()):
+        if not cell or name not in wanted:
             continue
         if board.failure("dig", cell):
             continue
         above = [int(cell[0]), int(cell[1]) + 1, int(cell[2])]
-        nearby = model.get(above)
-        if nearby in LEAVES:
+        cover = model.get(above)
+        if (cover and cover not in _NOT_CLEARABLE
+                and cover not in wanted
+                and can_mine(cover, counts)):
             out.append(Candidate("dig", {"pos": above, "collect": True},
-                                 87.0, f"clear {nearby} above the log",
+                                 87.0, f"clear {cover} above {name}",
                                  "clear"))
     return out
 
