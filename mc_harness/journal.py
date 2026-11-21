@@ -81,7 +81,8 @@ class Journal:
         return await asyncio.to_thread(self._use, fn, *args)
 
     async def initialize(self):
-        await self._run(lambda db: db.executescript("""
+        def work(db):
+            db.executescript("""
             PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS runs (
                 name TEXT PRIMARY KEY, start REAL NOT NULL,
@@ -100,9 +101,13 @@ class Journal:
                 at REAL NOT NULL, points INTEGER NOT NULL, PRIMARY KEY(run, advancement)
             );
             CREATE TABLE IF NOT EXISTS model_requests (
-                slot TEXT PRIMARY KEY, run TEXT NOT NULL
+                slot TEXT PRIMARY KEY, run TEXT NOT NULL, expires_at REAL NOT NULL
             );
-        """))
+            """)
+            db.execute("BEGIN IMMEDIATE")
+            if "expires_at" not in {row["name"] for row in db.execute("PRAGMA table_info(model_requests)")}:
+                db.execute("ALTER TABLE model_requests ADD COLUMN expires_at REAL NOT NULL DEFAULT 0")
+        await self._run(work)
 
     async def open_run(self, start, duration, profile):
         def work(db):
@@ -120,6 +125,10 @@ class Journal:
             "INSERT INTO events(run,at,kind,data) VALUES (?,?,?,?)",
             (self.run_id, time.time(), kind, encode(data))))
         self.trace(kind, **data)
+
+    async def has_event(self, kind):
+        return await self._run(lambda db: db.execute(
+            "SELECT 1 FROM events WHERE run=? AND kind=? LIMIT 1", (self.run_id, kind)).fetchone() is not None)
 
     def trace(self, kind, **data):
         if self.live_log is not None:
@@ -144,12 +153,41 @@ class Journal:
             return [(row["id"], json.loads(row["action"])) for row in rows]
         return await self._run(work)
 
-    async def reserve_model(self, slot):
-        return await self._run(lambda db: db.execute(
-            "INSERT OR IGNORE INTO model_requests VALUES (?,?)", (slot, self.run_id)).rowcount == 1)
+    async def confirmed_station_actions(self):
+        def work(db):
+            rows = db.execute("""
+                SELECT action FROM actions WHERE run=? AND json_extract(result, '$.状态')='已确认'
+                AND (
+                    json_extract(action, '$.action.name') IN ('craft', 'window/act')
+                    OR (json_extract(action, '$.action.name')='place'
+                        AND json_extract(action, '$.action.item') IN ('crafting_table', 'furnace'))
+                    OR (json_extract(action, '$.action.name')='dig'
+                        AND json_extract(action, '$.action.block') IN ('crafting_table', 'furnace'))
+                ) ORDER BY id
+            """, (self.run_id,))
+            return [json.loads(row['action']) for row in rows]
+        return await self._run(work)
 
-    async def release_model(self, slot):
-        await self._run(lambda db: db.execute("DELETE FROM model_requests WHERE slot=?", (slot,)))
+    async def recent_confirmed_walks(self):
+        def work(db):
+            rows = db.execute("""
+                SELECT action FROM actions WHERE run=? AND json_extract(result, '$.状态')='已确认'
+                AND json_extract(action, '$.action.name')='move_to'
+                AND json_extract(action, '$.action.emergency')=0 ORDER BY id DESC LIMIT 24
+            """, (self.run_id,))
+            return [json.loads(row["action"]) for row in rows][::-1]
+        return await self._run(work)
+
+    async def reserve_model(self, slot, expires_at):
+        return await self._run(lambda db: db.execute("""
+            INSERT INTO model_requests(slot, run, expires_at) VALUES (?, ?, ?)
+            ON CONFLICT(slot) DO UPDATE SET run=excluded.run, expires_at=excluded.expires_at
+            WHERE model_requests.expires_at <= ?
+        """, (slot, self.run_id, expires_at, time.time())).rowcount == 1)
+
+    async def release_model(self, slot, expires_at):
+        await self._run(lambda db: db.execute(
+            "DELETE FROM model_requests WHERE slot=? AND expires_at=?", (slot, expires_at)))
 
     async def score(self, rows):
         await self._run(lambda db: db.executemany(

@@ -5,6 +5,7 @@ import time
 import httpx
 
 MODEL_WAIT_LIMIT = 3.0
+MODEL_UNKNOWN_GRACE = 300
 
 
 class Advisor:
@@ -20,10 +21,11 @@ class Advisor:
         self.retry_at = 0
 
     async def infer(self, status, candidates, started):
-        if not await self.journal.reserve_model(self.slot):
+        expires_at = time.time() + MODEL_UNKNOWN_GRACE
+        if not await self.journal.reserve_model(self.slot, expires_at):
             return None
         if time.monotonic() >= started + self.limit:
-            await self.journal.release_model(self.slot)
+            await self.journal.release_model(self.slot, expires_at)
             return None
         labels = tuple("ABCDE"[:len(candidates)])
         inputs = "\n".join(f"{label} {candidate.objective}，下一步：{candidate.action.summary}"
@@ -36,13 +38,16 @@ class Advisor:
                            f"血量={status.get('health')}，饱食度={status.get('food')}\n{inputs}")},
                    ]}
         try:
+            await self.journal.event("模型请求", 候选数=len(candidates))
             response = await self.client.post(self.url, json=payload,
                                               headers={"Authorization": f"Bearer {self.key}"})
         except httpx.HTTPError:
             # 网关可能还在推理，保留持久占用记录。
+            self.retry_at = time.monotonic() + max(0, expires_at - time.time())
             await self.journal.event("模型请求状态未知")
             return None
         if response.status_code >= 500:
+            self.retry_at = time.monotonic() + max(0, expires_at - time.time())
             await self.journal.event("模型网关状态未知", 状态码=response.status_code)
             return None
         if response.status_code == 429:
@@ -51,7 +56,7 @@ class Advisor:
             except ValueError:
                 delay = 5
             self.retry_at = time.monotonic() + delay
-        await self.journal.release_model(self.slot)
+        await self.journal.release_model(self.slot, expires_at)
         answer = None
         if not response.is_error:
             try:

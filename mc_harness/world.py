@@ -8,6 +8,8 @@ from typing import Mapping
 
 from .api import GameError
 
+ARROW_PRESSURE_SECONDS = 4.5
+
 
 def position(value):
     if (isinstance(value, (tuple, list)) and len(value) == 3
@@ -56,6 +58,7 @@ class Snapshot:
     danger: int
     deaths: int
     hostiles: tuple = ()
+    arrow_hit: tuple | None = None
 
     @property
     def ready(self):
@@ -73,6 +76,7 @@ class Observer:
         self.clock = clock
         self.history = deque(maxlen=5)
         self.changed = asyncio.Event()
+        self.wake_status = asyncio.Event()
         self._published = asyncio.Event()
         self._inventory = None
         self._session = None
@@ -82,6 +86,7 @@ class Observer:
         self.error = None
         self.cooldown_until = 0
         self._hostiles = (None, 0, ())
+        self._arrow_hit = None
 
     @property
     def latest(self):
@@ -139,9 +144,11 @@ class Observer:
         entity_scope, observed_at, hostiles = self._hostiles
         if entity_scope != scope or now - observed_at > 2:
             hostiles = ()
+        shot = self._arrow_hit
+        arrow_hit = shot[2] if shot and shot[0] == scope and now < shot[1] else None
         self.history.append(Snapshot(
             revision, now if stamp is None else stamp, scope,
-            freshen(dict(status)), self.cursor, self.danger, self.deaths, hostiles,
+            freshen(dict(status)), self.cursor, self.danger, self.deaths, hostiles, arrow_hit,
         ))
         self.changed.set()
         published, self._published = self._published, asyncio.Event()
@@ -162,7 +169,14 @@ class Observer:
             if session == self.api.session and self.api.token:
                 self.error = error
                 self.publish(status, stamp)
-            await asyncio.sleep(self.interval)
+            held = status.get("held_controls") or {}
+            delay = min(self.interval, 0.12) if "forward" in held.get("keys", ()) else self.interval
+            try:
+                async with asyncio.timeout(delay):
+                    await self.wake_status.wait()
+            except TimeoutError:
+                pass
+            self.wake_status.clear()
 
     async def entity_loop(self):
         while True:
@@ -204,8 +218,14 @@ class Observer:
                     continue
                 if event.get("type") in {"hurt", "death"}:
                     self.danger += 1
+                if (event.get("type") == "hurt" and event.get("source") == "arrow"
+                        and self.usable(snap := self.latest) and snap.scope[0] == session):
+                    source = event.get("source_entity") or {}
+                    self._arrow_hit = (snap.scope, self.clock() + ARROW_PRESSURE_SECONDS,
+                                       (source.get("id"), snap.pos))
                 if event.get("type") == "death":
                     self.deaths += 1
+                    self._arrow_hit = None
                 if event.get("type") == "death_loop":
                     self.cooldown_until = self.clock() + 300
                 self.cursor = seq

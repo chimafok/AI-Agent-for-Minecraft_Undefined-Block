@@ -54,6 +54,12 @@ uv run --no-sync python -m mc_harness --env-file .\harness\.env check-connection
 uv run --no-sync python -m mc_harness --env-file .\harness\.env mine-iron
 ```
 
+在官方测试服从空背包持续测试挖钻石时，使用下面的命令。Bot 会等背包和装备清空后开始，同一场次续跑时沿用这次验证。测试没有总时限，确认至少一颗钻石入包后正常结束。每次实测请保持终端可见，以便查看实时动作。独立 JSONL 日志保存在 `.harness/test-logs/`。需要手动结束时按 `Ctrl+C`。
+
+```powershell
+uv run --no-sync python -m mc_harness --env-file .\harness\.env --run-id official-diamond-01 mine-diamond --from-empty
+```
+
 在获授权的私人测试服上运行其他物品目标时，使用 `run --practice --duration 1800 --goal-item iron_pickaxe`。正式计分使用裁判公布的起始时间和活动边界。`$matchStart` 采用带时区的 ISO 8601 时间。`$overworldBoundary` 格式为 `维度,中心X,中心Z,半径`。其他维度边界和适用的条件计分项分别追加 `--boundary` 和 `--conditional 进度ID`。[计分草案 v2](https://github.com/Zyzzyva0381/mc-agent-api/blob/1ba4c9efd9401c79a76d9a8e15920d2fb4b31780/docs/RULES.md)
 
 ```powershell

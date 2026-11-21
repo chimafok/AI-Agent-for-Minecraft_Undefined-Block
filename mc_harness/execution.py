@@ -5,8 +5,42 @@ import time
 from .api import GameError
 from .probe import AIR, HAZARDS, WATER
 from .safety import danger, unsafe_destination
-from .strategy import MINE_ORES, Action, action_key, eye_distance, stock, worn_pick
+from .strategy import MINE_ORES, URGENT_HIT_INTERVAL_MS, Action, action_key, eye_distance, stock, worn_pick
 from .world import cell, count_items, position, stand_position
+
+HELD_MOVEMENT = {"sprint", "evade", "burst"}
+
+
+def sprint_progress(start, limit, status):
+    pos = position(status.get("pos"))
+    if not start or not pos or status.get("in_water") or status.get("submerged"):
+        return None
+    home = cell(start)
+    axis = 0 if limit[0] != home[0] else 2
+    across = 2 - axis
+    if cell(pos)[1] != home[1] or abs(pos[across] - (home[across] + 0.5)) > 0.25:
+        return None
+    sign = 1 if limit[axis] > home[axis] else -1
+    advance = (pos[axis] - start[axis]) * sign
+    if -0.2 <= advance <= (limit[axis] + 0.5 - start[axis]) * sign:
+        return advance
+    return None
+
+
+def evade_progress(start, point, status):
+    pos = position(status.get("pos"))
+    if not start or not pos or status.get("in_water") or status.get("submerged"):
+        return None
+    home, here = cell(start), cell(pos)
+    if not all(min(a, b) <= value <= max(a, b) for a, b, value in zip(home, point, here)):
+        return None
+    x, _, z = stand_position(point)
+    dx, dz = x - start[0], z - start[2]
+    distance = math.hypot(dx, dz)
+    if not distance:
+        return None
+    advance = ((pos[0] - start[0]) * dx + (pos[2] - start[2]) * dz) / distance
+    return advance if -0.2 <= advance <= distance + 0.28 else None
 
 
 class Executor:
@@ -23,15 +57,39 @@ class Executor:
         self.pending = {}
         self.recovery_started = {}
         self.confirmed_iron = False
+        self.held_movement = None
 
     async def load(self):
         self.pending = dict(await self.journal.pending_actions())
+
+    async def restore_confirmed_state(self, snap):
+        if self.strategy.scope == snap.scope:
+            return
+        self.strategy.enter(snap)
+        _, server, dimension, death = snap.scope
+
+        def same_world(entry):
+            before = entry["before"]
+            return (before.get("server", server) == server and before.get("dimension") == dimension
+                    and before.get("death") == death)
+
+        workstations, walks = await asyncio.gather(
+            self.journal.confirmed_station_actions(), self.journal.recent_confirmed_walks(),
+        )
+        for entry in workstations:
+            if same_world(entry):
+                self.strategy.record_station_action(Action(**entry["action"]))
+        for entry in walks:
+            if same_world(entry) and (point := tuple(entry["action"]["evidence"])):
+                if not self.probe.walked or self.probe.walked[-1] != point:
+                    self.probe.walked.append(point)
 
     async def interrupt(self):
         if self._stop_lock.locked() or time.monotonic() < self._next_stop:
             return False
         async with self._stop_lock:
             self._interrupted = True
+            self.held_movement = None
             try:
                 result = await self.api.stop()
                 released = result.get("released") is True or (
@@ -47,15 +105,33 @@ class Executor:
             await self.observer.changed.wait()
             self.observer.changed.clear()
             snap, active = self.observer.latest, self.active
+            if self.held_movement and snap:
+                kind, scope, origin, limit, expires, _ = self.held_movement
+                progress = sprint_progress if kind == "sprint" else evade_progress
+                if time.monotonic() >= expires:
+                    self.held_movement = None
+                elif snap.scope != scope or progress(origin, limit, snap.status) is None:
+                    await self.interrupt()
+                    continue
             if not active or not snap:
                 continue
             action, scope, serial = active
             if snap.scope != scope or not self.observer.usable(snap):
                 await self.interrupt()
             elif not action.emergency and (self.observer.danger != serial or danger(snap, self.probe)
-                                           or (action.verify == "move" and action.evidence
+                                           or (action.verify in HELD_MOVEMENT | {"move"} and action.evidence
                                                and unsafe_destination(snap, action.evidence))):
                 await self.interrupt()
+
+    def can_keep_moving(self, action):
+        if action.verify not in HELD_MOVEMENT or not self.held_movement:
+            return False
+        kind, _, _, _, expires, args = self.held_movement
+        if kind != action.verify or expires - time.monotonic() < 0.28:
+            return False
+        turn = abs(math.remainder(args["yaw"] - action.args["yaw"], math.tau))
+        return (turn <= 0.12 and args.get("jump") == action.args.get("jump")
+                and args.get("sprint") == action.args.get("sprint"))
 
     def can_send(self, action, snap, serial):
         latest = self.observer.latest
@@ -63,16 +139,26 @@ class Executor:
                 and latest.status.get("busy") is None and not self._stop_lock.locked()
                 and cell(latest.pos) == cell(snap.pos)
                 and (action.emergency or (self.observer.danger == serial and not danger(latest, self.probe)
-                                         and not (action.verify == "move" and action.evidence
+                                         and not (action.verify in HELD_MOVEMENT | {"move"} and action.evidence
                                                   and unsafe_destination(latest, action.evidence)))))
 
     async def precheck(self, action, snap):
         point = tuple(action.evidence)
         if point and not self.probe.inside(snap, point):
             return False
+        if (point and not action.emergency and action.verify in HELD_MOVEMENT | {"move"}
+                and snap.scope[2] == "overworld"
+                and any(exposed is True for _, _, exposed in self.probe.archer_lanes(snap, stand_position(point)))):
+            return False
         if action.name == "move_to":
             return (bool(point) and (action.emergency or not unsafe_destination(snap, point))
                     and (await self.probe.floor_check(snap, point)).safe)
+        if action.name == "control" and action.verify == "sprint":
+            return bool(point and await self.probe.sprint_args(snap, point) == action.args)
+        if action.name == "control" and action.verify == "evade":
+            return bool(point and await self.probe.evade_args(snap, point) == action.args)
+        if action.name == "control" and action.verify == "burst":
+            return bool(point and self.probe.burst_args(snap, point) == action.args)
         if action.name == "control" and action.verify == "move":
             if point and cell(snap.pos)[1] - point[1] == 4:
                 return (not unsafe_destination(snap, point)
@@ -88,11 +174,14 @@ class Executor:
                 return False
             if not point or eye_distance(snap, point) > 4.1:
                 return False
+            if action.verify == "break_ore" and math.dist(snap.pos, point) > 4:
+                return False
             block = await self.probe.block(snap, point, renewed=True)
             if (block.get("name") != action.block or block.get("diggable") is False
                     or block.get("harvest_tool_ok") is False):
                 return False
-            if action.block in MINE_ORES or (self.probe.cube_batch and action.item == "@stone"):
+            if (action.verify == "break_ore" or action.block in MINE_ORES
+                    or (self.probe.cube_batch and action.item == "@stone")):
                 return await self.strategy.safe_ore_face(snap, point)
             above = await self.probe.block(snap, (point[0], point[1] + 1, point[2]))
             return bool(above) and above.get("name") not in HAZARDS | WATER | {"sand", "red_sand", "gravel"}
@@ -103,16 +192,20 @@ class Executor:
 
     async def perform(self, action, snap, inventory, deadline, *, expected_danger=None):
         serial = self.observer.danger if expected_danger is None else expected_danger
-        independent_escape = action.emergency and action.name in {"move_to", "control"}
-        if (self.active or (self.pending and not independent_escape)
+        independent_defense = action.emergency and action.name in {"move_to", "control"}
+        if (self.active or (self.pending and not independent_defense)
                 or not self.can_send(action, snap, serial)):
+            return "skipped"
+        if self.held_movement and action.name != "control" and not await self.interrupt():
             return "skipped"
         before = {
             "count": stock(count_items(inventory), action.item), "food": snap.status.get("food"),
             "pos": snap.pos, "submerged": snap.status.get("submerged"),
-            "dimension": snap.scope[2], "death": snap.scope[3],
+            "server": snap.scope[1], "dimension": snap.scope[2], "death": snap.scope[3],
         }
         if not await self.precheck(action, snap):
+            if action.verify == "sprint":
+                self.probe.defer("sprint", (), 1)
             self.probe.defer(action.name, action_key(action), 1 if action.emergency else 25)
             await self.journal.event("前置检查未通过", 动作=action.name, 说明=action.summary, 坐标=action.evidence)
             return "blocked"
@@ -127,6 +220,8 @@ class Executor:
         response = None
         error = None
         start = time.monotonic()
+        if action.verify not in HELD_MOVEMENT:
+            self.held_movement = None
         try:
             self.journal.trace("动作执行", 编号=ident, 动作=entry["action"])
             try:
@@ -137,6 +232,22 @@ class Executor:
             except GameError as exc:
                 error = exc
             observed_after = self.observer.clock()
+            if action.verify == "defensive_hit":
+                interval = (response or {}).get("hit_interval_ms", action.args.get("hit_interval_ms", 625))
+                delay = interval if "hit_interval_ms" in action.args else max(interval, URGENT_HIT_INTERVAL_MS)
+                self.probe.defer("defensive_hit", (), delay / 1000)
+                self.probe.defer("defensive_hit", action.target_entity, URGENT_HIT_INTERVAL_MS / 1000)
+                if response:
+                    target = next((hit.get("entity") for hit in response.get("hits", ()) if hit.get("entity")), None)
+                    if target and target.get("id") != action.target_entity:
+                        self.probe.defer("defensive_hit", target["id"], URGENT_HIT_INTERVAL_MS / 1000)
+                    self.journal.trace("反击挥击回执", 编号=ident, 目标=action.target_entity, 命中实体=target,
+                                       间隔毫秒=interval)
+            if action.verify in HELD_MOVEMENT and response and not self._interrupted:
+                if not self.held_movement:
+                    self.observer.wake_status.set()
+                expires = time.monotonic() + action.args["ms"] / 1000
+                self.held_movement = action.verify, snap.scope, before["pos"], action.evidence, expires, action.args
             self.observer.invalidate_inventory()
             if action.name in {"dig", "place"}:
                 self.probe.invalidate(tuple(action.evidence))
@@ -157,7 +268,7 @@ class Executor:
             if response.get("interrupted_by") or self._interrupted:
                 self.journal.trace("待核对动作", 编号=ident, 原因="动作中断")
                 return "pending"
-            for attempt in range(2):
+            for attempt in range(1 if action.verify == "defensive_hit" else 2):
                 if time.monotonic() >= deadline:
                     return "pending"
                 verdict = await self.verify(action, before, response, snap, observed_after)
@@ -167,8 +278,8 @@ class Executor:
                 if verdict is None:
                     self.journal.trace("待核对动作", 编号=ident, 原因="暂缺核对证据")
                     return "pending"
-                if attempt == 0:
-                    await asyncio.sleep(0.15)
+                if attempt == 0 and action.verify != "defensive_hit":
+                    await asyncio.sleep(0.05 if action.verify in HELD_MOVEMENT else 0.15)
                     observed_after = self.observer.clock()
                     self.observer.invalidate_inventory()
             reason = "位置未确认变化" if action.verify == "move" else None
@@ -185,14 +296,16 @@ class Executor:
                     self.strategy.furnaces[tuple(action.evidence)] = time.monotonic(), receipt
                     return True
                 return False
-            if kind == "dig" and not action.item:
+            if kind == "break_ore" or (kind == "dig" and not action.item):
                 block = await self.probe.block(snap, tuple(action.evidence), renewed=True)
                 return block.get("name") in AIR if block else None
-            if kind in {"gain", "spend", "held", "dig", "armor", "park_pick", "fresh_pick"}:
+            if kind in {"gain", "spend", "held", "dig", "armor", "park_pick", "fresh_pick", "offhand"}:
                 inventory = await self.observer.inventory(snap)
                 after = stock(count_items(inventory), action.item)
                 if kind == "held":
                     return (inventory.get("held") or {}).get("name") == action.item
+                if kind == "offhand":
+                    return (inventory.get("offhand") or {}).get("name") == action.item
                 if kind == "park_pick":
                     pick = inventory.get("offhand") or {}
                     return pick.get("name") == action.item and worn_pick(pick)
@@ -220,14 +333,28 @@ class Executor:
                 return block.get("name") == action.item if block else None
             if kind == "combat":
                 return receipt.get("killed") is True or bool(receipt.get("hits"))
+            if kind == "defensive_hit":
+                return any((swing.get("entity") or {}).get("id") == action.target_entity
+                           for swing in receipt.get("hits", ()))
             if kind == "shield":
                 return receipt.get("blocked_ms", 0) > 0
-            if kind in {"move", "food", "control"}:
+            if kind in {"move", "food", "control"} | HELD_MOVEMENT:
                 if observed_after is None:
                     observed_after = self.observer.clock()
                 status = await self.observer.status_after(snap.scope, observed_after)
                 if not status:
                     return None
+                if kind in HELD_MOVEMENT:
+                    progress = sprint_progress if kind == "sprint" else evade_progress
+                    advance = progress(before["pos"], action.evidence, status)
+                    if advance is not None and advance >= (0.45 if kind == "sprint" else 0.22):
+                        held = snap.status.get("held_controls") or {}
+                        event = {"sprint": "疾跑进度", "evade": "转向进度", "burst": "危急短冲进度"}[kind]
+                        self.journal.trace(event,
+                                           位移=round(advance, 2), 坐标=status.get("pos"),
+                                           续接="forward" in held.get("keys", ()))
+                        return True
+                    return False
                 if kind == "move":
                     pos = position(status.get("pos"))
                     point = stand_position(action.evidence)
@@ -255,7 +382,10 @@ class Executor:
         self.pending.pop(ident, None)
         self.recovery_started.pop(ident, None)
         if status != "已确认":
-            self.probe.defer(action.name, action_key(action), 1 if action.emergency else 30)
+            if action.verify == "sprint":
+                self.probe.defer("sprint", (), 1)
+            if action.verify != "defensive_hit":
+                self.probe.defer(action.name, action_key(action), 1 if action.emergency else 30)
 
     async def reconcile(self, snap):
         if not self.pending:

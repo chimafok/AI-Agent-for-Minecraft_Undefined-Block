@@ -31,7 +31,7 @@ def boundary(value):
     return dimension_name(dimension), Boundary(x, z, radius)
 
 
-def options():
+def options(argv=None):
     parser = argparse.ArgumentParser(description="Minecraft 竞赛 Harness")
     parser.add_argument("--state-dir", type=Path, default=Path(".harness"), help="状态目录")
     parser.add_argument("--run-id", help="场次编号，相同编号继续原时间窗")
@@ -58,12 +58,17 @@ def options():
     mining.add_argument("--mode", choices=["rules", "hybrid"], default="hybrid", help="规划模式，默认启用模型")
     mining.set_defaults(practice=True, goal_item="raw_iron", goal_advancement=None,
                         start_at=None, boundary=(), conditional=())
+    diamond = sub.add_parser("mine-diamond", help="持续测试，确认钻石入包后结束")
+    diamond.add_argument("--mode", choices=["rules", "hybrid"], default="hybrid", help="规划模式，默认启用模型")
+    diamond.add_argument("--from-empty", action="store_true", help="首轮确认背包和装备为空后才开始")
+    diamond.set_defaults(practice=True, goal_item="diamond", goal_advancement=None, duration=math.inf,
+                         start_at=None, boundary=(), conditional=())
     check = sub.add_parser("check-connection", help="确认 Bot 能进世界，只读取状态")
     check.add_argument("--timeout", type=int, default=120, help="等待 Bot 就绪的秒数")
     sub.add_parser("report", help="读取场次报告")
     export = sub.add_parser("export", help="导出 JSONL 日志")
     export.add_argument("output", type=Path, help="输出文件路径")
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 @asynccontextmanager
@@ -111,6 +116,7 @@ async def check_connection(args):
 
 async def run_live(args, journal):
     from_empty = args.command == "mine-iron"
+    require_empty = args.command == "mine-diamond" and args.from_empty
     lan = args.lan_port is not None
     practice = args.practice or lan
     settings = load_settings(args.env_file, hybrid=args.mode == "hybrid", lan=lan)
@@ -148,13 +154,19 @@ async def run_live(args, journal):
             profile["认证"] = args.lan_auth
         if from_empty:
             profile["空背包挖铁"] = True
+        if require_empty:
+            profile["空背包挖钻石"] = True
+        if math.isinf(args.duration):
+            profile["无时限"] = True
         start, finish = await journal.open_run(start, args.duration, profile)
         async with game_connection(args, settings) as api:
             result = await Runtime(api, Observer(api), Probe(api, bounds, cube_batch=16 if lan else 4), journal, advisor=advisor,
                                    goal=args.goal_item, advancement=args.goal_advancement,
-                                   conditional=args.conditional, from_empty=from_empty, buried_routes=lan,
+                                   conditional=args.conditional, from_empty=from_empty, require_empty=require_empty,
+                                   buried_routes=lan,
+                                   continuous_approach=args.command == "mine-diamond",
                                    logger=None if journal.live_log is not None else print).run(start, finish)
-            print(f"{result}（场次 {journal.run_id}）" if from_empty else result)
+            print(f"{result}（场次 {journal.run_id}）" if journal.live_log is not None else result)
             return result
     finally:
         if advisor:
@@ -162,7 +174,7 @@ async def run_live(args, journal):
 
 
 async def run_recorded_test(args):
-    session = f"mine-iron-{time.time_ns()}"
+    session = f"{args.command}-{time.time_ns()}"
     run_id = args.run_id or session
     folder = args.state_dir / "test-logs"
     folder.mkdir(parents=True, exist_ok=True)
@@ -172,7 +184,8 @@ async def run_recorded_test(args):
         journal = Journal(args.state_dir / "runtime.sqlite3", run_id, live_log=LiveTestLog(stream, run_id))
         try:
             await journal.initialize()
-            await journal.event("测试开始", 模式=args.mode, 时限秒数=args.duration,
+            duration = args.duration if math.isfinite(args.duration) else None
+            await journal.event("测试开始", 模式=args.mode, 目标=args.goal_item, 时限秒数=duration,
                                 连接="局域网" if args.lan_port is not None else "官方 API")
             return await run_live(args, journal)
         except asyncio.CancelledError:
@@ -189,7 +202,7 @@ async def main(args):
             await check_connection(args)
         return 0
 
-    if args.command == "mine-iron":
+    if args.command in {"mine-iron", "mine-diamond"}:
         with lease(args.state_dir / "session.lock"):
             result = await run_recorded_test(args)
         return 0 if result == "目标完成" else 1
