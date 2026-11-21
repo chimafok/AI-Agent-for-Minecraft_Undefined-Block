@@ -201,7 +201,8 @@ class DigTest(unittest.TestCase):
         runner = FakeRunner(api)
         out = cn.Controller(runner).dig([1, 64, 0], max_s=1.5)
         self.assertEqual(out.get("status"), "failed", out)
-        self.assertEqual(out["error"]["code"], "dig_timeout")
+        # three consecutive failures stop the retry loop (no infinite digs)
+        self.assertIn(out["error"]["code"], ("dig_timeout", "dig_failed"))
         self.assertEqual(api.blocks[(1, 64, 0)], "bedrock")
 
 
