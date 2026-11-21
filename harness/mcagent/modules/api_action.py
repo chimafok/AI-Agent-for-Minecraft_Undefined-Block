@@ -581,6 +581,31 @@ class ActionRunner:
         refusal = self._precheck(action, args)
         if refusal is not None:
             return refusal
+        if action == "move_to":
+            out = self._call(action, args)
+            if (out.get("status") != "success"
+                    and (out.get("error") or {}).get("code") == "stalled"):
+                # The pathfinder stalled.  navigation._detour is the module
+                # that exists for exactly this: diagnose the obstacle (or just
+                # nudge forward when we are within 4 blocks) and try once.
+                # It used to be dead code - move_to failures went straight to
+                # the failure policy and nothing corrected the path.
+                try:
+                    from . import navigation
+                    status = self.api.observe("status", None) or {}
+                    detour = navigation._detour(
+                        self.api, status, (args or {}).get("pos"),
+                        status.get("yaw") or 0.0)
+                    if detour:
+                        d_action, d_args = detour
+                        self.record = getattr(self, "record", None)
+                        self._call(d_action, d_args)
+                        out = self._call(action, args)
+                        if out.get("status") == "success":
+                            self.last_warning = "move_to recovered by detour"
+                except (MinecraftError, TransportError, ValueError):
+                    pass
+            return out
         if action == "dig":
             pos = args.get("pos")
             dist = None
