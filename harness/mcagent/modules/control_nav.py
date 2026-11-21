@@ -712,6 +712,11 @@ class Controller:
                     up = self._bridge_up(real, deadline)
                     if up.get("status") == "success":
                         return up
+                # horizontal fallback: scaffold-bridge over the gaps
+                sc = self._scaffold_walk(real, min(deadline,
+                                                   self.r.clock() + 25.0))
+                if sc.get("status") == "success":
+                    return sc
                 return self._tunnel_to(real, deadline)
             replanned = False
             for idx in range(1, len(path)):
@@ -886,6 +891,50 @@ class Controller:
             if standing_ok(self.api, cand):
                 return cand
         return None
+
+    def _scaffold_walk(self, target, deadline) -> dict:
+        """Wurst-style scaffold: walk toward the target, placing blocks under
+        ourselves over every gap (bridge across pits/water while advancing).
+
+        Adapted from Wurst7 ScaffoldWalkHack: the check is "cell below the next
+        step is air -> put a block there", repeated each step.  Requires in-hand
+        material and 6-face support for the placement.
+        """
+        placed = 0
+        while self.r.clock() < deadline:
+            if self._stop_requested():
+                return _failed("stopped", "operator stop")
+            pos = self._pos()
+            if pos is None:
+                return _failed("no_position", "status has no position")
+            if (dist_h(pos, target) <= ARRIVE_DIST
+                    and abs(int(round(pos[1])) - int(target[1])) <= 1):
+                return {"status": "success",
+                        "result": {"arrived": True, "scaffolded": placed}}
+            hx, hy, hz = (int(round(v)) for v in pos)
+            yaw = look_angles(pos, [target[0], hy + 1.6, target[2]])[0]
+            dx = int(round(-math.sin(yaw)))
+            dz = int(round(-math.cos(yaw)))
+            ax, az = hx + dx, hz + dz
+            counts = self._counts()
+            material = placeable_material(counts)
+            if not material:
+                return _failed("no_material",
+                               f"cannot scaffold without blocks ({placed} placed)")
+            # the cell under the next step must exist (a gap = bridge it)
+            under = [ax, hy - 1, az]
+            if _name(self.api, under) in AIR:
+                if resource.has_placement_support(
+                        lambda c: _block(self.api, c), under):
+                    res = self._call("place", {"item": material, "pos": under})
+                    if res.get("status") == "success":
+                        placed += 1
+                else:
+                    # no support for a block there: sidestep and retry
+                    self._control(left=True, ms=STEP_MS, wait=True)
+                    continue
+            self._walk([ax, hy + 1, az])
+        return _failed("scaffold_timeout", f"{placed} blocks placed, still short")
 
     def _stack_and_hop(self, wants_up: bool) -> bool:
         """Get out of a hole / up a wall by placing a block and stepping on it.
