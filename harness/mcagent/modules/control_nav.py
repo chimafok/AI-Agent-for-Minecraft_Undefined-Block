@@ -494,8 +494,6 @@ class Controller:
         here = self._pos()
         if here is None:
             return
-        yaw = look_angles([here[0], here[1], here[2]],
-                          [target[0], here[1] + 1.6, target[2]])[0]
         # strafe left/right relative to the current aim
         self._look_at([target[0], target[1] + 1, target[2]])
         self._control(left=True, ms=STEP_MS, wait=True)
@@ -534,6 +532,22 @@ class Controller:
         if dist_h(pos, real) < ARRIVE_DIST and abs(
                 int(pos[1]) - int(real[1])) <= 2:
             return {"status": "success", "result": {"arrived": True}}
+        # Three strategies are priced in parallel (walk / dig / bridge); the
+        # cheapest one is executed.  Digging clears the blockers first, the
+        # bridge fills the gaps, and walking is the closed loop below.
+        plan = plan_route(self.api, pos, real, self._counts())
+        if plan is not None and plan["strategy"] == "dig" and plan["payload"]:
+            for cell in plan["payload"][:8]:
+                self.dig(cell, max_s=6.0)
+        elif plan is not None and plan["strategy"] == "bridge" and plan["payload"]:
+            counts = self._counts()
+            material = resource.best_stack_block(_CountsSnapshot(counts))
+            if material:
+                for cell in plan["payload"][:8]:
+                    if resource.has_placement_support(
+                            lambda c: _block(self.api, c), cell):
+                        self._call("place", {"item": material, "pos": cell})
+        pos = self._pos() or pos
         if timeout_s is None:
             timeout_s = 2.0 + dist_h(pos, real) * 0.4
         deadline = self.r.clock() + timeout_s
