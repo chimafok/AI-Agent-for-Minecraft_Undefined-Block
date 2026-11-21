@@ -60,6 +60,15 @@ uv run --no-sync python -m mc_harness --env-file .\harness\.env mine-iron
 uv run --no-sync python -m mc_harness --env-file .\harness\.env --run-id official-diamond-01 mine-diamond --from-empty
 ```
 
+从角色当前状态测试制作钻石靴时，在可见的 PowerShell 窗口运行以下命令。Bot 自行采集材料、制作工具，并用 4 颗钻石合成钻石靴。默认启用混合模式，持续运行到钻石靴入包或按 `Ctrl+C` 停止。终端实时打印行动，并在开始时显示本次启动的 JSONL 日志路径。
+
+```powershell
+$env:PYTHONIOENCODING = 'utf-8'
+uv run --no-sync python -u -m mc_harness --env-file .\harness\.env --run-id official-boots-01 mine-diamond-boots
+```
+
+开场背包已有钻石靴时，目标会直接完成。同一角色、同一世界续跑时，沿用 `--run-id` 和 `--state-dir`。新一轮独立测试换一个 `--run-id`。`mine-diamond-boots` 省略 `--run-id` 时，每次启动自动建立新场次。带上对应的场次编号和状态目录可运行 `report` 或 `export`。探路记录的保存和恢复范围见[探路与续跑](DEVELOPMENT.md#探路与续跑)。
+
 在获授权的私人测试服上运行其他物品目标时，使用 `run --practice --duration 1800 --goal-item iron_pickaxe`。正式计分使用裁判公布的起始时间和活动边界。`$matchStart` 采用带时区的 ISO 8601 时间。`$overworldBoundary` 格式为 `维度,中心X,中心Z,半径`。其他维度边界和适用的条件计分项分别追加 `--boundary` 和 `--conditional 进度ID`。[计分草案 v2](https://github.com/Zyzzyva0381/mc-agent-api/blob/1ba4c9efd9401c79a76d9a8e15920d2fb4b31780/docs/RULES.md)
 
 ```powershell

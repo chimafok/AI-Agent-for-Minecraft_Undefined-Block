@@ -21,9 +21,10 @@ PLANKS = {wood + "_planks" for wood in WOODS}
 STAIR_EARTH = {"grass_block", "dirt", "coarse_dirt", "rooted_dirt", "podzol"}
 STAIR_ROCK = STONE | {"andesite", "diorite", "granite", "tuff", "calcite", "sandstone"}
 STAIR_BLOCKS = STAIR_EARTH | STAIR_ROCK
-MINING_WOOD_RESERVE = 12
+MINING_LOG_RESERVE = 16
 MINING_COAL_RESERVE = 2
 MINERAL_DROPS = {"coal", "raw_iron", "diamond"}
+DIAMOND_GOALS = {"diamond", "diamond_boots", "diamond_chestplate"}
 FUELS = {"coal": 8, "charcoal": 8, **{wood + "_planks": 1.5 for wood in WOODS}}
 FOOD = ("cooked_beef", "cooked_porkchop", "cooked_mutton", "cooked_chicken",
         "baked_potato", "bread", "cooked_cod", "cooked_salmon", "apple", "carrot",
@@ -39,6 +40,7 @@ SMELTS = {"iron_ingot": "raw_iron", "charcoal": "@log", "cooked_beef": "beef",
           "cooked_porkchop": "porkchop", "cooked_mutton": "mutton"}
 PICKS = ("wooden_pickaxe", "stone_pickaxe", "iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe")
 PICK_DURABILITY = dict(zip(PICKS, (59, 131, 250, 1561, 2031)))
+PICK_SWAP_MATERIALS = ("cobblestone", "cobbled_deepslate", "dirt", "stick")
 RECIPES = {
     **{wood + "_planks": (4, {wood + "_log": 1}, False) for wood in WOODS},
     "stick": (4, {"@planks": 2}, False),
@@ -51,6 +53,7 @@ RECIPES = {
     # 先做好木棍，防止熔炉烧掉制造铁镐所需的最后两块木板。
     "iron_pickaxe": (1, {"stick": 2, "iron_ingot": 3}, True),
     "iron_boots": (1, {"iron_ingot": 4}, True),
+    "diamond_boots": (1, {"diamond": 4}, True),
     "diamond_chestplate": (1, {"diamond": 8}, True),
     "torch": (4, {"@coal": 1, "stick": 1}, False),
     "shield": (1, {"@planks": 6, "iron_ingot": 1}, True),
@@ -81,7 +84,8 @@ ROUTES = {
 LABELS = {"@log": "采木", "@planks": "采集木板", "@stone": "采石", "raw_iron": "采铁", "coal": "采煤",
           "diamond": "采钻石", "stick": "制作木棍", "crafting_table": "制作工作台",
           "furnace": "制作熔炉", "wooden_pickaxe": "制作木镐", "wooden_sword": "制作木剑", "stone_pickaxe": "制作石镐",
-          "iron_pickaxe": "制作铁镐", "iron_ingot": "熔炼铁锭", "iron_boots": "制作铁靴"}
+          "iron_pickaxe": "制作铁镐", "iron_ingot": "熔炼铁锭", "iron_boots": "制作铁靴",
+          "diamond_boots": "制作钻石靴"}
 
 
 @dataclass(frozen=True)
@@ -156,8 +160,10 @@ class Strategy:
         self.scope = None
         self.tunnel_anchor = None
         self.detour_heading = None
+        self.stone_step = None
         self.mining_wood_ready = False
-        self.pickaxe_swap = None
+        self.mined_drop = None
+        self.stored_spare_pick = None
         self.blocked_reason = None
         self.waiting_for_furnace = False
         self.mining_route_blocked = False
@@ -170,8 +176,10 @@ class Strategy:
             self.used_stations.clear()
             self.tunnel_anchor = None
             self.detour_heading = None
+            self.stone_step = None
             self.mining_wood_ready = False
-            self.pickaxe_swap = None
+            self.mined_drop = None
+            self.stored_spare_pick = None
 
     async def candidates(self, snap, inventory, completed, scores, *, goal=None, advancement=None,
                          elapsed=0, remaining=28800, compare_mining_targets=False):
@@ -182,9 +190,19 @@ class Strategy:
         bag = count_items(inventory)
         if supply := await self.supplies(snap, inventory, bag):
             return [Candidate("补给", supply, 1000)]
+        if self.mined_drop:
+            item, point, before, mined_at = self.mined_drop
+            age = time.monotonic() - mined_at
+            if bag[item] > before or age >= 5 or math.dist(snap.pos, stand_position(point)) > 4:
+                self.mined_drop = None
+            elif pickup := await self.pickup(snap, item, near=point):
+                return [Candidate("回收刚挖出的矿物", pickup, 1000)]
+            elif age < 0.6:
+                self.blocked_reason = "等待刚挖出的矿物进入拾取范围"
+                return []
         spare = await self.prepare_spare_pickaxe(snap, inventory, bag, goal)
         if spare and not self.probe.deferred(spare.name, action_key(spare)):
-            return [Candidate("预备替换镐", spare, 1000)]
+            return [Candidate("预备替换镐", self.keep_highest_pick_in_offhand(spare, inventory, bag), 1000)]
         if goal:
             route = [(goal, goal, 1, 1)]
         else:
@@ -198,16 +216,13 @@ class Strategy:
                 continue
             # 开局优先保证工具链，后段利用已获得的材料。
             effective = max(1, cost * (0.45 + 0.55 * missing / quantity))
-            if elapsed < 1800 and not bag.get("iron_pickaxe") and item in {"diamond", "diamond_chestplate"}:
+            if elapsed < 1800 and not bag.get("iron_pickaxe") and item in DIAMOND_GOALS:
                 effective *= 8
             available.append((points / effective, objective, item, quantity))
         result = []
         for rank, objective, item, quantity in sorted(available, reverse=True):
             action = await self.need(snap, inventory, bag, item, quantity)
-            if (goal in {"diamond", "diamond_chestplate"} and action and action.name == "dig"
-                    and (reserve := self.reserve_iron_pick(inventory, bag, action.block))
-                    and not self.probe.deferred(reserve.name, action_key(reserve))):
-                action = reserve
+            action = self.keep_highest_pick_in_offhand(action, inventory, bag)
             if action and all((c.action.name, c.action.args) != (action.name, action.args) for c in result):
                 if self.probe.deferred(action.name, action_key(action)):
                     continue
@@ -249,46 +264,30 @@ class Strategy:
         held = inventory.get("held") or {}
         offhand = inventory.get("offhand") or {}
         picks = [item for item in inventory.get("items") or () if item.get("name") in PICKS]
-        if self.pickaxe_swap:
-            name = self.pickaxe_swap
-            first = next((item for item in picks if item["name"] == name), None)
-            if offhand.get("name") == name and worn_pick(offhand) and first and not worn_pick(first):
-                return Action("equip", {"item": name, "slot": "hand"},
-                              "换上同型号的备用镐", "fresh_pick", name)
-            self.pickaxe_swap = None
+        if self.stored_spare_pick:
+            name = self.stored_spare_pick
+            if offhand.get("name") != name:
+                self.stored_spare_pick = None
+            elif not any(bag[pick] for pick in PICKS):
+                if action := self.restore_mining_pick(inventory, bag, PICKS.index(name) + 1):
+                    return replace(action, summary="旧镐已用完，取出备用镐")
 
         name = held.get("name")
-        diamond_goal = goal in {"diamond", "diamond_chestplate"}
+        diamond_goal = goal in DIAMOND_GOALS
         diamond_tools = [item for item in (*picks, offhand) if item.get("name") in PICKS[2:]]
         if worn_pick(held):
-            alternative = None
-            if name == "stone_pickaxe" and diamond_goal:
-                if ready := next((item for item in diamond_tools if not worn_pick(item)), None):
-                    preferred = ready["name"]
-                    if bag[preferred]:
-                        alternative = Action("equip", {"item": preferred, "slot": "hand"},
-                                             "石镐耐久低，装备备用镐继续下行", "held", preferred)
-                    else:
-                        alternative = self.restore_mining_pick(inventory, bag, 3)
-            same = [item for item in picks if item["name"] == name]
-            if same and any(not worn_pick(item) for item in same):
-                if not worn_pick(same[0]):
-                    return Action("equip", {"item": name, "slot": "hand"},
-                                  "换上同型号的备用镐", "fresh_pick", name)
-                if not offhand:
-                    return Action("equip", {"item": name, "slot": "off-hand"},
-                                  "将磨损的镐移到副手，为更换腾位", "park_pick", name)
-                if alternative:
-                    return alternative
-            elif name in RECIPES:
+            same = [item for item in (*picks, offhand) if item.get("name") == name]
+            if same and not worn_pick(same[0]) and not offhand:
+                # 挖掘速度相同时，API 优先使用背包里排在前面的镐。
+                return Action("equip", {"item": name, "slot": "off-hand"},
+                              "备用镐暂存副手，继续使用旧镐", "stash_spare_pick", name)
+            if name in RECIPES and all(worn_pick(item) for item in same):
                 if (name == "stone_pickaxe" and diamond_goal and not diamond_tools
                         and bag["iron_ingot"] and 2 <= bag["stick"] < 4
                         and stock(bag, "@planks") < 2 and not stock(bag, "@log")
                         and PICK_DURABILITY[name] - held.get("durability_used", 0) >= 8):
                     return None
                 action = await self.need(snap, inventory, bag, name, bag[name] + 1)
-                if alternative and (not action or action.name in {"dig", "move_to", "control"}):
-                    return alternative
                 if action:
                     return replace(action, summary=f"耐久较低，准备备用镐，{action.summary}")
 
@@ -298,25 +297,32 @@ class Strategy:
                 return replace(action, summary=f"耐久较低，提前补铁镐，{action.summary}")
         return None
 
-    @staticmethod
-    def reserve_iron_pick(inventory, bag, block):
-        # /dig 会从背包自动选镐，铁镐放在副手时才会保留耐久。
-        if block not in STAIR_ROCK or not bag["iron_pickaxe"]:
-            return None
+    def keep_highest_pick_in_offhand(self, action, inventory, bag):
+        if not action or action.name != "dig":
+            return action
+        _, tier = MINE_ORES.get(action.block, ("", int(action.block in STAIR_ROCK)))
+        highest = next((pick for pick in reversed(PICKS) if bag[pick]), None)
+        if not tier or highest is None:
+            return action
+        lower = PICKS[:PICKS.index(highest)]
         offhand = inventory.get("offhand") or {}
-        if offhand and offhand.get("name") != "stone_pickaxe":
-            return None
-        spare = next((item for item in inventory.get("items") or () if item.get("name") == "stone_pickaxe"), offhand)
-        if spare.get("name") == "stone_pickaxe" and not worn_pick(spare):
-            return Action("equip", {"item": "iron_pickaxe", "slot": "off-hand"},
-                          "铁镐留给钻石，普通岩层用石镐", "offhand", "iron_pickaxe")
-        return None
+        stored = offhand.get("name")
+        # 副手里已有同级或更高级的镐，或者正在使用盾牌等物品时，保留当前配置。
+        if offhand and stored not in lower and stored not in PICK_SWAP_MATERIALS:
+            return action
+        # 取回高级镐后，当前方块仍没有合格的低级镐可采，就直接挖。
+        if not any(bag[pick] or pick == stored for pick in lower[tier - 1:]):
+            return action
+        reserve = Action("equip", {"item": highest, "slot": "off-hand"},
+                         f"将最高级的镐 {highest} 留在副手", "offhand", highest)
+        return action if self.probe.deferred(reserve.name, action_key(reserve)) else reserve
 
     @staticmethod
     def restore_mining_pick(inventory, bag, tier):
         stored = (inventory.get("offhand") or {}).get("name")
         if stored in PICKS[tier - 1:]:
-            swap = next((name for name in ("stone_pickaxe", "wooden_pickaxe", "cobblestone", "cobbled_deepslate")
+            swap_items = ("stone_pickaxe", "wooden_pickaxe", *PICKS[2:], *PICK_SWAP_MATERIALS)
+            swap = next((name for name in swap_items
                          if name != stored and bag[name]), None)
             if swap:
                 return Action("equip", {"item": swap, "slot": "off-hand"},
@@ -327,6 +333,9 @@ class Strategy:
         action = primary.action
         if action.name != "dig" or not action.item or action.block in {"crafting_table", "furnace"}:
             return [primary]
+        stone_stairs = action.item == "@stone" and self.enclosed_mining and self.probe.cube_batch
+        if stone_stairs and self.stone_step and self.stone_step[0] == cell(snap.pos):
+            return [primary]
         hits = self.probe.recent_visible(snap, action.block)
 
         x, y, z = cell(snap.pos)
@@ -334,6 +343,7 @@ class Strategy:
         points = [action.evidence]
         for _, point in hits:
             if (point in (action.evidence, support) or eye_distance(snap, point) > 4.1
+                    or (stone_stairs and point[1] < y)
                     or self.probe.deferred("dig", point) or self.probe.deferred("approach", point)):
                 continue
             if (action.block in MINE_ORES or (self.probe.cube_batch and action.block in STONE)) and not (
@@ -837,7 +847,10 @@ class Strategy:
 
     async def gather(self, snap, inventory, bag, item, *, pick_up=True, local_only=False):
         types, tier = GATHER[item]
-        if self.allow_pickup and pick_up and not local_only:
+        home = cell(snap.pos)
+        stone_stairs = item == "@stone" and self.enclosed_mining and self.probe.cube_batch
+        finishing_stair = stone_stairs and self.stone_step and self.stone_step[0] == home
+        if self.allow_pickup and pick_up and not local_only and not finishing_stair:
             pickup = await self.pickup(snap, item)
             if pickup:
                 return pickup
@@ -846,6 +859,10 @@ class Strategy:
             if local_only:
                 return None
             return await self.need(snap, inventory, bag, PICKS[tier - 1], 1, (item,))
+        if stone_stairs and not local_only and snap.status.get("on_ground") and (
+                await self.probe.floor_check(snap, home)).safe:
+            if step := await self.descend(snap, inventory, bag, item=item):
+                return step
         seek_coal = (self.enclosed_mining and item in {"raw_iron", "diamond"}
                      and bag["coal"] < MINING_COAL_RESERVE)
         scan_types = types | GATHER["coal"][0] if seek_coal else types
@@ -857,7 +874,7 @@ class Strategy:
             else:
                 hits = await self.probe.ore_candidates(snap, scan_types)
         elif item == "@stone" and self.probe.cube_batch:
-            if local_only:
+            if local_only or stone_stairs:
                 hits = self.probe.mineral_hits(snap, scan_types)
             else:
                 hits = await self.probe.ore_candidates(snap, scan_types)
@@ -878,13 +895,15 @@ class Strategy:
         for name, point in hits:
             if self.probe.deferred("dig", point) or self.probe.deferred("approach", point):
                 continue
-            if point == (cell(snap.pos)[0], cell(snap.pos)[1] - 1, cell(snap.pos)[2]):
+            if point == (home[0], home[1] - 1, home[2]):
                 continue
             distance = eye_distance(snap, point)
             if item == "diamond" and name not in types and distance > 3.3:
                 continue
             if distance > 4.1:
                 distant.append(point)
+                continue
+            if stone_stairs and point[1] < home[1]:
                 continue
             if (name in MINE_ORES or item == "@planks" or (self.probe.cube_batch and name in STONE)) and not (
                     await self.safe_ore_face(snap, point)):
@@ -896,24 +915,22 @@ class Strategy:
             if required_tier:
                 held = (inventory.get("held") or {}).get("name")
                 if held not in PICKS[required_tier - 1:]:
-                    if restore_pick and not any(bag[name] for name in PICKS[required_tier - 1:]):
-                        return restore_pick
                     if pick := next((n for n in PICKS[required_tier - 1:] if bag[n]), None):
                         return Action("equip", {"item": pick, "slot": "hand"}, "装备对应镐", "held", pick)
+                    if pick := self.restore_mining_pick(inventory, bag, required_tier):
+                        return pick
                     continue
             expected = name if item in {"@log", "@planks"} else collected
             return self.dig_action(point, name, expected, LABELS.get(collected, "采集材料"))
         if local_only:
             return None
+        if stone_stairs:
+            self.probe.defer("explore", home)
+            self.blocked_reason = "附近没有通过检查的下行台阶或可就地开采的石料"
+            return None
         if item == "@stone" and self.probe.cube_batch:
             if shallow := await self.expose_stone(snap, inventory, bag):
                 return shallow
-            if self.controlled_collection and snap.status.get("is_day") is True:
-                x, y, z = cell(snap.pos)
-                ground = await self.probe.block(snap, (x, y - 1, z))
-                if ground.get("name") in STAIR_EARTH:
-                    if step := await self.descend(snap, inventory, bag, item="@stone"):
-                        return step
         for point in distant:
             if item == "@planks":
                 continue
@@ -987,16 +1004,22 @@ class Strategy:
         action = move(point, description)
         return replace(action, args={**action.args, "timeout": 5000})
 
-    async def pickup(self, snap, item):
+    def record_mined_drop(self, action, before_count):
+        if action.item in MINERAL_DROPS:
+            self.mined_drop = action.item, tuple(action.evidence), before_count, time.monotonic()
+
+    async def pickup(self, snap, item, *, near=None):
         try:
-            result = await self.api.observe("get_entities", {"types": ["item"], "radius": 6})
+            drops = await self.probe.dropped_items(snap)
         except GameError:
             return None
-        for entity in result.get("entities", ()):
+        for entity in drops:
             stack = entity.get("item") or ""
             name, separator, count = stack.rpartition("x")
             pos = position(entity.get("pos"))
             if not (pos and separator and count.isdigit() and int(count)):
+                continue
+            if near is not None and (name != item or math.dist(pos, stand_position(near)) > 2.5):
                 continue
             wanted = bool(stock({name: 1}, item))
             along_route = (self.controlled_collection and item == "diamond" and name in {"raw_iron", "coal"}
@@ -1006,7 +1029,7 @@ class Strategy:
             point = cell(pos)
             if self.controlled_collection and name in MINERAL_DROPS | PLANKS:
                 if stand := await self.mineral_pickup_stand(snap, pos):
-                    return move(stand, "从确认安全的站位拾取矿物")
+                    return replace(move(stand, f"从确认安全的站位拾取 {name}"), item=name)
                 continue
             if (self.enclosed_mining and item in {"raw_iron", "diamond", "coal"}
                     and point not in self.probe.walked):
@@ -1022,26 +1045,29 @@ class Strategy:
         return None
 
     async def mineral_pickup_stand(self, snap, dropped):
-        if (not snap.status.get("on_ground") or snap.status.get("in_water")
+        if (not snap.status.get("on_ground") or snap.status.get("in_water") or snap.status.get("submerged")
                 or math.dist(snap.pos, dropped) > 3.5):
             return None
         home = cell(snap.pos)
         x, y, z = cell(dropped)
         choices = [(x + dx, y, z + dz) for dx, dz in ((0, 0), *CARDINAL)]
-        for stand in sorted(choices, key=lambda point: math.dist(snap.pos, stand_position(point))):
-            if (math.dist(stand_position(stand), dropped) > 1.15 or unsafe_destination(snap, stand)
+        for stand in sorted(choices, key=lambda point: (math.dist(stand_position(point), dropped),
+                                                       math.dist(snap.pos, stand_position(point)))):
+            dx, dy, dz = (axis - current for axis, current in zip(stand, home))
+            steps = abs(dx) + abs(dz)
+            if (abs(dy) > 1 or math.dist(stand_position(stand), dropped) > 1.15 or unsafe_destination(snap, stand)
                     or not self.probe.waypoint_available(snap, stand)):
                 continue
+            if stand not in self.probe.walked and steps != 1:
+                # 新站位只走相邻一级台阶，或安全探路确认的直线两格平地。
+                if dy or steps != 2 or (dx and dz):
+                    continue
+                halfway = (home[0] + dx // 2, home[1], home[2] + dz // 2)
+                if unsafe_destination(snap, halfway):
+                    continue
             route = await self.probe.approach(snap, stand)
             if route != stand or not (await self.probe.floor_check(snap, stand)).safe:
                 continue
-            if stand not in self.probe.walked:
-                sx, sy, sz = stand
-                if abs(sx - home[0]) + abs(sz - home[2]) != 1:
-                    continue
-                roof = await self.probe.block(snap, (sx, sy + 2, sz))
-                if not solid_ground(roof.get("name")) or wet_block(roof):
-                    continue
             if stand[1] > home[1] and not await self.probe.step_up_clearance(snap, stand):
                 continue
             if stand[1] < home[1]:
@@ -1071,13 +1097,14 @@ class Strategy:
     async def prepare_mining_wood(self, snap, inventory, bag):
         if self.mining_wood_ready or not self.enclosed_mining or not snap.status.get("on_ground"):
             return None
-        if 4 * stock(bag, "@log") + stock(bag, "@planks") < MINING_WOOD_RESERVE:
+        logs = stock(bag, "@log")
+        if logs < MINING_LOG_RESERVE:
             x, y, z = cell(snap.pos)
             overhead = (await self.probe.block(snap, (x, y + 3, z))).get("name") or ""
             if overhead in PASSABLE or overhead.endswith(("_leaves", "_log")):
                 action = await self.gather(snap, inventory, bag, "@log", pick_up=False)
                 if action:
-                    return replace(action, summary=f"下矿前备木料，{action.summary}")
+                    return replace(action, summary=f"下矿前备木料（{logs}/{MINING_LOG_RESERVE} 个原木），{action.summary}")
         self.mining_wood_ready = True
         return None
 
@@ -1181,6 +1208,8 @@ class Strategy:
         x, y, z = cell(snap.pos)
         if not snap.status.get("on_ground"):
             return None
+        if item == "@stone" and (preparation := await self.prepare_mining_wood(snap, inventory, bag)):
+            return preparation
         if self.detour_heading and self.detour_heading[0] != y:
             self.detour_heading = None
         dig_route_ores = self.buried_routes or item == "diamond"
@@ -1188,6 +1217,15 @@ class Strategy:
         if self.buried_routes and self.enclosed_mining and bag["coal"] < MINING_COAL_RESERVE:
             ores = ores | GATHER["coal"][0]
         excavatable = STAIR_BLOCKS | MINE_ORES.keys() if dig_route_ores else STAIR_BLOCKS
+        collect_stone = item == "@stone"
+        home = (x, y, z)
+        preferred = None
+        if collect_stone and self.stone_step:
+            start, landing = self.stone_step
+            if home == start:
+                preferred = landing
+            elif home == landing:
+                preferred = (x + landing[0] - start[0], y - 1, z + landing[2] - start[2])
         stairs = []
         for dx, dz in CARDINAL:
             point = (x + dx, y - 1, z + dz)
@@ -1205,7 +1243,7 @@ class Strategy:
             if (site.safe and ceiling in PASSABLE and (not self.enclosed_mining
                     or await self.probe.covered_mining_stand(snap, point)
                     or await self.probe.surface_mining_step(snap, point))):
-                stairs.append((1, point, None))
+                stairs.append((1, point, point, None))
                 continue
             if self.enclosed_mining and not (await self.probe.enclosed_mining_step(snap, point)
                                              or await self.probe.surface_mining_step(snap, point)):
@@ -1218,14 +1256,20 @@ class Strategy:
             for tile, block in column:
                 if block in excavatable:
                     priority = await self.excavation_priority(snap, column, ores)
-                    stairs.append((priority, tile, block))
+                    stairs.append((priority, point, tile, block))
                     break
-        for _, point, block in sorted(stairs, key=lambda option: (
-                option[0], math.dist(option[1], toward) if toward else 0)):
-            if block is None:
-                return move(point, "循有支撑的低处入口探路")
-            if action := await self.dry_cut(snap, inventory, bag, point, block, "开凿有支撑的下行台阶"):
+        for _, landing, point, block in sorted(stairs, key=lambda option: (
+                option[1] != preferred, option[0], math.dist(option[2], toward) if toward else 0)):
+            action = (move(landing, "循有支撑的低处入口探路") if block is None else
+                      await self.dry_cut(snap, inventory, bag, point, block, "开凿有支撑的下行台阶",
+                                         collect_stone=collect_stone))
+            if action:
+                if collect_stone:
+                    self.stone_step = (home, landing)
                 return action
+        if collect_stone:
+            self.stone_step = None
+            return None
 
         # 绕过水层或空洞时保留底板。平路封闭后，可以抬高一格寻找干燥岩层。
         self.probe.defer("mining_detour", (x, y, z), 90)
@@ -1299,7 +1343,7 @@ class Strategy:
                 return 0
         return 2
 
-    async def dry_cut(self, snap, inventory, bag, point, block, description):
+    async def dry_cut(self, snap, inventory, bag, point, block, description, *, collect_stone=False):
         if self.probe.deferred("dig", point) or eye_distance(snap, point) > 4.1:
             return None
         x, y, z = point
@@ -1310,6 +1354,8 @@ class Strategy:
         if blocks[-1]["name"] in {"sand", "red_sand", "gravel"}:
             return None
         drop, tier = MINE_ORES.get(block, ("", 1 if block in STAIR_ROCK else 0))
+        if collect_stone and block in STONE:
+            drop = "@stone"
         if drop and not await self.safe_ore_face(snap, point):
             return None
         if self.controlled_collection and drop in MINERAL_DROPS and math.dist(snap.pos, point) > 4:
@@ -1320,7 +1366,11 @@ class Strategy:
             if not pick:
                 return self.restore_mining_pick(inventory, bag, tier)
             return Action("equip", {"item": pick, "slot": "hand"}, "装备开路用镐", "held", pick)
-        summary = LABELS.get(drop, "采集矿物") if drop else description
+        summary = description
+        if drop == "@stone":
+            summary = f"{description}并收集石料"
+        elif drop:
+            summary = LABELS.get(drop, "采集矿物")
         return self.dig_action(point, block, drop, summary)
 
     def dig_action(self, point, block, item, summary):

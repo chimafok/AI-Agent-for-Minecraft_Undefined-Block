@@ -283,6 +283,11 @@ class Executor:
                     observed_after = self.observer.clock()
                     self.observer.invalidate_inventory()
             reason = "位置未确认变化" if action.verify == "move" else None
+            latest = self.observer.latest
+            if (action.name == "move_to" and not action.emergency and latest and latest.scope == snap.scope
+                    and latest.pos and cell(latest.pos) == cell(before["pos"])
+                    and math.dist(latest.pos, before["pos"]) < 0.12):
+                self.probe.record_stalled_move(before["pos"], action.evidence)
             await self.finish(ident, action, "未确认效果", reason=reason)
             return "failed"
         finally:
@@ -299,7 +304,7 @@ class Executor:
             if kind == "break_ore" or (kind == "dig" and not action.item):
                 block = await self.probe.block(snap, tuple(action.evidence), renewed=True)
                 return block.get("name") in AIR if block else None
-            if kind in {"gain", "spend", "held", "dig", "armor", "park_pick", "fresh_pick", "offhand"}:
+            if kind in {"gain", "spend", "held", "dig", "armor", "park_pick", "fresh_pick", "offhand", "stash_spare_pick"}:
                 inventory = await self.observer.inventory(snap)
                 after = stock(count_items(inventory), action.item)
                 if kind == "held":
@@ -309,6 +314,9 @@ class Executor:
                 if kind == "park_pick":
                     pick = inventory.get("offhand") or {}
                     return pick.get("name") == action.item and worn_pick(pick)
+                if kind == "stash_spare_pick":
+                    pick = inventory.get("offhand") or {}
+                    return pick.get("name") == action.item and not worn_pick(pick)
                 if kind == "fresh_pick":
                     pick = inventory.get("held") or {}
                     return pick.get("name") == action.item and not worn_pick(pick)
@@ -375,8 +383,12 @@ class Executor:
         await self.journal.finish_action(ident, {"状态": status, "原因": reason, "耗时": elapsed})
         if status == "已确认":
             self.strategy.record_station_action(action)
-            if action.verify in {"park_pick", "fresh_pick"}:
-                self.strategy.pickaxe_swap = action.item if action.verify == "park_pick" else None
+            if action.verify == "break_ore" and (entry := self.pending.get(ident)):
+                self.strategy.record_mined_drop(action, entry["before"]["count"])
+            if action.name in {"dig", "place"}:
+                self.probe.clear_stalled_moves()
+            if action.verify == "stash_spare_pick":
+                self.strategy.stored_spare_pick = action.item
         if status == "已确认" and action.verify == "dig" and action.item == "raw_iron":
             self.confirmed_iron = True
         self.pending.pop(ident, None)

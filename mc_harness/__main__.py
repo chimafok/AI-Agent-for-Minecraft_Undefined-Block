@@ -18,6 +18,10 @@ from .strategy import ROUTES
 from .world import Observer, dimension_name
 
 
+DIAMOND_TESTS = {"mine-diamond", "mine-diamond-boots"}
+RECORDED_TESTS = DIAMOND_TESTS | {"mine-iron"}
+
+
 def boundary(value):
     try:
         dimension, *numbers = value.split(",")
@@ -63,6 +67,10 @@ def options(argv=None):
     diamond.add_argument("--from-empty", action="store_true", help="首轮确认背包和装备为空后才开始")
     diamond.set_defaults(practice=True, goal_item="diamond", goal_advancement=None, duration=math.inf,
                          start_at=None, boundary=(), conditional=())
+    boots = sub.add_parser("mine-diamond-boots", help="持续测试，确认钻石靴入包后结束")
+    boots.add_argument("--mode", choices=["rules", "hybrid"], default="hybrid", help="规划模式，默认启用模型")
+    boots.set_defaults(practice=True, goal_item="diamond_boots", goal_advancement=None, duration=math.inf,
+                       start_at=None, boundary=(), conditional=())
     check = sub.add_parser("check-connection", help="确认 Bot 能进世界，只读取状态")
     check.add_argument("--timeout", type=int, default=120, help="等待 Bot 就绪的秒数")
     sub.add_parser("report", help="读取场次报告")
@@ -164,7 +172,7 @@ async def run_live(args, journal):
                                    goal=args.goal_item, advancement=args.goal_advancement,
                                    conditional=args.conditional, from_empty=from_empty, require_empty=require_empty,
                                    buried_routes=lan,
-                                   continuous_approach=args.command == "mine-diamond",
+                                   continuous_approach=args.command in DIAMOND_TESTS,
                                    logger=None if journal.live_log is not None else print).run(start, finish)
             print(f"{result}（场次 {journal.run_id}）" if journal.live_log is not None else result)
             return result
@@ -202,7 +210,7 @@ async def main(args):
             await check_connection(args)
         return 0
 
-    if args.command in {"mine-iron", "mine-diamond"}:
+    if args.command in RECORDED_TESTS:
         with lease(args.state_dir / "session.lock"):
             result = await run_recorded_test(args)
         return 0 if result == "目标完成" else 1

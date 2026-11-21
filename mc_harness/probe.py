@@ -115,9 +115,12 @@ class Probe:
         self.cube_ores = {}
         self.cube_stones = {}
         self.visible_cache = {}
+        self.drop_observation = (None, ())
         self.scope = None
         self.remembered = {}
         self.failed = {}
+        self.stalled_origin = None
+        self.stalled_waypoints = set()
         self.walked = deque(maxlen=24)
         self.torches = {}
 
@@ -129,7 +132,9 @@ class Probe:
             self.cube_ores.clear()
             self.cube_stones.clear()
             self.visible_cache.clear()
+            self.drop_observation = (None, ())
             self.failed.clear()
+            self.clear_stalled_moves()
             self.remembered.clear()
             self.walked.clear()
             self.torches.clear()
@@ -408,6 +413,12 @@ class Probe:
             hits.update(self.mineral_hits(snap, {name}))
         return sorted(hits, key=lambda hit: math.dist(hit[1], snap.pos))
 
+    async def dropped_items(self, snap):
+        if self.drop_observation[0] is not snap:
+            result = await self.api.observe("get_entities", {"types": ["item"], "radius": 6})
+            self.drop_observation = snap, result.get("entities", ())
+        return self.drop_observation[1]
+
     async def floor_check(self, snap, point, *, renewed=False):
         x, y, z = point
         values = await asyncio.gather(*(self.block(snap, (x, y + dy, z), renewed=renewed) for dy in (-1, 0, 1)))
@@ -524,7 +535,22 @@ class Probe:
     def waypoint_available(self, snap, point, *, retreat=False):
         # API 在距离不超过 range + 0.5 时会直接返回。
         return (math.dist(snap.pos, stand_position(point)) > WAYPOINT_RANGE + 0.5
-                and (retreat or not (self.deferred("move_to", point) or self.deferred("avoid_return", point))))
+                and (retreat or not (self.deferred("move_to", point) or self.deferred("avoid_return", point)
+                                     or (self.stalled_at(snap) and point in self.stalled_waypoints))))
+
+    def stalled_at(self, snap):
+        return self.stalled_origin == cell(snap.pos) and bool(self.stalled_waypoints)
+
+    def record_stalled_move(self, origin, point):
+        origin = cell(origin)
+        if self.stalled_origin != origin:
+            self.clear_stalled_moves()
+            self.stalled_origin = origin
+        self.stalled_waypoints.add(tuple(point))
+
+    def clear_stalled_moves(self):
+        self.stalled_origin = None
+        self.stalled_waypoints.clear()
 
     async def step_up_clearance(self, snap, point):
         x, y, z = cell(snap.pos)

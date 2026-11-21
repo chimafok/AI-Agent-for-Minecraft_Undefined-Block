@@ -204,8 +204,15 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         action = await strategy.tunnel(snap, {}, bag, "raw_iron")
         self.assertEqual((action.name, action.evidence, action.item), ("dig", log, "oak_log"))
         self.assertIn("下矿前备木料", action.summary)
+        bag["oak_log"] = 15
         bag["oak_planks"] = 4
+        self.assertEqual((await strategy.prepare_mining_wood(snap, {}, bag)).item, "oak_log")
+        bag["oak_log"] = 16
         self.assertIsNone(await strategy.prepare_mining_wood(snap, {}, bag))
+        self.assertTrue(strategy.mining_wood_ready)
+        strategy.mining_wood_ready = False
+        with patch.object(strategy, "gather", return_value=None):
+            self.assertIsNone(await strategy.prepare_mining_wood(snap, {}, Counter(oak_log=1)))
         self.assertTrue(strategy.mining_wood_ready)
 
     async def test_enclosed_mining_keeps_the_wall_next_to_an_open_cave(self):
@@ -384,7 +391,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                                         (1, -12, 0), "deepslate", "开凿台阶")
         self.assertEqual((action.name, action.block), ("dig", "deepslate"))
 
-    async def test_low_durability_prepares_and_selects_a_healthy_replacement(self):
+    async def test_low_durability_prepares_a_spare_and_uses_the_old_pick_until_it_breaks(self):
         strategy = Strategy(None, Probe(None))
         pick = "iron_pickaxe"
         old = {"name": pick, "count": 1, "slot": 36, "durability_used": 205}
@@ -398,14 +405,20 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             need.assert_awaited_once_with(snap, {"held": old, "items": [old]}, bag, pick, 2)
 
         bag[pick] = 2
-        action = await strategy.prepare_spare_pickaxe(snap, {"held": old, "items": [old, fresh]}, bag, "diamond")
-        self.assertEqual((action.args["slot"], action.verify), ("off-hand", "park_pick"))
-        strategy.pickaxe_swap = pick
-        action = await strategy.prepare_spare_pickaxe(snap, {"offhand": old, "items": [fresh]}, bag, "diamond")
-        self.assertEqual((action.args["slot"], action.verify), ("hand", "fresh_pick"))
-        strategy.pickaxe_swap = None
+        self.assertIsNone(await strategy.prepare_spare_pickaxe(snap, {"held": old, "items": [old, fresh]}, bag, "diamond"))
+        action = await strategy.prepare_spare_pickaxe(snap, {"held": old, "items": [fresh, old]}, bag, "diamond")
+        self.assertEqual((action.args["slot"], action.verify), ("off-hand", "stash_spare_pick"))
+
+        strategy.stored_spare_pick = pick
+        action = await strategy.prepare_spare_pickaxe(snap, {"held": old, "offhand": fresh, "items": [old]},
+                                                      Counter(iron_pickaxe=1), "diamond")
+        self.assertIsNone(action)
+        action = await strategy.prepare_spare_pickaxe(snap, {"offhand": fresh}, Counter(cobblestone=1), "diamond")
+        self.assertEqual(action.args, {"item": "cobblestone", "slot": "off-hand"})
+        self.assertIn("旧镐已用完", action.summary)
+        strategy.stored_spare_pick = None
         action = await strategy.prepare_spare_pickaxe(snap, {"held": old, "offhand": {"name": "shield"},
-                                                            "items": [old, fresh]}, bag, "diamond")
+                                                            "items": [fresh, old]}, bag, "diamond")
         self.assertIsNone(action)
 
     async def test_iron_upgrade_keeps_its_sticks_while_the_stone_pick_can_still_mine(self):
@@ -622,6 +635,33 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         observer.publish(status, 1)
         self.assertTrue(await check)
 
+    async def test_stationary_move_failure_remains_excluded_after_the_short_cooldown(self):
+        status = {"ready": True, "alive": True, "pos": [0.5, 65, 0.5], "on_ground": True}
+
+        async def act(name, args):
+            return {"pos": status["pos"]}
+
+        api = SimpleNamespace(session=1, act=act)
+        observer = Observer(api)
+        observer.publish(status)
+        snap = observer.latest
+        probe = Probe(api)
+        probe.enter(snap)
+        point = (1, 65, 0)
+        with tempfile.TemporaryDirectory() as directory:
+            journal = Journal(Path(directory) / "test.sqlite3", "卡点")
+            await journal.initialize()
+            executor = Executor(api, observer, probe, journal, Strategy(api, probe))
+            with (patch.object(executor, "can_send", return_value=True),
+                  patch.object(executor, "precheck", return_value=True),
+                  patch.object(observer, "status_after", return_value=status)):
+                outcome = await executor.perform(move(point, "走近石料"), snap, {}, time.monotonic() + 3)
+            self.assertEqual(outcome, "failed")
+        probe.failed.clear()
+        self.assertFalse(probe.waypoint_available(snap, point))
+        probe.clear_stalled_moves()
+        self.assertTrue(probe.waypoint_available(snap, point))
+
     async def test_inventory_snapshot_is_shared_until_an_action_changes_it(self):
         requests = 0
 
@@ -707,6 +747,55 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             view["sections"][slot] = [{"name": "raw_iron", "count": 1}]
             self.assertIsNone(await strategy.reclaim_station(snap, {}, departure))
             view["sections"][slot] = []
+
+    async def test_pickup_recovers_recently_mined_coal_on_safe_open_step_before_other_tasks(self):
+        coal = (1, 63, 0)
+        support = (1, 62, 0)
+        blocks = {(0, 63, 0): "stone", support: "stone"}
+        dropped = (1.5, 63.1, 0.5)
+        entities = []
+        scans = []
+
+        async def observe(name, args):
+            if name == "get_entities":
+                scans.append(args)
+                return {"entities": list(entities)}
+            self.assertEqual(name, "get_block")
+            return {"name": blocks.get(tuple(args["pos"]), "air")}
+
+        async def finish_action(ident, outcome):
+            self.assertEqual((ident, outcome["状态"]), (1, "已确认"))
+
+        api = SimpleNamespace(session=1, observe=observe)
+        observer = Observer(api)
+        status = {"pos": (0.5, 64, 0.5), "dimension": "overworld", "on_ground": True}
+        observer.publish(status)
+        probe = Probe(api)
+        probe.enter(observer.latest)
+        strategy = Strategy(api, probe, enclosed_mining=True, continuous_approach=True)
+        strategy.enter(observer.latest)
+        executor = Executor(api, observer, probe, SimpleNamespace(finish_action=finish_action), strategy)
+        action = strategy.dig_action(coal, "coal_ore", "coal", "采煤")
+        executor.pending[1] = {"before": {"count": 0}}
+        await executor.finish(1, action, "已确认")
+
+        self.assertEqual(await strategy.candidates(observer.latest, {}, set(), {}, goal="diamond_boots"), [])
+        self.assertIn("等待刚挖出的矿物", strategy.blocked_reason)
+        entities.append({"item": "coalx1", "pos": dropped})
+        observer.publish(status)
+        snap = observer.latest
+        candidates = await strategy.candidates(snap, {}, set(), {}, goal="diamond_boots")
+        pickup = candidates[0].action
+        self.assertEqual((pickup.name, pickup.item, pickup.evidence), ("move_to", "coal", coal))
+        self.assertIsNone(await strategy.pickup(snap, "raw_iron"))
+        self.assertEqual(len(scans), 2)
+
+        blocks[support] = "water"
+        probe.invalidate(support)
+        self.assertIsNone(await strategy.mineral_pickup_stand(snap, dropped))
+        inventory = {"items": [{"name": "coal", "count": 1}]}
+        self.assertEqual(await strategy.candidates(snap, inventory, set(), {}, goal="coal"), [])
+        self.assertIsNone(strategy.mined_drop)
 
     async def test_smelting_without_wood_uses_a_dry_coal_face(self):
         furnace, coal = (0, 64, 2), (1, 64, 0)
@@ -835,6 +924,51 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         action = await strategy.expose_stone(snap, {}, Counter(wooden_pickaxe=1))
         self.assertEqual((action.name, action.evidence), ("dig", (1, 64, 0)))
         self.assertNotEqual(action.evidence, (0, 63, 0))
+
+    async def test_stone_gather_finishes_and_walks_each_supported_stair_before_cutting_another(self):
+        rock = (1, 64, 0)
+        support = (1, 63, 0)
+        other_rock = (0, 64, -1)
+        log = (-1, 65, 0)
+        blocks = {rock: "stone", support: "stone", other_rock: "stone", log: "oak_log",
+                  (0, 65, 0): "air", (0, 66, 0): "air"}
+
+        async def observe(name, args):
+            if name == "find_blocks":
+                self.assertIn("oak_log", args["types"])
+                self.assertNotIn("stone", args["types"])
+                return {"blocks": [{"name": "oak_log", "pos": log}]}
+            point = tuple(args["pos"])
+            default = "stone" if point[1] <= 63 else "dirt" if point[1] <= 66 else "air"
+            return {"name": blocks.get(point, default)}
+
+        api = SimpleNamespace(session=1, observe=observe)
+        observer = Observer(api)
+        observer.publish({"pos": [0.5, 65, 0.5], "on_ground": True, "is_day": True, "dimension": "overworld"})
+        snap = observer.latest
+        probe = Probe(api, cube_batch=4)
+        probe.enter(snap)
+        strategy = Strategy(api, probe, allow_pickup=False, enclosed_mining=True)
+        inventory = {"held": {"name": "wooden_pickaxe"}}
+        bag = Counter(wooden_pickaxe=1, oak_log=15)
+        preparation = await strategy.gather(snap, inventory, bag, "@stone")
+        self.assertEqual((preparation.name, preparation.evidence, preparation.item), ("dig", log, "oak_log"))
+        self.assertIn("15/16", preparation.summary)
+        bag["oak_log"] += 1
+        blocks[log] = "air"
+        probe.invalidate(log)
+        for point in ((1, 66, 0), (1, 65, 0), rock):
+            action = await strategy.gather(snap, inventory, bag, "@stone")
+            self.assertEqual((action.name, action.evidence), ("dig", point))
+            blocks[point] = "air"
+            probe.invalidate(point)
+        self.assertEqual(action.item, "@stone")
+        step = await strategy.gather(snap, inventory, bag, "@stone")
+        self.assertEqual((step.name, step.evidence), ("move_to", rock))
+        self.assertEqual((await probe.floor_check(snap, rock)).cells, ("stone", "air", "air"))
+        observer.publish({**snap.status, "pos": [1.5, 64, 0.5]})
+        next_step = await strategy.gather(observer.latest, inventory, bag, "@stone")
+        self.assertEqual((next_step.name, next_step.evidence), ("dig", (2, 65, 0)))
 
     async def test_surface_approach_directly_paths_to_safe_ground_near_buried_stone(self):
         async def observe(name, args):
@@ -1054,6 +1188,58 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(rows[-1]["数据"]["原因"], "目标完成")
             self.assertEqual(world.bag["diamond"], 1)
 
+    async def test_diamond_boots_command_collects_four_diamonds_and_logs_the_craft_live(self):
+        world = DemoWorld()
+        diamonds = {(1, 64, 1), (1, 65, 1), (2, 64, -1), (2, 65, -1)}
+        world.blocks.update({point: "diamond_ore" for point in diamonds})
+        world.blocks[(0, 64, 1)] = "coal_ore"
+        world.blocks.update({(x, y, z): "stone" for x, z in ((-2, -1), (-2, 2), (-3, -2))
+                             for y in (64, 65, 66)})
+        captured = io.StringIO()
+
+        async def respond(request):
+            name = request.url.path.rsplit("/", 1)[-1]
+            if name not in {"dig", "craft"}:
+                return await world(request)
+            args = json.loads(request.content)
+            if name == "craft" and args["item"] == "diamond_boots":
+                self.assertEqual(world.bag["diamond"], 4)
+                self.assertIn("制作钻石靴 (craft)", captured.getvalue())
+            if name == "dig" and tuple(args["pos"]) in diamonds:
+                self.assertEqual(world.held, "iron_pickaxe")
+            response = await world(request)
+            if name == "dig":
+                mined = response.json().get("result", {}).get("dug")
+                drop = {"diamond_ore": "diamond", "coal_ore": "coal"}.get(mined)
+                if drop:
+                    world.bag[mined] -= 1
+                    world.bag[drop] += 1
+                    return world.ok(dug=mined, gained={drop: 1})
+            return response
+
+        @asynccontextmanager
+        async def connect(args, settings):
+            async with GameClient("http://demo/api/v1", "demo", "demo", transport=httpx.MockTransport(respond)) as api:
+                yield api
+
+        settings = {"MC_AGENT_API_URL": "http://demo/api/v1", "MC_AGENT_USERNAME": "demo", "MC_AGENT_PASSWORD": "demo"}
+        with tempfile.TemporaryDirectory() as directory:
+            args = options(["--state-dir", directory, "mine-diamond-boots", "--mode", "rules"])
+            with (patch("mc_harness.__main__.load_settings", return_value=settings),
+                  patch("mc_harness.__main__.game_connection", connect),
+                  patch("mc_harness.__main__.Observer", side_effect=lambda api: Observer(api, interval=0.025)),
+                  redirect_stdout(captured)):
+                self.assertEqual(await asyncio.wait_for(main(args), 25), 0, captured.getvalue())
+            trace = next((Path(directory) / "test-logs").glob("mine-diamond-boots-*.jsonl"))
+            rows = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+            self.assertIsNone(rows[0]["数据"]["时限秒数"])
+            self.assertNotIn("空背包开局", [row["类型"] for row in rows])
+            self.assertEqual([row["数据"]["数量"] for row in rows if row["类型"] == "合成材料进度"], list(range(5)))
+            self.assertEqual([row["数据"] for row in rows if row["类型"] == "目标入包"],
+                             [{"物品": "diamond_boots", "数量": 1}])
+            self.assertEqual(rows[-1]["数据"]["原因"], "目标完成")
+            self.assertEqual(world.bag["diamond_boots"], 1)
+
     async def test_diamond_route_recovers_iron_from_a_low_alcove_using_an_adjacent_safe_stand(self):
         blocks = {(0, 63, 0): "stone", (1, 63, 0): "stone", (2, 63, 0): "stone",
                   (2, 65, 0): "stone", (1, 66, 0): "stone"}
@@ -1138,9 +1324,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             await journal.score([("progress", start, 5), ("progress", start + 1, 5)])
             self.assertEqual((await journal.report())["草案原始分"], 5)
 
-    async def test_diamond_excavation_reserves_iron_pick_until_a_safe_diamond_face(self):
+    async def test_diamond_excavation_reserves_highest_pick_until_a_safe_diamond_face(self):
         ore = (1, -5, 0)
-        iron = {"name": "iron_pickaxe", "count": 1, "durability_used": 150}
         stone = {"name": "stone_pickaxe", "count": 1}
 
         async def observe(name, args):
@@ -1156,14 +1341,39 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         probe.enter(snap)
         strategy = Strategy(api, probe, allow_pickup=False)
         ordinary = Action("dig", {}, "开凿石层", "dig", block="stone")
-        with patch.object(strategy, "need", return_value=ordinary):
-            result = await strategy.candidates(snap, {"items": [iron, stone]}, set(), {}, goal="diamond")
-        self.assertEqual(result[0].action.args, {"item": "iron_pickaxe", "slot": "off-hand"})
-        inventory = {"items": [stone], "held": stone, "offhand": iron}
-        action = await strategy.gather(snap, inventory, Counter(stone_pickaxe=1), "diamond")
-        self.assertEqual(action.args, {"item": "stone_pickaxe", "slot": "off-hand"})
+        for name in ("iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe"):
+            with self.subTest(pick=name):
+                highest = {"name": name, "count": 1}
+                with patch.object(strategy, "need", return_value=ordinary):
+                    result = await strategy.candidates(snap, {"items": [highest, stone]}, set(), {}, goal="diamond")
+                self.assertEqual(result[0].action.args, {"item": name, "slot": "off-hand"})
+                inventory = {"items": [stone], "held": stone, "offhand": highest}
+                action = await strategy.gather(snap, inventory, Counter(stone_pickaxe=1), "diamond")
+                self.assertEqual(action.args, {"item": "stone_pickaxe", "slot": "off-hand"})
+                restored = {"items": [highest], "held": highest, "offhand": stone}
+                mining = await strategy.gather(snap, restored, Counter({name: 1}), "diamond")
+                with patch.object(strategy, "need", return_value=mining):
+                    result = await strategy.candidates(snap, restored, set(), {}, goal="diamond")
+                self.assertEqual((result[0].action.name, result[0].action.evidence), ("dig", ore))
 
-    async def test_worn_stone_pick_restores_iron_instead_of_leaving_to_get_wood(self):
+    async def test_mining_keeps_highest_pick_offhand_when_another_can_harvest(self):
+        strategy = Strategy(None, Probe(None))
+        netherite = {"name": "netherite_pickaxe", "count": 1}
+        diamond = {"name": "diamond_pickaxe", "count": 1}
+        stone = {"name": "stone_pickaxe", "count": 1}
+        ore = Action("dig", {}, "采钻石", "dig", block="diamond_ore")
+        bag = Counter(netherite_pickaxe=1, diamond_pickaxe=1, stone_pickaxe=1)
+        inventory = {"items": [diamond, stone, netherite], "held": diamond}
+        action = strategy.keep_highest_pick_in_offhand(ore, inventory, bag)
+        self.assertEqual(action.args, {"item": "netherite_pickaxe", "slot": "off-hand"})
+        bag["netherite_pickaxe"] = 0
+        self.assertIs(strategy.keep_highest_pick_in_offhand(ore, {"offhand": netherite}, bag), ore)
+        bag["netherite_pickaxe"] = 1
+        action = strategy.keep_highest_pick_in_offhand(ore, {"offhand": {"name": "cobblestone"}}, bag)
+        self.assertEqual(action.args, {"item": "netherite_pickaxe", "slot": "off-hand"})
+        self.assertIs(strategy.keep_highest_pick_in_offhand(ore, {"offhand": {"name": "shield"}}, bag), ore)
+
+    async def test_worn_stone_pick_prepares_a_spare_without_taking_reserved_iron(self):
         strategy = Strategy(None, Probe(None))
         stone = {"name": "stone_pickaxe", "count": 1, "durability_used": 108}
         iron = {"name": "iron_pickaxe", "count": 1, "durability_used": 25}
@@ -1171,7 +1381,26 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         bag = Counter(stone_pickaxe=1)
         with patch.object(strategy, "need", return_value=move((0, 12, 0), "找木料")):
             action = await strategy.prepare_spare_pickaxe(None, inventory, bag, "diamond")
-        self.assertEqual(action.args, {"item": "stone_pickaxe", "slot": "off-hand"})
+        self.assertEqual(action.name, "move_to")
+        self.assertIn("准备备用镐", action.summary)
+
+    async def test_worn_stone_pick_keeps_iron_stored_without_alternating(self):
+        stone = {"name": "stone_pickaxe", "count": 1, "durability_used": 108}
+        spare = {"name": "stone_pickaxe", "count": 1}
+        iron = {"name": "iron_pickaxe", "count": 1, "durability_used": 25}
+        snap = SimpleNamespace(scope=(1, "mock", "overworld", None), status={})
+        strategy = Strategy(None, Probe(None))
+        ordinary = Action("dig", {}, "开凿石层", "dig", block="stone")
+        with patch.object(strategy, "need", return_value=ordinary):
+            before = {"items": [stone, spare], "held": stone, "offhand": iron}
+            candidates = await strategy.candidates(snap, before, set(), {}, goal="diamond_boots")
+            self.assertEqual(candidates[0].action, ordinary)
+
+            after = {"items": [iron, spare], "held": iron, "offhand": stone}
+            candidates = await strategy.candidates(snap, after, set(), {}, goal="diamond_boots")
+            self.assertEqual(candidates[0].action.args, {"item": "iron_pickaxe", "slot": "off-hand"})
+            candidates = await strategy.candidates(snap, before, set(), {}, goal="diamond_boots")
+            self.assertEqual(candidates[0].action, ordinary)
 
     async def test_diamond_search_picks_up_iron_along_the_way_without_chasing_it(self):
         ore = (1, -5, 0)

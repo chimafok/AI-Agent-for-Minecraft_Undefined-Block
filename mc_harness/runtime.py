@@ -7,7 +7,7 @@ from pathlib import Path
 from .api import GameError
 from .execution import Executor
 from .safety import HOSTILE_REASONS, RANGED_REASONS, danger
-from .strategy import Strategy, action_key, stock
+from .strategy import DIAMOND_GOALS, RECIPES, Strategy, action_key, stock
 from .world import cell, count_items
 
 SCORE_TABLE = json.loads(Path(__file__).with_name("score_v2.json").read_text(encoding="utf-8"))
@@ -104,6 +104,8 @@ class Runtime:
         checked_inventory = not self.from_empty and (
             not self.require_empty or await self.journal.has_event("空背包开局"))
         noticed_diamonds = set()
+        boots_diamonds_needed = RECIPES["diamond_boots"][1]["diamond"] if self.goal == "diamond_boots" else 0
+        last_diamond_count = None
         cover_deadline = 0
         try:
             await self.journal.event("启动", 模式="定向" if self.goal or self.advancement else "计分")
@@ -227,7 +229,11 @@ class Runtime:
                         await self.sync_progress(current, start, finish)
                     except GameError as exc:
                         await self.journal.event("进度观察失败", 原因=exc.code)
-                    if self.goal == "diamond":
+                    if boots_diamonds_needed and bag["diamond"] != last_diamond_count:
+                        last_diamond_count = bag["diamond"]
+                        await self.journal.event("合成材料进度", 物品="diamond", 数量=last_diamond_count,
+                                                 需求=boots_diamonds_needed)
+                    if self.goal in DIAMOND_GOALS:
                         hits = self.probe.mineral_hits(current, {"diamond_ore", "deepslate_diamond_ore"})
                         new = [(name, point) for name, point in hits
                                if (current.scope, point) not in noticed_diamonds]
