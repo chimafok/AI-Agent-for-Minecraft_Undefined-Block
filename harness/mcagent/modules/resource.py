@@ -343,7 +343,7 @@ MANUAL_GRID_NAMES = {"crafting_table": True, "stick": True,
 
 
 # Rough y of each ore layer; the agent walks down before searching.
-ORE_Y = {"iron_ore": 14, "raw_iron": 14, "diamond": -54,
+ORE_Y = {"iron_ore": 14, "raw_iron": 14, "stone": 50, "cobblestone": 50, "diamond": -54,
          "gold_ore": -16, "redstone_ore": -54}
 
 
