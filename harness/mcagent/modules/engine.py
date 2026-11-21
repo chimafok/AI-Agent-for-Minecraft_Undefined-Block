@@ -994,6 +994,19 @@ class Engine:
                                                "timeout_ms": 3000})
                     except Exception:  # noqa: BLE001
                         pass
+                # A tree drop often lands inside the leaf canopy: clear the
+                # leaf block above the chopped log so the item can fall out.
+                if (outcome.get("status") == "success"
+                        and isinstance(cell, list) and len(cell) == 3):
+                    above = [int(cell[0]), int(cell[1]) + 1, int(cell[2])]
+                    try:
+                        above_name = str((self.api.observe(
+                            "get_block", {"pos": above}) or {}).get("name")
+                            or "")
+                    except (MinecraftError, TransportError, ValueError):
+                        above_name = ""
+                    if "leaves" in above_name:
+                        self._call("dig", {"pos": above, "collect": True})
                 # Either we broke it or it was not there any more; in both
                 # cases the cached coordinate is useless now and keeping it
                 # makes the planner dig the same air block forever.

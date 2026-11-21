@@ -633,6 +633,44 @@ def mob_penalty(snapshot, pos, radius: float = 8.0) -> float:
     return penalty
 
 
+LEAVES = ("oak_leaves", "birch_leaves", "spruce_leaves", "jungle_leaves",
+          "acacia_leaves", "dark_oak_leaves", "mangrove_leaves",
+          "cherry_leaves", "pale_oak_leaves", "azalea_leaves",
+          "flowering_azalea_leaves", "mangrove_roots")
+
+
+def clearance_candidates(snapshot) -> list[Candidate]:
+    """Dig the leaf/block that hides the log we are trying to reach.
+
+    A trunk with a leaf canopy on top cannot be chopped from below and the
+    log drop can end up stuck in the leaves; clearing the cell above the
+    target first is how a player does it.
+    """
+    board = getattr(snapshot, "board", None)
+    model = getattr(snapshot, "world_model", None)
+    counts = (snapshot.data.get("inventory") or {}).get("counts") or {}
+    if board is None or model is None:
+        return []
+    pos = (snapshot.data.get("status") or {}).get("pos")
+    if not isinstance(pos, list):
+        return []
+    out = []
+    for block in board.drops()[:4]:
+        cell = block.get("pos")
+        name = str(block.get("name") or "")
+        if not cell or name not in BLOCKS_FOR.get("log", ()):
+            continue
+        if board.failure("dig", cell):
+            continue
+        above = [int(cell[0]), int(cell[1]) + 1, int(cell[2])]
+        nearby = model.get(above)
+        if nearby in LEAVES:
+            out.append(Candidate("dig", {"pos": above, "collect": True},
+                                 87.0, f"clear {nearby} above the log",
+                                 "clear"))
+    return out
+
+
 def cached_gather_candidates(snapshot) -> list[Candidate]:
     """Turn a remembered find_blocks hit into a dig.
 
@@ -719,6 +757,7 @@ def candidates(snapshot, board=None, task=None) -> list[Candidate]:
     items.extend(route_candidates(snapshot, task))
     items.extend(supply_candidates(snapshot))
     items.extend(tool_candidates(snapshot))
+    items.extend(clearance_candidates(snapshot))
     items.extend(cached_gather_candidates(snapshot))
     items.extend(reclaim_station_candidates(snapshot, task))
     items.extend(gather_candidates(snapshot))
