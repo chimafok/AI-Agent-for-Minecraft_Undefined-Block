@@ -237,8 +237,12 @@ class Engine:
                 if action == "wait":
                     action = None
                 if action:
+                    # Record the model's reasoning BEFORE acting: if the
+                    # pre-check refuses the action, the log still shows what
+                    # the model wanted (nothing is silently discarded).
                     self.record({"type": "model_decision", "step": self.step,
-                                 "action": action, "args": model_args})
+                                 "action": action, "args": model_args,
+                                 "reason": decision.get("reason")})
                     self._show("B", 计划=f"模型：{action}", 理由="规则未覆盖",
                                参数=model_args)
                     self._run_locked("action", (action, model_args))
