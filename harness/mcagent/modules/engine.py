@@ -811,15 +811,27 @@ class Engine:
             self._note_wander_result(action, outcome)
             if action == "dig" and err in ("unsafe_floor", "lava_nearby",
                                            "nothing_to_dig", "not_diggable"):
-                # Terrain-refused digs must be remembered, otherwise the
-                # planner re-proposes the same unsafe cell every tick (178
-                # identical unsafe_floor refusals in one run).
+                # A refused dig is not retried: report it to the failure module
+                # (already recorded in _handle_failure), remember the cell for
+                # the backoff, AND drop it from the target cache so the planner
+                # has to pick a different block next tick.
                 cell = (args or {}).get("pos")
                 if isinstance(cell, list) and len(cell) == 3:
                     try:
                         self.board.remember_failure("dig", cell, err)
                     except Exception:  # noqa: BLE001
                         pass
+                    try:
+                        self.board.forget_drop(cell)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    if self.world is not None:
+                        try:
+                            self.world.forget(cell)
+                        except Exception:  # noqa: BLE001
+                            pass
+                    self.record({"type": "dig_refused", "step": self.step,
+                                 "pos": cell, "code": err})
             if action == "dig":
                 # Either we broke it or it was not there any more; in both
                 # cases the cached coordinate is useless now and keeping it

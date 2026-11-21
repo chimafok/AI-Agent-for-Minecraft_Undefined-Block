@@ -119,7 +119,10 @@ def evaluate(snapshot, *, api=None, check_sight: bool = False) -> Threat:
     if not hostiles:
         for event in (world.get("events") or {}).get("events") or []:
             if event.get("type") == "hurt":
-                return Threat("mid", 45, "observe", None, 0,
+                # Damage with nothing visible is usually fall/fire/suffocation,
+                # not a fight: keep it a weak signal (10% of the old 45) so the
+                # bot does not stop working over ambient damage.
+                return Threat("low", 9, "observe", None, 0,
                               "took damage but no mob in sight")
         return Threat()
 
