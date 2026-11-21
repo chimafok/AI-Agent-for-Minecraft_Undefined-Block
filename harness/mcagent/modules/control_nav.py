@@ -1174,7 +1174,20 @@ class Controller:
                                                       above[2]])
                     here = self._pos()
                     if here is None or dist_h(here, above) > 2.5:
-                        # we are not on top of the shaft: do not dig sideways
+                        # not on top of the shaft.  If the target is close and
+                        # just buried under ground cover, open it in place.
+                        pos2 = self._pos()
+                        if (pos2 is not None
+                                and dist_h(pos2, cell) <= 4.5):
+                            for dy in (2, 1, 0):
+                                c = [x, y + dy, z]
+                                cname = _name(self.api, c)
+                                if cname in AIR:
+                                    continue
+                                if not can_drop(cname, self._counts()):
+                                    return
+                                self.dig(c, max_s=DIG_TIMEOUT_S)
+                            return
                         return
         # stage 2: dig straight down, clearing the next step each time
         for _ in range(40):
