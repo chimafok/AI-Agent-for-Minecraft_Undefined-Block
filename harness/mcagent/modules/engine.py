@@ -987,7 +987,10 @@ class Engine:
                 cell = (args or {}).get("pos")
                 if isinstance(cell, list) and len(cell) == 3:
                     try:
-                        self._call("move_to", {"pos": cell, "range": 1,
+                        # range 0: stand on the block cell itself.  Item
+                        # pickup radius is tight (about one block), and a
+                        # range=1 stop kept the cobblestone on the ground.
+                        self._call("move_to", {"pos": cell, "range": 0,
                                                "timeout_ms": 3000})
                     except Exception:  # noqa: BLE001
                         pass
@@ -1024,10 +1027,14 @@ class Engine:
                     except Exception:  # noqa: BLE001
                         pass
                 self._handle_failure(action, error)
+            _res = outcome.get("result")
             self.record({"type": "action", "step": self.step,
                          "action": action, "args": args,
                          "status": outcome.get("status"),
-                         "error": outcome.get("error")})
+                         "error": outcome.get("error"),
+                         "result": (_res if isinstance(_res, (dict, list, str,
+                                                             int, float))
+                                    else None)})
             error = outcome.get("error") or {}
             result = outcome.get("status")
             reason = None
