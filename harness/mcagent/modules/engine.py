@@ -289,6 +289,18 @@ class Engine:
         # In water the walk controller only bobs in place; swim to the shore
         # before doing anything else.
         swim_status = self._live_status or world.get("status") or {}
+        # The API status has no feet/head block fields, so probe them directly.
+        # Everything below (water, magma, lava) depends on this being correct.
+        probe_pos = swim_status.get("pos")
+        if isinstance(probe_pos, list) and len(probe_pos) == 3:
+            px, py, pz = (int(v) for v in probe_pos)
+            for offset, key in ((-1, "feet"), (0, "head")):
+                try:
+                    cell = self.api.observe("get_block",
+                                            {"pos": [px, py + offset, pz]}) or {}
+                    swim_status[key] = str(cell.get("name") or "")
+                except (MinecraftError, TransportError, ValueError):
+                    pass
         oxygen = swim_status.get("oxygen")
         in_water = (swim_status.get("in_water") or swim_status.get("swimming")
                     or (isinstance(oxygen, (int, float)) and oxygen < 300))
