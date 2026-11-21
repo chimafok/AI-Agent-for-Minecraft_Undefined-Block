@@ -707,20 +707,33 @@ class Controller:
                     # cannot break the blocker: step closer and retry once
                     self.move_to(pos, timeout_s=min(6.0, max_s))
         self._look_at(pos)
+        last_error = None
+        attempts = 0
         while self.r.clock() < deadline:
+            attempts += 1
+            here = self._pos()
+            if here is not None and dist(here, pos) > DIG_REACH:
+                # step closer, up to twice: the server dig has a 4.5 reach and
+                # a timeout loop usually means we were simply too far away
+                if attempts <= 2:
+                    self.move_to(pos, timeout_s=min(6.0, max_s))
             out = self._call("dig", {"pos": list(pos), "collect": True})
-            if out.get("status") == "success":
-                if _block(self.api, pos) in AIR:
-                    self._pickup(pos)
-                    return {"status": "success",
-                            "result": {"dug": name, "pos": pos}}
-            if self.r.clock() + 1.0 < deadline:
-                self.r.sleep(1.0)
+            last_error = (out.get("error") or {}).get("code")
+            if out.get("status") == "success" and _block(self.api, pos) in AIR:
+                self._pickup(pos)
+                return {"status": "success",
+                        "result": {"dug": name, "pos": pos,
+                                   "attempts": attempts}}
             if _block(self.api, pos) in AIR:
                 self._pickup(pos)
                 return {"status": "success",
-                        "result": {"dug": name, "pos": pos}}
-        return _failed("dig_timeout", f"{name} at {pos} still there")
+                        "result": {"dug": name, "pos": pos,
+                                   "attempts": attempts}}
+            if self.r.clock() + 1.0 < deadline:
+                self.r.sleep(1.0)
+        return _failed("dig_timeout",
+                       f"{name} at {pos} still there "
+                       f"(last_error={last_error}, attempts={attempts})")
 
     def _pickup(self, pos):
         try:
