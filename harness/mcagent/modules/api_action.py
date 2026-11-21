@@ -490,13 +490,25 @@ class ActionRunner:
                     dist = ((pos[0] - here[0]) ** 2
                             + (pos[1] - here[1]) ** 2
                             + (pos[2] - here[2]) ** 2) ** 0.5
-            if dist is not None and dist > 4:
-                # Reach is about 4.5 blocks (and vertical distance counts):
-                # anything farther must be walked to, otherwise the dig answers
-                # out_of_reach forever.
-                walked = self._call("move_to", {"pos": pos, "range": 2})
+            if dist is not None and dist > 2:
+                # Walk CLOSE before digging (not just within reach): the drop
+                # lands where the block was and pickup radius is tiny, so a
+                # dig from 4 blocks away is a guaranteed lost cobblestone.
+                walked = self._call("move_to", {"pos": pos, "range": 1})
                 if walked.get("status") != "success":
                     return walked
+                try:
+                    close = self.api.observe("status", None) or {}
+                    here2 = close.get("pos")
+                except (MinecraftError, TransportError, ValueError):
+                    here2 = None
+                if isinstance(here2, list) and len(here2) == 3:
+                    gap = ((pos[0] - here2[0]) ** 2
+                           + (pos[1] - here2[1]) ** 2
+                           + (pos[2] - here2[2]) ** 2) ** 0.5
+                    if gap > 2.5:
+                        return _failed("too_far",
+                                       f"cannot get close enough to {pos}")
             out = self._call(action, args)
             # The drop does not teleport into the bag: walking onto the block
             # it came from is what actually collects it.
