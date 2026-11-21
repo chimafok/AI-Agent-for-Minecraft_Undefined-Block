@@ -1,4 +1,4 @@
-# Run the module agent and watch it live: returns as soon as it finishes,
+﻿# Run the module agent and watch it live: returns as soon as it finishes,
 # exits, or stalls - no fixed sleep.
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File harness\run_and_watch.ps1 -Goal diamond -Steps 20 -Seconds 300
@@ -39,6 +39,8 @@ if (-not $log) { Write-Host "RESULT: launch_failed (no log file)"; exit 2 }
 Write-Host "watching: $($log.Name)"
 
 $lastSize = -1
+$lastCpu = -1
+$lastProc = $null
 $lastGrow = Get-Date
 $lastLines = 0
 $started = Get-Date
@@ -49,20 +51,30 @@ while ($true) {
         (Get-CimInstance Win32_Process -Filter "ProcessId=$($_.Id)").CommandLine -match "mcagent"
     }
     $size = (Get-Item $log.FullName -ErrorAction SilentlyContinue).Length
-    if ($size -ne $lastSize) {
-        $lastSize = $size
+    $cpu = 0.0
+    if ($proc) { try { $cpu = [double]$proc.CPU } catch { $cpu = 0.0 } }
+    $logMoved = ($size -ne $lastSize)
+    $cpuMoved = ($cpu -gt ($lastCpu + 0.05))
+    if ($logMoved -or $cpuMoved) {
         $lastGrow = Get-Date
     }
+    if ($logMoved) { $lastSize = $size }
+    if ($proc) { $lastCpu = $cpu }
     $content = Get-Content $log.FullName -Encoding UTF8 -ErrorAction SilentlyContinue
     $lastLines = @($content).Count
     $tail = @($content | Select-Object -Last 3)
 
     if (-not $proc) {
         Write-Host ""
-        Write-Host "RESULT: exited (process gone) lines=$lastLines"
+        $code = "unknown"
+        if ($lastProc) {
+            try { $code = $lastProc.ExitCode } catch { $code = "unknown" }
+        }
+        Write-Host "RESULT: exited (process gone, exit=$code) lines=$lastLines"
         $tail | ForEach-Object { Write-Host "  $_" }
         exit 0
     }
+    $lastProc = $proc
     $stopped = @($content | Where-Object { $_ -match '"type":\s*"stop"' })
     if ($stopped.Count -gt 0) {
         Write-Host ""
@@ -73,7 +85,7 @@ while ($true) {
     $stalled = [int]((Get-Date) - $lastGrow).TotalSeconds
     if ($stalled -ge $StallSeconds) {
         Write-Host ""
-        Write-Host "RESULT: STALLED (no log growth for ${stalled}s) lines=$lastLines"
+        Write-Host "RESULT: STALLED (no log/CPU movement for ${stalled}s) lines=$lastLines cpu=$cpu"
         Write-Host "process: $($proc.Id)"
         $tail | ForEach-Object { Write-Host "  $_" }
         exit 3
