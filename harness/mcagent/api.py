@@ -130,8 +130,15 @@ class MinecraftClient:
     token: str | None = field(default=None, repr=False)
     last_request: dict | None = field(default=None, init=False, repr=False)
 
+    # Tokens die when a second client logs in with the same account (the
+    # bridge keeps one session per token) or when they simply expire.  A live
+    # leaderboard run cannot afford to die on that: re-login and retry.
+    TOKEN_DEAD = {"invalid_token", "token_expired", "not_authenticated",
+                  "unauthorized", "auth_required"}
+
     def __post_init__(self):
         self.base_url = self.base_url.rstrip("/")
+        self._creds = None
         if not self.base_url.startswith(("http://", "https://")):
             raise ValueError("base_url must start with http(s)://")
         if not _number(self.timeout) or self.timeout <= 0:
@@ -143,7 +150,16 @@ class MinecraftClient:
                              'attempts': 0, 'http_status': None, 'server_ms': None}
         secrets = (self.token, (data or {}).get('password'))
         try:
-            return self._request(path, data, method=method, retries=retries, secrets=secrets)
+            try:
+                return self._request(path, data, method=method, retries=retries, secrets=secrets)
+            except MinecraftError as exc:
+                if (path != "auth/login"
+                        and getattr(exc, "code", "") in self.TOKEN_DEAD
+                        and self._relogin()):
+                    secrets = (self.token, (data or {}).get('password'))
+                    return self._request(path, data, method=method,
+                                         retries=retries, secrets=secrets)
+                raise
         finally:
             self.last_request['elapsed_ms'] = round((time.perf_counter() - started) * 1000, 3)
 
@@ -213,6 +229,25 @@ class MinecraftClient:
         if not isinstance(token, str) or not token:
             raise TransportError('auth/login: successful response is missing token')
         self.token = token
+        self._creds = (username, password)
+
+    def _relogin(self) -> bool:
+        """Refresh an expired/superseded token.  Returns success."""
+        if not self._creds:
+            return False
+        username, password = self._creds
+        try:
+            payload = self._request("auth/login",
+                                    {"username": username,
+                                     "password": password})
+        except (MinecraftError, TransportError, ValueError):
+            return False
+        token = payload.get("token") if isinstance(payload, dict) else None
+        if isinstance(token, str) and token:
+            self.token = token
+            self.last_request['relogin'] = True
+            return True
+        return False
 
     def logout(self):
         if not self.token: return
