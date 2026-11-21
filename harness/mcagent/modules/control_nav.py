@@ -750,8 +750,11 @@ class Controller:
             # PLAN THE WHOLE ROUTE FIRST (standable cells only)
             # user algorithm first: greedy one-cell probe toward the goal.
             # It guarantees sum(dx)=dX etc. and never makes big loops.
-            from .path_planner import plan_greedy
-            path = plan_greedy(walker, pos, real)
+            from .path_planner import plan_greedy, plan_hybrid
+            # user design: A* rough route first, then greedy validates/fixes it
+            path = plan_hybrid(walker, pos, real)
+            if path is None or len(path) < 2:
+                path = plan_greedy(walker, pos, real)
             if path is None or len(path) < 2:
                 path = walker.plan(pos, real)
             if not path or len(path) < 2:

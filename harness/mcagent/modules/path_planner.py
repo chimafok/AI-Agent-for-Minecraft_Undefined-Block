@@ -90,6 +90,36 @@ def plan_greedy(walker, start, target, *, max_steps=400):
     return None
 
 
+def plan_hybrid(walker, start, target, *, stride=4, max_steps=500):
+    """A* coarse route + greedy per-segment verification (user design).
+
+    1. A* produces a rough route to the goal (global shape, avoids walls).
+    2. It is thinned to one waypoint every ``stride`` cells.
+    3. Each segment start -> waypoint is re-walked cell by cell greedily
+       (flat first, then drops, then one climb), which validates the route
+       against the real world and fixes small deviations.
+    Returns the concrete cell list, or None if a segment cannot be walked.
+    """
+    coarse = walker.plan(start, target)
+    if not coarse:
+        return None
+    waypoints = coarse[::max(1, stride)]
+    if waypoints[-1] != coarse[-1]:
+        waypoints.append(coarse[-1])
+    path = [list(coarse[0])]
+    cur = coarse[0]
+    for wp in waypoints[1:]:
+        seg = plan_greedy(walker, cur, wp, max_steps=max_steps)
+        if seg is None or len(seg) < 2:
+            # greedy disagrees with the coarse route: try the coarse cells
+            seg = [list(cur)] + [list(c) for c in coarse
+                                 if c not in (cur,)][:0]
+            return None
+        path.extend([list(c) for c in seg[1:]])
+        cur = tuple(wp)
+    return path
+
+
 class Walker:
     """Cached world queries + A* over standable cells."""
 
