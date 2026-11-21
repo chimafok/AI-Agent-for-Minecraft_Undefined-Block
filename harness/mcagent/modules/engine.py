@@ -1114,6 +1114,27 @@ class Engine:
                         from . import resource as _res
                         keep = tuple(_res.BLOCKS_FOR.get(nxt) or ())
                     self.board.remember_drops(blocks, keep=keep)
+                    # A successful search that keeps returning the same hit set
+                    # is as useless as an empty one: the bot queried the same
+                    # radius 195 times.  Count repeats and widen the radius so
+                    # the next query is actually different.
+                    try:
+                        _args = args or {}
+                        _sig = (tuple(sorted(_args.get("types") or ())),
+                                _args.get("radius"))
+                        _last = self.board.cache.get("last_find_sig")
+                        _rep = int(self.board.cache.get("find_repeats") or 0)
+                        _rep = _rep + 1 if _sig == _last else 0
+                        self.board.cache["last_find_sig"] = _sig
+                        self.board.cache["find_repeats"] = _rep
+                        if _rep >= 2:
+                            self.board.next_search_radius(
+                                int(_args.get("radius") or 16))
+                            self.board.cache["find_repeats"] = 0
+                            self.record({"type": "find_widen", "step": self.step,
+                                         "from_radius": _args.get("radius")})
+                    except Exception:  # noqa: BLE001
+                        pass
                     self.record({"type": "scan_result", "step": self.step,
                                  "count": len(blocks),
                                  "sample": blocks[:2],
