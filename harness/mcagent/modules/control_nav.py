@@ -731,9 +731,23 @@ class Controller:
                 if material and resource.has_placement_support(
                         lambda c: _block(self.api, c), floor):
                     self._call("place", {"item": material, "pos": floor})
-            # descend by walking into the dug step; ascend with a jump
+            # descend by walking into the dug step; ascend with a jump.
+            # Several control steps may be needed to actually land on the
+            # next cell (the mock and the real bot both move <1 block/step).
             jump = (not descending) and ty > py
-            self._walk([feet[0], feet[1] + 1, feet[2]], jump=jump)
+            dest = [feet[0], feet[1] + 1, feet[2]]
+            # one control step is well under a block; loop until the bot is
+            # really standing on the next cell (or give up on this step)
+            for _ in range(24):
+                here = self._pos()
+                if here is None:
+                    break
+                if dist_h(here, dest) <= 0.6 and abs(
+                        int(here[1]) - int(dest[1])) <= 1:
+                    break
+                self._walk(dest, jump=jump)
+                if self._stop_requested():
+                    return _failed("stopped", "operator stop")
         return _failed("tunnel_timeout", f"{digs} blocks dug, not there yet")
 
     def _standable_above(self, cell):

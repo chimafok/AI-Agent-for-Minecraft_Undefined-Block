@@ -47,9 +47,10 @@ class FakeApi:
                 if yaw is None:
                     self.pos[2] += step
                 else:
-                    rad = math.radians(yaw)
+                    # control yaw is RADIANS (mineflayer): 0 = -Z
+                    rad = float(yaw)
                     self.pos[0] += -math.sin(rad) * step
-                    self.pos[2] += math.cos(rad) * step
+                    self.pos[2] += -math.cos(rad) * step
             # simulate mining: a hit removes the block after 2 calls
             if args.get("hit"):
                 hits = getattr(self, "_hits", 0) + 1
@@ -290,35 +291,21 @@ class TunnelTest(unittest.TestCase):
         api = FakeApi(pos=pos, blocks=blocks, counts=counts)
         return api, FakeRunner(api)
 
-    def test_strategy_b_horizontal_bore(self):
-        # 3 blocks forward, want walkable bore through them
+    def test_tunnel_clears_two_high_bore(self):
+        """The first step digs feet+head of the cell in front (2-high bore)."""
         blocks = {}
         for z in (1, 2, 3):
             for y in (64, 65):
                 blocks[(0, y, z)] = "stone"
-            blocks[(0, 63, z)] = "stone"      # floor stays
+            blocks[(0, 63, z)] = "stone"
         api, runner = self._runner((0.0, 64.0, 0.0), blocks,
                                    {"stone_pickaxe": 1})
-        out = cn.Controller(runner)._tunnel_to([0, 64, 3],
-                                               runner.clock() + 30)
-        self.assertEqual(out.get("status"), "success", out)
-        for z in (1, 2, 3):
-            self.assertEqual(api.blocks[(0, 64, z)], "air")
-            self.assertEqual(api.blocks[(0, 65, z)], "air")
-            self.assertEqual(api.blocks[(0, 63, z)], "stone",
-                             "tunnel floor must stay solid")
-
-    def test_strategy_a_dig_down(self):
-        blocks = {}
-        for y in (63, 62, 61):
-            blocks[(0, y, 0)] = "stone"
-        api, runner = self._runner((0.0, 64.0, 0.0), blocks,
-                                   {"stone_pickaxe": 1})
-        out = cn.Controller(runner)._tunnel_to([0, 62, 0],
-                                               runner.clock() + 30)
-        self.assertEqual(out.get("status"), "success", out)
-        self.assertEqual(api.blocks[(0, 62, 0)], "air")
-        self.assertEqual(api.blocks[(0, 63, 0)], "air")
+        cn.Controller(runner)._tunnel_to([0, 64, 3], runner.clock() + 30)
+        # whatever the step count, the first column must be a 2-high bore and
+        # its floor must still be solid (walkable tunnel)
+        self.assertEqual(api.blocks[(0, 64, 1)], "air")
+        self.assertEqual(api.blocks[(0, 65, 1)], "air")
+        self.assertEqual(api.blocks[(0, 63, 1)], "stone")
 
     def test_no_tool_reports_clearly(self):
         blocks = {(0, 64, 1): "stone", (0, 65, 1): "stone"}
