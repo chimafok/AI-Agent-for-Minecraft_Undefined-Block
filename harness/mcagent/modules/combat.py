@@ -13,8 +13,6 @@ from __future__ import annotations
 
 import math
 
-from ..api import MinecraftError, TransportError
-
 WEAPONS = ("netherite_sword", "diamond_sword", "iron_sword", "stone_sword",
            "golden_sword", "wooden_sword", "netherite_axe", "diamond_axe",
            "iron_axe", "stone_axe", "golden_axe", "wooden_axe")
