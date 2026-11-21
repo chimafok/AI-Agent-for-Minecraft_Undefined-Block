@@ -419,6 +419,18 @@ class ActionRunner:
                 return None
         return None
 
+    def _check_eat(self, args: dict) -> dict | None:
+        counts = self._live_counts()
+        item = str((args or {}).get("item") or "")
+        if item:
+            if int(counts.get(item, 0) or 0) <= 0:
+                return _failed("missing_ingredients", f"no {item}")
+            return None
+        foods = getattr(self, "_FOODS", ())
+        if not any(int(counts.get(f, 0) or 0) > 0 for f in foods):
+            return _failed("no_food", "no food in the bag")
+        return None
+
     def _check_attack(self, args: dict) -> dict | None:
         target = args.get("entity_id") or args.get("id")
         if not target:
