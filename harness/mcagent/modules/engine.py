@@ -786,6 +786,17 @@ class Engine:
                     self.board.remember_failure("find_blocks", (0, 0, 0), "empty")
                     self.board.remember_loop(action, "empty")
             self._note_wander_result(action, outcome)
+            if action == "dig" and err in ("unsafe_floor", "lava_nearby",
+                                           "nothing_to_dig", "not_diggable"):
+                # Terrain-refused digs must be remembered, otherwise the
+                # planner re-proposes the same unsafe cell every tick (178
+                # identical unsafe_floor refusals in one run).
+                cell = (args or {}).get("pos")
+                if isinstance(cell, list) and len(cell) == 3:
+                    try:
+                        self.board.remember_failure("dig", cell, err)
+                    except Exception:  # noqa: BLE001
+                        pass
             if action == "dig":
                 # Either we broke it or it was not there any more; in both
                 # cases the cached coordinate is useless now and keeping it
