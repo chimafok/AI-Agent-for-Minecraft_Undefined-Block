@@ -43,6 +43,17 @@ def navigate(api, target, *, fleeing: bool = False, timeout_ms: int = 8000):
 
 def _detour(api, status, target, yaw):
     """Diagnose the obstacle in front and pick a deliberate response."""
+    # Almost there: walking the last few blocks is a control nudge, not an
+    # obstacle problem (4 stalls in 2 runs happened at 3-4 blocks out).
+    if isinstance(target, (list, tuple)) and len(target) == 3 and status:
+        pos = status.get("pos")
+        if isinstance(pos, list) and len(pos) == 3:
+            gap = ((target[0] - pos[0]) ** 2 + (target[1] - pos[1]) ** 2
+                   + (target[2] - pos[2]) ** 2) ** 0.5
+            if gap <= 4.0:
+                return ("control", {"forward": True, "yaw": yaw,
+                                    "ms": 500, "wait": True})
+
     pos = status.get("pos") if isinstance(status, dict) else None
     if not isinstance(pos, list):
         return ("control", {"forward": True, "jump": True, "yaw": yaw,

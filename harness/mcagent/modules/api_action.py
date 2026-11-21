@@ -443,6 +443,10 @@ class ActionRunner:
             return None          # move_to may also accept a block name/entity
         if not isinstance(pos, (list, tuple)) or len(pos) != 3:
             return _failed("bad_args", "move_to position must be [x, y, z]")
+        # A tolerance of 2 stalls when the server parks the bot 3-4 blocks shy
+        # of the goal; 3 keeps it inside the reach it then needs for a dig.
+        if "range" not in args:
+            args["range"] = 3
         return None
 
     def _check_tunnel(self, args: dict) -> dict | None:
