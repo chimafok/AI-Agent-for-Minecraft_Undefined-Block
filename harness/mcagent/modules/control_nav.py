@@ -64,6 +64,70 @@ def pitch_to(src, dst, *, eye=EYE_HEIGHT) -> float:
     return math.degrees(math.atan2(dy, horiz))
 
 
+def look_angles(src, dst, *, eye=EYE_HEIGHT):
+    """mineflayer yaw/pitch (RADIANS) to look from the bot at a block.
+
+    Verified against the live /look response:
+      bot (-64.5,72,-1306.7) target (-64,71,-1306)
+      formula -> yaw -2.446, pitch -0.937
+      /look   -> yaw -2.434, pitch -0.948
+    yaw 0 faces -Z; pitch negative looks down.
+    """
+    dx = (float(dst[0]) + 0.5) - float(src[0])
+    dy = (float(dst[1]) + 0.5) - (float(src[1]) + eye)
+    dz = (float(dst[2]) + 0.5) - float(src[2])
+    horiz = math.sqrt(dx * dx + dz * dz)
+    yaw = math.atan2(-dx, -dz)
+    pitch = math.atan2(dy, horiz) if horiz > 1e-6 else 0.0
+    return yaw, pitch
+
+
+# Blocks a line of sight passes through.
+TRANSPARENT = ("air", "cave_air", "void_air", "water", "flowing_water",
+               "tall_grass", "short_grass", "grass", "fern", "large_fern",
+               "dead_bush", "leaves", "oak_leaves", "birch_leaves",
+               "spruce_leaves", "jungle_leaves", "acacia_leaves",
+               "dark_oak_leaves", "mangrove_leaves", "cherry_leaves",
+               "pale_oak_leaves", "torch", "wall_torch", "vine",
+               "redstone_wire", "rail", "ladder", "seagrass", "kelp",
+               "sugar_cane", "bamboo", "snow")
+
+
+def line_of_sight(api, src, target, *, eye=EYE_HEIGHT, step=0.25):
+    """Can we see the target block?  Returns (visible, blocker_cell).
+
+    Walks the ray from the eyes to the block centre.  Anything solid on the
+    way blocks the dig (the server would refuse it too); the caller digs that
+    blocker first.
+    """
+    tx, ty, tz = (int(v) for v in target)
+    ex = float(src[0])
+    ey = float(src[1]) + eye
+    ez = float(src[2])
+    cx = tx + 0.5
+    cy = ty + 0.5
+    cz = tz + 0.5
+    length = math.sqrt((cx - ex) ** 2 + (cy - ey) ** 2 + (cz - ez) ** 2)
+    steps = max(1, int(length / step))
+    for i in range(1, steps + 1):
+        t = i / steps
+        x = ex + (cx - ex) * t
+        y = ey + (cy - ey) * t
+        z = ez + (cz - ez) * t
+        cell = (int(math.floor(x)), int(math.floor(y)), int(math.floor(z)))
+        if cell == (tx, ty, tz):
+            continue
+        try:
+            name = str((api.observe("get_block",
+                                    {"pos": list(cell)}) or {})
+                       .get("name") or "")
+        except Exception:  # noqa: BLE001
+            continue
+        if name not in TRANSPARENT:
+            return False, list(cell)
+    return True, None
+
+
 def dist(a, b) -> float:
     return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2
                      + (a[2] - b[2]) ** 2)
@@ -394,17 +458,24 @@ class Controller:
     def _control(self, **kw):
         return self._call("control", kw)
 
-    def _look_at(self, target, *, centre=True):
-        """Aim at a world point with /look (the bridge converts to yaw/pitch).
+    def _aim_args(self, target):
+        """yaw/pitch (radians) that point the bot at the target block."""
+        here = self._pos()
+        if here is None:
+            return {}
+        yaw, pitch = look_angles(here, target)
+        return {"yaw": yaw, "pitch": pitch}
 
-        The control action's yaw/pitch are RADIANS in mineflayer convention;
-        passing degrees aimed the bot at the wrong place entirely (hit missed
-        the block), so aiming always goes through /look with coordinates.
+    def _look_at(self, target):
+        """Turn toward a block using control's own yaw/pitch (no /look call).
+
+        One action instead of look+act also removes any question about the
+        action lock: control sets the keys and release them itself.
         """
-        x = float(target[0]) + (0.5 if centre else 0.0)
-        y = float(target[1]) + (0.5 if centre else 0.0)
-        z = float(target[2]) + (0.5 if centre else 0.0)
-        return self._call("look", {"x": x, "y": y, "z": z})
+        args = self._aim_args(target)
+        if not args:
+            return {"status": "failed", "error": {"code": "no_position"}}
+        return self._control(ms=60, wait=True, **args)
 
     def _eye_yaw(self) -> float:
         """Current yaw in radians (mineflayer), 0 when unknown."""
@@ -558,7 +629,7 @@ class Controller:
             if stuck >= STUCK_ROUNDS:
                 self._unstuck(pos, target)
                 stuck = 0
-            # aim by coordinates, then walk straight ahead
+            # aim straight ahead with control's own yaw/pitch
             self._look_at([target[0], target[1] + 1, target[2]])
             ahead = self._ahead_cell(pos, self._eye_yaw())
             jump = False
@@ -620,6 +691,21 @@ class Controller:
         # never breaks a block.  Breaking needs the server dig action, so the
         # control layer owns movement only; this keeps the reach/timeout/drop
         # rules and asks the server to dig.
+        #
+        # A block we cannot SEE cannot be dug: walk the ray first and dig the
+        # blocker instead (or step closer).
+        here = self._pos()
+        if here is not None:
+            visible, blocker = line_of_sight(self.api, here, pos)
+            if not visible and blocker is not None:
+                blocker_name = _block(self.api, blocker)
+                if can_drop(blocker_name, counts):
+                    out = self.dig(blocker, max_s=min(5.0, max_s))
+                    if out.get("status") != "success":
+                        return out
+                else:
+                    # cannot break the blocker: step closer and retry once
+                    self.move_to(pos, timeout_s=min(6.0, max_s))
         self._look_at(pos)
         while self.r.clock() < deadline:
             out = self._call("dig", {"pos": list(pos), "collect": True})
