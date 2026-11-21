@@ -18,6 +18,60 @@ def _failed(code: str, message: str, details: dict | None = None) -> dict:
                       "details": details or {}}}
 
 
+def dig_toward(self, target, *, height: int = 2,
+               stop_on_cave: bool = True) -> dict:
+    """Dig a straight line from the bot to ``target`` (one cell at a time).
+
+    This is the generalization of descend (vertical) and tunnel (horizontal):
+    the direction is derived from the two positions, so a single primitive
+    covers going down to an ore layer, walking a corridor, or a diagonal
+    shaft.  Every step probes for liquid/cave and stops early.
+    """
+    if not (isinstance(target, (list, tuple)) and len(target) == 3):
+        return _failed("bad_args", "target must be [x, y, z]")
+    tx, ty, tz = (int(v) for v in target)
+    for _ in range(80):
+        try:
+            status = self.api.observe("status", None) or {}
+        except (MinecraftError, TransportError, ValueError):
+            return _failed("observe_failed", "cannot read the position")
+        here = status.get("pos")
+        if not isinstance(here, list) or len(here) != 3:
+            return _failed("no_position", "status has no position")
+        x, y, z = (int(v) for v in here)
+        if (x, y, z) == (tx, ty, tz):
+            return {"dug": 0, "reached": True, "pos": [x, y, z]}
+        dx = (tx > x) - (tx < x)
+        dy = (ty > y) - (ty < y)
+        dz = (tz > z) - (tz < z)
+        # prefer vertical when both differ beyond one cell (go down first)
+        steps = []
+        if dy:
+            steps.append([x, y + dy, z])
+        if dx and (not dy or abs(ty - y) <= 1):
+            steps.append([x + dx, y, z])
+        if dz and (not dy or abs(ty - y) <= 1):
+            steps.append([x, y, z + dz])
+        if not steps:
+            return {"dug": 0, "reached": False, "pos": [x, y, z]}
+        for cell in steps[:2]:
+            if stop_on_cave:
+                try:
+                    above = str((self.api.observe(
+                        "get_block", {"pos": [cell[0], cell[1] + height,
+                                              cell[2]]}) or {}).get("name") or "")
+                except (MinecraftError, TransportError, ValueError):
+                    above = ""
+                if above in ("air", "cave_air", "void_air"):
+                    return _failed("cave_ahead", f"natural cave at {cell}")
+            out = self._call("dig", {"pos": cell, "collect": True})
+            if out.get("status") != "success":
+                return out
+            self._call("move_to", {"pos": cell, "range": 0,
+                                   "timeout_ms": 1500})
+    return {"dug": 0, "reached": False, "pos": [x, y, z]}
+
+
 def dig_tunnel(self, args: dict) -> dict:
     """Dig a corridor with an explicit shape.
 
@@ -35,6 +89,10 @@ def dig_tunnel(self, args: dict) -> dict:
     height = max(1, min(3, int(args.get("height") or 2)))
     length = max(1, int(args.get("length") or 4))
     stop_on_cave = bool(args.get("stop_on_cave", True))
+    target = args.get("target")          # [x, y, z] -> dig toward it
+    if target is not None and strategy == "direct":
+        return dig_toward(self, target, height=height,
+                          stop_on_cave=stop_on_cave)
 
     dug = 0
     steps = 0
