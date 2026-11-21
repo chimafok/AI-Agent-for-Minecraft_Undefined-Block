@@ -550,6 +550,12 @@ class ActionRunner:
                     return self._post_check(
                         action, args,
                         self._control_nav().move_to(target))
+                return self._post_check(
+                    action, args,
+                    {"status": "failed",
+                     "error": {"code": "bad_args",
+                               "message": "move_to needs pos"}})
+            # legacy server pathfinder only when explicitly switched off
             out = self._call(action, args)
             if (out.get("status") != "success"
                     and (out.get("error") or {}).get("code") == "stalled"):
