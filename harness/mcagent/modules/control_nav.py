@@ -668,41 +668,6 @@ class Controller:
                               ms=STEP_MS, wait=True)
         return _failed("level_timeout", f"could not reach y={target_y}")
 
-    def _move_to_point(self, target, deadline) -> dict:
-        stuck = 0
-        last = self._pos()
-        while self.r.clock() < deadline:
-            pos = self._pos()
-            if pos is None:
-                return _failed("no_position", "status has no position")
-            if dist_h(pos, target) < ARRIVE_DIST:
-                # horizontal arrival; height is handled by _change_level
-                return {"status": "success", "result": {"arrived": True}}
-            if last is not None and dist_h(pos, last) < STUCK_DIST:
-                stuck += 1
-            else:
-                stuck = 0
-                last = pos
-            if stuck >= STUCK_ROUNDS:
-                self._unstuck(pos, target)
-                stuck = 0
-            # a waypoint several blocks above/below: climb/dig to it first,
-            # but with its own short budget so a stuck hill cannot eat the
-            # whole move timeout
-            if abs(int(round(target[1])) - int(round(pos[1]))) > 1:
-                self._change_level(int(round(target[1])), target,
-                                   min(15.0, max(3.0,
-                                                 deadline - self.r.clock())))
-            # aim straight ahead with control's own yaw/pitch
-            self._look_at([target[0], target[1] + 1, target[2]])
-            ahead = self._ahead_cell(pos, self._eye_yaw())
-            jump = False
-            if ahead is not None and _block(self.api, ahead) not in AIR:
-                jump = True
-            self._control(forward=True, sprint=not jump, jump=jump,
-                          ms=STEP_MS, wait=True)
-        return _failed("move_timeout", "did not arrive in time")
-
     def _ahead_cell(self, pos, yaw=None, *, steps=1):
         """Cell in front of the bot (yaw in radians, 0 = -Z in mineflayer)."""
         rad = float(yaw) if yaw is not None else self._eye_yaw()
