@@ -43,7 +43,7 @@ def dig_toward(self, target, *, height: int = 2,
             return _failed("no_position", "status has no position")
         x, y, z = (int(v) for v in here)
         if (x, y, z) == (tx, ty, tz):
-            return {"dug": 0, "reached": True, "pos": [x, y, z]}
+            return {"dug": dug, "reached": True, "pos": [x, y, z]}
         # A route that does not move us is a dead one: after three identical
         # positions stop instead of "succeeding" forever (descend ran 85
         # times without changing Y in one run).
@@ -70,40 +70,33 @@ def dig_toward(self, target, *, height: int = 2,
             return {"dug": dug, "reached": False, "pos": [x, y, z]}
         for cell in steps[:2]:
             if stop_on_cave:
-                # Biome-aware: the environment model knows if we are already
-                # in a cave biome; block shape alone was misleading.
                 env = (getattr(self, "env", None)
                        or getattr(getattr(self, "api", None), "env", None))
                 if env is not None and env.in_cave():
                     return _failed("cave_ahead",
                                    f"cave biome {env.biome} at {cell}")
-                # Sky above a surface dig is "air" and must not count as a
-                # cave.  The judgement is about the CELL being dug (its depth),
-                # not about where the bot stands right now: judging by the
-                # bot's position skipped every downward dig from the surface
-                # (descend "succeeded" 85 times without digging once).
+                # Sky above a surface dig is "air" and must not read as a
+                # cave.  The judgement is about the cell being dug, not the
+                # bot's current position.
                 from .env import SEA_LEVEL
-                if (env is not None and env.on_surface()
-                        and cell[1] >= SEA_LEVEL - 8):
-                    continue
-                # A single empty cell above is normal (under a tree, a ledge,
-                # a doorway).  Only 3+ consecutive air cells mean an actual
-                # cave opening - judging by one cell treated every tree as a
-                # cave and blocked digging for whole runs.
-                solid = False
-                for dy in range(height, height + 3):
-                    try:
-                        name = str((self.api.observe(
-                            "get_block", {"pos": [cell[0], cell[1] + dy,
-                                                  cell[2]]}) or {}).get(
-                                      "name") or "")
-                    except (MinecraftError, TransportError, ValueError):
-                        name = ""
-                    if name not in ("air", "cave_air", "void_air"):
-                        solid = True
-                        break
-                if not solid:
-                    return _failed("cave_ahead", f"natural cave at {cell}")
+                surface_sky = (env is not None and env.on_surface()
+                               and cell[1] >= SEA_LEVEL - 8)
+                if not surface_sky:
+                    solid = False
+                    for dy in range(height, height + 3):
+                        try:
+                            name = str((self.api.observe(
+                                "get_block", {"pos": [cell[0], cell[1] + dy,
+                                                      cell[2]]}) or {}).get(
+                                          "name") or "")
+                        except (MinecraftError, TransportError, ValueError):
+                            name = ""
+                        if name not in ("air", "cave_air", "void_air"):
+                            solid = True
+                            break
+                    if not solid:
+                        return _failed("cave_ahead",
+                                       f"natural cave at {cell}")
             out = self._call("dig", {"pos": cell, "collect": True})
             if out.get("status") != "success":
                 return out
