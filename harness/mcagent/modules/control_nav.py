@@ -766,8 +766,10 @@ class Controller:
                 step_y = py
             feet = [px + dx, step_y, pz + dz]
             head = [px + dx, step_y + 1, pz + dz]
+            top = [px + dx, step_y + 2, pz + dz]
             cleared = True
-            for c in (feet, head):
+            # climbable bore: clear 3 high so a step can be walked up
+            for c in (feet, head, top):
                 name = _name(self.api, c)
                 if name in AIR:
                     continue
@@ -789,6 +791,10 @@ class Controller:
                 continue
             # keep a floor under the next cell so the bore stays walkable
             floor = [feet[0], feet[1] - 1, feet[2]]
+            if _name(self.api, head) not in AIR:
+                # second head block still solid: cannot walk in, try sideways
+                self._control(left=True, ms=STEP_MS, wait=True)
+                continue
             if _name(self.api, floor) in AIR:
                 counts = self._counts()
                 material = placeable_material(counts)
