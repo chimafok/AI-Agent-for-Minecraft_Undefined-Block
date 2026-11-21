@@ -282,3 +282,48 @@ class ParallelPlannerTest(unittest.TestCase):
         plan = cn.plan_route(api, [0, 64, 0], [6, 64, 0], {"dirt": 8})
         self.assertIsNotNone(plan)
         self.assertIn(plan["strategy"], ("walk", "bridge"), plan)
+
+class TunnelTest(unittest.TestCase):
+    """rbot-style 2-high walkable tunnel, strategy A and B."""
+
+    def _runner(self, pos, blocks, counts):
+        api = FakeApi(pos=pos, blocks=blocks, counts=counts)
+        return api, FakeRunner(api)
+
+    def test_strategy_b_horizontal_bore(self):
+        # 3 blocks forward, want walkable bore through them
+        blocks = {}
+        for z in (1, 2, 3):
+            for y in (64, 65):
+                blocks[(0, y, z)] = "stone"
+            blocks[(0, 63, z)] = "stone"      # floor stays
+        api, runner = self._runner((0.0, 64.0, 0.0), blocks,
+                                   {"stone_pickaxe": 1})
+        out = cn.Controller(runner)._tunnel_to([0, 64, 3],
+                                               runner.clock() + 30)
+        self.assertEqual(out.get("status"), "success", out)
+        for z in (1, 2, 3):
+            self.assertEqual(api.blocks[(0, 64, z)], "air")
+            self.assertEqual(api.blocks[(0, 65, z)], "air")
+            self.assertEqual(api.blocks[(0, 63, z)], "stone",
+                             "tunnel floor must stay solid")
+
+    def test_strategy_a_dig_down(self):
+        blocks = {}
+        for y in (63, 62, 61):
+            blocks[(0, y, 0)] = "stone"
+        api, runner = self._runner((0.0, 64.0, 0.0), blocks,
+                                   {"stone_pickaxe": 1})
+        out = cn.Controller(runner)._tunnel_to([0, 62, 0],
+                                               runner.clock() + 30)
+        self.assertEqual(out.get("status"), "success", out)
+        self.assertEqual(api.blocks[(0, 62, 0)], "air")
+        self.assertEqual(api.blocks[(0, 63, 0)], "air")
+
+    def test_no_tool_reports_clearly(self):
+        blocks = {(0, 64, 1): "stone", (0, 65, 1): "stone"}
+        api, runner = self._runner((0.0, 64.0, 0.0), blocks, {})
+        out = cn.Controller(runner)._tunnel_to([0, 64, 2],
+                                               runner.clock() + 5)
+        self.assertEqual(out.get("status"), "failed", out)
+        self.assertEqual(out["error"]["code"], "no_tool")
