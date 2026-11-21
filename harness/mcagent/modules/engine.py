@@ -818,7 +818,19 @@ class Engine:
                             else (0, 0, 0))
                     self.board.remember_failure("find_blocks", _key, "empty")
                     self.board.remember_loop(action, "empty")
+                    # An empty sweep must WIDEN the next one (16 -> 32 -> 48),
+                    # otherwise every tick repeats the same 16-block miss.
+                    try:
+                        self.board.next_search_radius(_swept if isinstance(
+                            _swept, int) else 16)
+                    except Exception:  # noqa: BLE001
+                        pass
             self._note_wander_result(action, outcome)
+            # Take the error code BEFORE any branch that inspects it.  The
+            # assignment used to sit 27 lines later, so every "was this dig
+            # refused?" check read the initial None and the refused-dig
+            # blacklist never fired (178 identical unsafe_floor digs).
+            err = (outcome.get("error") or {}).get("code")
             if action == "dig" and err in ("unsafe_floor", "lava_nearby",
                                            "nothing_to_dig", "not_diggable"):
                 # A refused dig is not retried: report it to the failure module
@@ -846,7 +858,6 @@ class Engine:
                 # Either we broke it or it was not there any more; in both
                 # cases the cached coordinate is useless now and keeping it
                 # makes the planner dig the same air block forever.
-                err = (outcome.get("error") or {}).get("code")
                 if (outcome.get("status") == "success"
                         or err in ("nothing_to_dig", "out_of_reach",
                                    "invalid_target", "not_diggable",

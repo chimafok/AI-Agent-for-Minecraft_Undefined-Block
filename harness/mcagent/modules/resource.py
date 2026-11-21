@@ -662,7 +662,7 @@ def gather_candidates(snapshot) -> list[Candidate]:
         if near:
             out.append(Candidate("dig", {"pos": near["pos"], "collect": True},
                                  72.0, f"nearby {near['name']}", "gather"))
-        elif board is not None and board.failure("find_blocks", (0, 0, 0)) != "empty":
+        elif board is not None and board.failure("find_blocks", (48, 0, 0)) != "empty":
             stage = board.search_stage()
             radius = (16, 32)[min(stage, 1)]
             out.append(Candidate("find_blocks",
