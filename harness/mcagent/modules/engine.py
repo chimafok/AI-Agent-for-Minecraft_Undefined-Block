@@ -1168,6 +1168,15 @@ class Engine:
             # the plan; back off and let the planner go mine some ore.
             self.board.remember_failure("smelt", (0, 0, 0),
                                         (error or {}).get("code") or "failed")
+        if action == "descend" and (error or {}).get("code") in (
+                "blocked", "stalled", "path_not_found"):
+            # Vertical digging cannot proceed (no floor / island edge): falling
+            # to the land below is the fastest way down.
+            if self._drop_below(self._snap):
+                self.record({"type": "drop_to_ground", "step": self.step,
+                             "from": (self._snap.data.get("status") or {})
+                             .get("pos")})
+                return None
         if action == "descend":
             # Fixed key on purpose: the backoff is about "descending is not
             # working right now", not about one exact coordinate.
