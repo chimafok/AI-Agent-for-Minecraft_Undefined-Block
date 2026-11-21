@@ -9,6 +9,14 @@ Kept as a mixin-style helper method injected into ActionRunner.
 """
 from __future__ import annotations
 
+from ..api import MinecraftError, TransportError
+
+
+def _failed(code: str, message: str, details: dict | None = None) -> dict:
+    return {"status": "failed",
+            "error": {"code": code, "message": message,
+                      "details": details or {}}}
+
 
 def dig_tunnel(self, args: dict) -> dict:
     """Dig a corridor with an explicit shape.
