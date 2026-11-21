@@ -1459,17 +1459,28 @@ class Controller:
                        f"{name} at {pos} still there "
                        f"(last_error={last_error}, attempts={attempts})")
 
+    _DROP_ALIASES = {
+        "stone": ("cobblestone", "stone"),
+        "grass_block": ("dirt", "grass_block"),
+        "dirt": ("dirt",),
+        "cobblestone": ("cobblestone",),
+    }
+
     def _pickup_ok(self, block_name) -> bool:
-        """True when the bag shows a drop of (or related to) the block."""
+        """True when the bag shows the drop this block yields."""
         counts = self._counts()
         if not counts:
             return False
-        base = block_name.replace("grass_block", "dirt")
-        # any log/plank variant counts for a log, etc.
+        aliases = self._DROP_ALIASES.get(block_name, (block_name,))
         for key, amount in counts.items():
-            if amount and (key == base or key == block_name
-                           or key.startswith(base.split("_")[0])):
+            if not amount:
+                continue
+            if key in aliases:
                 return True
+            # log -> oak_log / planks, etc.
+            for alias in aliases:
+                if alias.split("_")[0] in key:
+                    return True
         return False
 
     def _pickup(self, pos):
