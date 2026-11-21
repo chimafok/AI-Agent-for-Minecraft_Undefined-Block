@@ -57,7 +57,11 @@ class FailureHandler:
         self.last_retry_at = 0.0
 
     def handle(self, action: str, error: dict | None, board) -> dict:
-        """Return {kind, action, args, pause_s, reason}."""
+        """Return {kind, action, args, pause_s, reason}.
+
+        Strategy is looked up in the POLICY table; the per-code if/elif chain
+        that used to live here was the same knowledge spread over branches.
+        """
         code = (error or {}).get("code", "unknown")
         board.remember_loop(action, code)
         if self.is_loop(board):
@@ -65,26 +69,32 @@ class FailureHandler:
             return {"kind": "model", "reason": f"loop detected on {code}"}
         if code in FATAL_ENV:
             return {"kind": "relogin", "reason": code}
-        if code in RETARGET_CODES:
-            return {"kind": "retarget", "pause_s": 0,
-                    "reason": f"retarget after {code}"}
-        if code in RETRYABLE:
+
+        rule = POLICY.get(code)
+        if rule is None:
+            # Legacy sets still cover codes the table does not name yet.
+            if code in RETARGET_CODES:
+                rule = {"kind": "retarget"}
+            elif code in RETRYABLE:
+                rule = {"kind": "retry", "pause_s": 1.0}
+            elif code in RETARGET:
+                rule = {"kind": "retarget"}
+            elif code in REPLAN:
+                rule = {"kind": "replan"}
+        if rule is None:
+            return {"kind": "model", "reason": f"unhandled error {code}"}
+
+        kind = rule.get("kind", "retarget")
+        if kind == "retry":
             self.retries += 1
-            if self.retries <= self.max_retries:
-                return {"kind": "retry", "pause_s": 1.0,
-                        "reason": f"retryable {code}"}
-            self.retries = 0
-            return {"kind": "pause", "pause_s": 3.0,
-                    "reason": f"{code} persisted, backing off"}
-        if code in RETARGET:
-            return {"kind": "retarget", "reason": f"target failed: {code}"}
-        if code in REPLAN:
-            return {"kind": "replan", "reason": f"plan needs rework: {code}"}
-        if code in ("dead", "death_detected"):
-            return {"kind": "respawn", "pause_s": 2.0,
-                    "reason": "died; wait for respawn"}
-        # Unknown: ask the model once, then keep going.
-        return {"kind": "model", "reason": f"unhandled error {code}"}
+            if self.retries > self.max_retries:
+                self.retries = 0
+                return {"kind": "pause", "pause_s": 3.0,
+                        "reason": f"{code} persisted, backing off"}
+        return {"kind": kind,
+                "pause_s": rule.get("pause_s", 0),
+                "block": rule.get("block", ()),
+                "reason": f"{kind} after {code}"}
 
     # ---- loop detection --------------------------------------------------
 
@@ -104,6 +114,51 @@ class FailureHandler:
             if tail == prev:
                 return True
         return False
+
+
+# ---------------------------------------------------------------------------
+# Failure policy: the single place that maps (action, error code) to a
+# strategy.  engine._handle_failure used to be an if/elif chain that grew a
+# new branch per bug; this table is the same knowledge in one readable place.
+# ---------------------------------------------------------------------------
+# kind: "retry" (same action again), "retarget" (different target),
+#       "replan" (rethink the task), "model" (ask the LLM), "respawn"
+# block: action categories whose failing target must be blacklisted
+POLICY = {
+    # terrain refused a dig: never that cell again
+    "unsafe_floor":  {"kind": "retarget", "block": ("dig", "tunnel")},
+    "lava_nearby":   {"kind": "retarget", "block": ("dig", "tunnel")},
+    "hazard_ahead":  {"kind": "retarget", "block": ("dig", "tunnel")},
+    "cave_ahead":    {"kind": "retarget", "block": ("tunnel",)},
+    "blocked":       {"kind": "retarget", "block": ("tunnel", "descend")},
+    "nothing_to_dig": {"kind": "retarget", "block": ("dig",)},
+    "not_diggable":  {"kind": "retarget", "block": ("dig",)},
+    "not_loaded":    {"kind": "retarget", "block": ("dig", "move_to")},
+    "too_far":       {"kind": "retarget", "block": ("dig", "move_to")},
+    "out_of_reach":  {"kind": "retarget", "block": ("dig",)},
+    "invalid_target": {"kind": "retarget", "block": ("dig",)},
+    "no_target":     {"kind": "retarget", "block": ("attack",)},
+    "wrong_tool":    {"kind": "replan",   "block": ()},
+    "no_fuel":       {"kind": "replan",   "block": ()},
+    "no_furnace":    {"kind": "replan",   "block": ()},
+    "missing_ingredients": {"kind": "replan", "block": ()},
+    "need_move":     {"kind": "retarget", "block": ()},
+    "need_crafting_table": {"kind": "retarget", "block": ()},
+    "no_window":     {"kind": "retarget", "block": ()},
+    "probe_unknown": {"kind": "retarget", "block": ("dig",)},
+    "stalled":       {"kind": "retarget", "block": ("dig", "move_to")},
+    "path_not_found": {"kind": "retarget", "block": ("move_to",)},
+    "interrupted":   {"kind": "retry",    "pause_s": 1.0, "block": ()},
+    "temporarily_unavailable": {"kind": "retry", "pause_s": 1.0, "block": ()},
+    "server_error":  {"kind": "retry",    "pause_s": 1.0, "block": ()},
+    "path_timeout":  {"kind": "retry",    "pause_s": 1.0, "block": ()},
+    "dead":          {"kind": "respawn",  "pause_s": 2.0, "block": ()},
+    "not_connected": {"kind": "respawn",  "pause_s": 2.0, "block": ()},
+    "not_ready":     {"kind": "retry",    "pause_s": 1.0, "block": ()},
+}
+
+# codes that should wake the model only after the loop detector has spoken
+DEFAULT_POLICY = {"kind": "model"}
 
 
 def classify(exc: BaseException) -> dict:

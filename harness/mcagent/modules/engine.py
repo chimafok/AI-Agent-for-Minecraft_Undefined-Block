@@ -939,26 +939,27 @@ class Engine:
             # refused?" check read the initial None and the refused-dig
             # blacklist never fired (178 identical unsafe_floor digs).
             err = (outcome.get("error") or {}).get("code")
-            if action == "tunnel" and err in ("cave_ahead", "blocked",
-                                              "dig_failed", "lava_nearby"):
-                # The heading ran into a cave: record it under the key that
-                # resource.route_candidates() checks for tunnels, otherwise the
-                # planner re-issues the same tunnel 200 times (seen live).
-                try:
-                    self.board.remember_failure("tunnel", (0, 0, 0), err)
-                except Exception:  # noqa: BLE001
-                    pass
-                self.record({"type": "tunnel_blocked", "step": self.step,
-                             "code": err})
+            if action == "tunnel" and err:
+                # Policy table decides which codes invalidate the heading.
+                policy = getattr(self.failures, "POLICY", {}).get(err) or {}
+                if "tunnel" in (policy.get("block") or ()):
+                    try:
+                        self.board.remember_failure("tunnel", (0, 0, 0), err)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    self.record({"type": "tunnel_blocked", "step": self.step,
+                                 "code": err})
             if (action == "dig" and err == "wrong_tool"
                     and "pickaxe" in str(
                         (outcome.get("error") or {}).get("message") or "")):
                 # No pickaxe: the route must craft one first, never dig stone
                 # bare-handed (zero drops, seven no_drop digs in one run).
                 self.record({"type": "need_pickaxe", "step": self.step})
-            if action == "dig" and err in ("unsafe_floor", "lava_nearby",
-                                           "nothing_to_dig", "not_diggable",
-                                           "stalled"):
+            _dig_policy = {}
+            if err:
+                _dig_policy = (getattr(self.failures, "POLICY", {})
+                               .get(err) or {})
+            if action == "dig" and "dig" in (_dig_policy.get("block") or ()):
                 # A refused dig is not retried: report it to the failure module
                 # (already recorded in _handle_failure), remember the cell for
                 # the backoff, AND drop it from the target cache so the planner
