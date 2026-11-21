@@ -49,8 +49,6 @@ FATAL_ENV = {"invalid_token", "http_401", "http_403", "wrong_server"}
 
 
 class FailureHandler:
-    # class-level alias so callers holding a handler instance can read it
-    POLICY = POLICY
     def __init__(self, *, sleep=time.sleep, clock=time.monotonic):
         self.sleep = sleep
         self.clock = clock
