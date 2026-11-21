@@ -584,17 +584,21 @@ class Controller:
                              wait=True, **args)
 
     def _can_jump_here(self, target) -> bool:
-        """True when the step between here and target is at most 1 block up."""
+        """True when the step to the destination cell is at most 1 block up.
+
+        ``target`` is "one above the destination cell" (the aim point), so the
+        destination floor is target[1] - 1.
+        """
         here = self._pos()
         if here is None:
             return False
-        hx, hy, hz = (int(round(v)) for v in here)
+        hy = int(round(here[1]))
         tx, ty, tz = (int(round(v)) for v in target)
-        if ty - hy > 1:
+        dest_y = ty - 1
+        if dest_y - hy > 1:
             return False            # too high to jump
-        # the block in front at head level must be clear to hop onto it
-        if _name(self.api, [tx, ty, tz]) not in AIR:
-            return False
+        if _name(self.api, [tx, dest_y, tz]) not in AIR:
+            return False            # destination blocked
         return True
 
     def _eye_yaw(self) -> float:
