@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import math
 
-from . import probe
 from . import resource
 
 # --- constants ------------------------------------------------------------

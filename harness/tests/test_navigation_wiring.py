@@ -33,6 +33,15 @@ class FakeApi:
 
 
 class NavigationWiringTest(unittest.TestCase):
+    def setUp(self):
+        # control_nav now owns move_to; this test pins the server-path detour
+        import os
+        os.environ["MC_AGENT_CONTROL_NAV"] = "0"
+
+    def tearDown(self):
+        import os
+        os.environ.pop("MC_AGENT_CONTROL_NAV", None)
+
     def test_stalled_move_runs_detour_and_retries(self):
         api = FakeApi()
         runner = api_action.ActionRunner(api)

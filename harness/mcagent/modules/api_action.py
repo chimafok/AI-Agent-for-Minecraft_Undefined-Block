@@ -544,6 +544,12 @@ class ActionRunner:
         if refusal is not None:
             return refusal
         if action == "move_to":
+            if self._control_nav_enabled():
+                target = (args or {}).get("pos")
+                if isinstance(target, list) and len(target) == 3:
+                    return self._post_check(
+                        action, args,
+                        self._control_nav().move_to(target))
             out = self._call(action, args)
             if (out.get("status") != "success"
                     and (out.get("error") or {}).get("code") == "stalled"):
@@ -569,6 +575,15 @@ class ActionRunner:
                     pass
             return out
         if action == "dig":
+            if self._control_nav_enabled():
+                target = (args or {}).get("pos")
+                if isinstance(target, list) and len(target) == 3:
+                    out = self._control_nav().dig(target)
+                    if out.get("status") == "success":
+                        return self._post_check(action, args, out)
+                    # fall back to the server dig once (control regression guard)
+                    return self._post_check(action, args,
+                                            self._call(action, args))
             pos = args.get("pos")
             dist = None
             if isinstance(pos, list) and len(pos) == 3:
@@ -653,6 +668,21 @@ class ActionRunner:
                 self._call(follow_action, follow_args)
             return first
         return self._post_check(action, args, self._call(action, args))
+
+    # ---- control-key navigation (replaces server move_to/dig) ----------
+
+    def _control_nav_enabled(self) -> bool:
+        """MC_AGENT_CONTROL_NAV: 1 (default) uses raw control keys.
+
+        Set to 0 to fall back to the server's move_to/dig actions.
+        """
+        import os
+        return os.environ.get("MC_AGENT_CONTROL_NAV", "1") not in (
+            "0", "false", "no")
+
+    def _control_nav(self):
+        from . import control_nav
+        return control_nav.Controller(self)
 
     def _call(self, action: str, args: dict) -> dict:
         if action == "move_to":
