@@ -228,10 +228,11 @@ class ResolveTargetTest(unittest.TestCase):
         self.assertFalse(carve)
 
     def test_buried_target_needs_carving(self):
-        # solid above as well: genuinely buried, must be dug out
+        # solid for metres above: genuinely buried, must be dug out
         api = FakeApi(pos=(0, 64, 0),
-                      blocks={(0, 64, 5): "stone", (0, 65, 5): "stone",
-                              (0, 66, 5): "stone"})
+                      blocks={y: "stone" for y in range(64, 75)
+                              for z in (5,) for _ in (0,)} |
+                             {(0, y, 5): "stone" for y in range(64, 75)})
         cell, carve = cn.resolve_target(api, [0, 64, 5])
         self.assertEqual(cell, [0, 64, 5])
         self.assertTrue(carve, "a buried target must be dug out")
