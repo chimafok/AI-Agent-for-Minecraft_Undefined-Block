@@ -959,6 +959,16 @@ def gather_candidates(snapshot) -> list[Candidate]:
     return out
 
 
+MINIMAL_KEEP = {"dig", "craft", "craft_manual", "place", "descend",
+                "find_blocks", "move_to", "eat"}
+MINIMAL_SCAN_ORES = {"iron_ore": 80.0, "deepslate_iron_ore": 80.0}
+
+
+def _minimal_mode() -> bool:
+    import os
+    return os.environ.get("MC_AGENT_MINIMAL", "") in ("1", "true", "yes")
+
+
 def candidates(snapshot, board=None, task=None) -> list[Candidate]:
     """All candidates, sorted by priority (board supplies the scan cache)."""
     if snapshot is None:
@@ -970,10 +980,15 @@ def candidates(snapshot, board=None, task=None) -> list[Candidate]:
     items.extend(tool_candidates(snapshot))
     items.extend(bridge_candidates(snapshot))
     items.extend(clearance_candidates(snapshot))
+    if _minimal_mode():
+        global SCAN_ORES
+        SCAN_ORES = dict(MINIMAL_SCAN_ORES)
     items.extend(scan_ore_candidates(snapshot))
     items.extend(cached_gather_candidates(snapshot))
     items.extend(reclaim_station_candidates(snapshot, task))
     items.extend(gather_candidates(snapshot))
+    if _minimal_mode():
+        items = [c for c in items if c.action in MINIMAL_KEEP]
     items.sort(key=lambda c: c.priority, reverse=True)
     return items
 

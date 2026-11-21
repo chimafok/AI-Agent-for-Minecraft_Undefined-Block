@@ -87,7 +87,9 @@ class Engine:
         self._live_status = None
         self._bunker_failures = 0
         self._bunker_disabled_until = 0.0
-        if planner is not None:
+        self.minimal = _os0.environ.get("MC_AGENT_MINIMAL", "") in (
+            "1", "true", "yes")
+        if planner is not None and not self.minimal:
             from .llm import ModelFallback
             self.model = ModelFallback(planner, sleep=sleep, clock=clock)
 

@@ -83,6 +83,9 @@ ITEM_ROUTES = {
     "iron_pickaxe": ["log", "crafting_table", "wooden_pickaxe", "stone",
                      "stone_pickaxe", "iron_ore", "furnace", "raw_iron",
                      "iron_ingot", "iron_pickaxe"],
+    # Single-goal route: dig ONE iron and stop (no smelting/crafting after).
+    "iron": ["log", "crafting_table", "wooden_pickaxe", "stone",
+             "stone_pickaxe", "iron_ore", "raw_iron"],
     "diamond": ["log", "crafting_table", "wooden_pickaxe", "stone",
                 "stone_pickaxe", "iron_ore", "furnace", "raw_iron",
                 "iron_ingot", "iron_pickaxe", "diamond"],
