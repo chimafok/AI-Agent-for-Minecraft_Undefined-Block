@@ -732,7 +732,7 @@ class Engine:
 
     # ---- position hygiene ------------------------------------------------
 
-    _DROP_SAFE = 40   # blocks: anything shallower is a survivable fall
+    _DROP_SAFE = 64   # blocks: anything shallower is a survivable fall
 
     def _drop_below(self, snap):
         """When standing on a small platform, jump down to the land below.
@@ -748,7 +748,7 @@ class Engine:
         x, y, z = (int(v) for v in pos)
         try:
             from . import probe
-            floor = probe.floor_check(self.api, pos, depth=40)
+            floor = probe.floor_check(self.api, pos, depth=64)
         except (MinecraftError, TransportError, ValueError):
             return None
         hazard = floor.get("hazard")
