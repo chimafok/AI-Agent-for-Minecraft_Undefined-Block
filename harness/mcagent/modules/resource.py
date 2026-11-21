@@ -358,6 +358,13 @@ def affordable(counts: dict, item: str) -> bool:
     return all(material_count(counts, m) >= qty for m, qty in need.items())
 
 
+# 3x3 recipes: only craftable at a crafting table.
+NEEDS_TABLE = {"wooden_pickaxe", "stone_pickaxe", "iron_pickaxe",
+               "diamond_pickaxe", "furnace", "wooden_sword", "stone_sword",
+               "iron_sword", "diamond_sword", "wooden_axe", "stone_axe",
+               "iron_axe", "diamond_axe", "wooden_shovel", "stone_shovel",
+               "iron_shovel", "diamond_shovel", "wooden_hoe", "stone_hoe",
+               "iron_hoe", "bow", "shield", "bucket", "chest", "boat"}
 CRAFTABLE = ("crafting_table", "wooden_pickaxe", "stone_pickaxe",
              "iron_pickaxe", "furnace", "stick", "wooden_sword")
 MANUAL_GRID_NAMES = {"crafting_table": True, "stick": True,
@@ -465,7 +472,12 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
                         skip_craft = bool(
                             (board.stations() if board is not None else {})
                             .get("crafting_table"))
-                if not skip_craft:
+                if not skip_craft and nxt not in NEEDS_TABLE:
+                    # The server-side craft locks onto a station near the bot;
+                    # every 3x3 recipe failed 85 times with
+                    # "no crafting table within 32 blocks".  Those recipes
+                    # must go through craft_manual (with a placed table) or
+                    # the place-table candidate above - never this path.
                     out.append(Candidate("craft", {"item": nxt, "count": 1},
                                          88.0, f"route: craft {nxt}",
                                          "route"))
