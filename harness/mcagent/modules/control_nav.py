@@ -205,7 +205,12 @@ def resolve_target(api, target, from_pos=None) -> tuple | None:
     x, y, z = cell
     feet_name = _name(api, cell)
     if feet_name not in AIR:
-        return cell, True               # buried: dig it out
+        # solid target: usually the ground surface - stand on top of it
+        for up in (1, 2, 3):
+            cand = [x, y + up, z]
+            if standing_ok(api, cand):
+                return cand, False
+        return cell, True               # truly buried: dig it out
     # air but no floor: look down for a standable cell
     for dy in range(1, 6):
         cand = [x, y - dy, z]
