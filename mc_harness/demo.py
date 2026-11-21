@@ -1,4 +1,5 @@
 import json
+import math
 import time
 from collections import Counter
 from tempfile import TemporaryDirectory
@@ -91,9 +92,10 @@ class DemoWorld:
             return self.ok(entities=[])
         if name == "get_block":
             value = self.block(params["pos"])
-            return self.ok(name=value, diggable=value != "air", harvest_tool_ok=True)
+            properties = {"distance": 2, "persistent": False} if value.endswith("_leaves") else {}
+            return self.ok(name=value, diggable=value != "air", harvest_tool_ok=True, properties=properties)
         if name == "move_to":
-            self.pos = [params["x"] + 0.5, params["y"], params["z"] + 0.5]
+            self.pos = [math.floor(params["x"]) + 0.5, params["y"], math.floor(params["z"]) + 0.5]
             return self.ok(pos=self.pos)
         if name == "equip":
             self.held = params["item"]
@@ -136,8 +138,7 @@ class DemoWorld:
                 raise httpx.ReadTimeout("模拟回执丢失", request=request)
             return self.ok(crafted=item, gained=output * batches)
         if name == "window/view":
-            return self.ok(sections={"fuel": self.items(self.fuel), "input": self.items(self.input),
-                                     "output": self.items(self.output)}, info={"burning": False})
+            return self.ok(**self.furnace_view())
         if name == "window/act":
             operation = params["ops"][0]
             if operation["op"] == "put":
@@ -155,8 +156,12 @@ class DemoWorld:
                     self.complete("smelt_iron")
                 self.bag.update(self.output)
                 self.output.clear()
-            return self.ok(done=[operation])
+            return self.ok(done=[operation], window=self.furnace_view())
         return self.error("unknown_api")
+
+    def furnace_view(self):
+        return {"sections": {"fuel": self.items(self.fuel), "input": self.items(self.input),
+                             "output": self.items(self.output)}, "info": {"burning": False}}
 
 
 async def run_demo(*, lost_reply=False, goal="iron_pickaxe", from_empty=False, world=None, model_transport=None):

@@ -70,10 +70,10 @@ def decrypt_dpapi(value):
             free(plaintext.data)
 
 
-def load_settings(path, *, hybrid):
+def load_settings(path, *, hybrid, lan=False):
     settings = read_env_file(path) if path is not None else {}
     result = {}
-    keys = GAME_KEYS + MODEL_KEYS if hybrid else GAME_KEYS
+    keys = (() if lan else GAME_KEYS) + (MODEL_KEYS if hybrid else ())
     for key in keys:
         value = os.environ.get(key)
         if value is None:

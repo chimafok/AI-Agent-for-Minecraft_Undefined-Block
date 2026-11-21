@@ -21,16 +21,17 @@ ACTIONS = {
 
 
 class GameClient:
-    def __init__(self, url, username, password, *, transport=None):
+    def __init__(self, url, username, password, *, transport=None, trust_env=True):
         self.url = url.rstrip("/")
         self.username = username
         self.password = password
         self.token = None
         self.session = 0
-        self._read = httpx.AsyncClient(timeout=5, transport=transport)
-        self._monitor = httpx.AsyncClient(timeout=2, transport=transport)
-        self._action = httpx.AsyncClient(timeout=25, transport=transport)
-        self._interrupt = httpx.AsyncClient(timeout=7, transport=transport)
+        options = {"transport": transport, "trust_env": trust_env}
+        self._read = httpx.AsyncClient(timeout=5, **options)
+        self._monitor = httpx.AsyncClient(timeout=2, **options)
+        self._action = httpx.AsyncClient(timeout=25, **options)
+        self._interrupt = httpx.AsyncClient(timeout=7, **options)
 
     async def __aenter__(self):
         return self

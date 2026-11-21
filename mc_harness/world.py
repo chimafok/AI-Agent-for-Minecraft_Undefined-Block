@@ -20,6 +20,11 @@ def cell(pos):
     return tuple(map(math.floor, pos))
 
 
+def stand_position(point):
+    x, y, z = point
+    return x + 0.5, y, z + 0.5
+
+
 def dimension_name(name):
     return {"the_nether": "nether", "the_end": "end"}.get(name, name)
 
@@ -68,6 +73,8 @@ class Observer:
         self.clock = clock
         self.history = deque(maxlen=5)
         self.changed = asyncio.Event()
+        self._published = asyncio.Event()
+        self._inventory = None
         self._session = None
         self.cursor = 0
         self.danger = 0
@@ -83,6 +90,41 @@ class Observer:
     def usable(self, snap):
         return (snap is not None and snap.ready and snap.pos is not None
                 and snap.scope[0] == self.api.session and self.clock() - snap.at <= 2)
+
+    async def inventory(self, snap):
+        cached = self._inventory
+        if cached is not None:
+            scope, observed_at, inventory = cached
+            if scope == snap.scope and self.clock() - observed_at < self.interval:
+                return inventory
+        inventory = await self.api.observe("inventory")
+        latest = self.latest
+        if latest and latest.scope == snap.scope and snap.scope[0] == self.api.session:
+            self._inventory = snap.scope, self.clock(), inventory
+        return inventory
+
+    def invalidate_inventory(self):
+        self._inventory = None
+
+    async def status_after(self, scope, observed_after):
+        try:
+            async with asyncio.timeout(1.2):
+                while True:
+                    snap = self.latest
+                    if snap and snap.scope != scope:
+                        return {}
+                    if self.usable(snap) and snap.at >= observed_after:
+                        return snap.status
+                    await self._published.wait()
+        except TimeoutError:
+            return {}
+
+    async def wait_until_unsafe(self, scope, serial, unsafe):
+        while True:
+            snap = self.latest
+            if not self.usable(snap) or snap.scope != scope or self.danger != serial or unsafe(snap):
+                return
+            await self._published.wait()
 
     def publish(self, status, stamp=None):
         previous = self.latest
@@ -102,6 +144,8 @@ class Observer:
             freshen(dict(status)), self.cursor, self.danger, self.deaths, hostiles,
         ))
         self.changed.set()
+        published, self._published = self._published, asyncio.Event()
+        published.set()
 
     async def status_loop(self):
         while True:

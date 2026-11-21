@@ -4,9 +4,11 @@ import time
 
 import httpx
 
+MODEL_WAIT_LIMIT = 3.0
+
 
 class Advisor:
-    def __init__(self, url, key, model, journal, *, transport=None, limit=2.0):
+    def __init__(self, url, key, model, journal, *, transport=None, limit=MODEL_WAIT_LIMIT):
         self.url = url.rstrip("/") + "/chat/completions"
         self.key = key
         self.model = model
@@ -60,10 +62,10 @@ class Advisor:
         elapsed = time.monotonic() - started
         await self.journal.event("模型回执", 有效=index is not None, 耗时=elapsed,
                                  一秒内=index is not None and elapsed <= 1,
-                                 两秒内=index is not None and elapsed <= self.limit)
+                                 三秒内=index is not None and elapsed <= MODEL_WAIT_LIMIT)
         return index if elapsed <= self.limit else None
 
-    async def choose(self, status, candidates, *, remaining):
+    async def choose(self, status, candidates, *, remaining, abort=None):
         if (len(candidates) < 2 or remaining <= 0 or time.monotonic() < self.retry_at
                 or (self.active is not None and not self.active.done())):
             return None
@@ -71,12 +73,20 @@ class Advisor:
             self.active.result()
         started = time.monotonic()
         self.active = asyncio.create_task(self.infer(status, candidates, started))
+        safety = asyncio.create_task(abort()) if abort else None
+        watching = {self.active, safety} if safety is not None else {self.active}
         # 只停止等待。HTTP 请求自然结束前仍独占同一槽位。
-        done, _ = await asyncio.wait({self.active}, timeout=min(remaining, self.limit))
-        if done:
-            index = self.active.result()
-            if index is not None and time.monotonic() - started <= self.limit:
-                return index
+        try:
+            done, _ = await asyncio.wait(watching, timeout=min(remaining, self.limit),
+                                         return_when=asyncio.FIRST_COMPLETED)
+            if self.active in done and safety not in done:
+                index = self.active.result()
+                if index is not None and time.monotonic() - started <= self.limit:
+                    return index
+        finally:
+            if safety is not None:
+                safety.cancel()
+                await asyncio.gather(safety, return_exceptions=True)
         return None
 
     async def close(self):

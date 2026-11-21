@@ -8,7 +8,7 @@ from .api import GameError
 from .execution import Executor
 from .safety import danger
 from .strategy import Strategy, action_key, stock
-from .world import count_items
+from .world import cell, count_items
 
 SCORE_TABLE = json.loads(Path(__file__).with_name("score_v2.json").read_text(encoding="utf-8"))
 AUTH_ERRORS = {"invalid_credentials", "no_profile", "auth_error"}
@@ -29,7 +29,7 @@ def timestamp(value):
 
 class Runtime:
     def __init__(self, api, observer, probe, journal, *, advisor=None, goal=None, advancement=None,
-                 conditional=(), logger=print, from_empty=False):
+                 conditional=(), logger=print, from_empty=False, buried_routes=False):
         self.api = api
         self.observer = observer
         self.probe = probe
@@ -39,7 +39,8 @@ class Runtime:
         self.advancement = advancement
         self.from_empty = from_empty
         self.logger = logger
-        self.strategy = Strategy(api, probe, allow_pickup=not from_empty)
+        self.strategy = Strategy(api, probe, allow_pickup=not from_empty, buried_routes=buried_routes,
+                                 enclosed_mining=True)
         self.executor = Executor(api, observer, probe, journal, self.strategy)
         self.points = {name: row["点数"] for name, row in SCORE_TABLE.items()
                        if not row["条件"] or name in conditional}
@@ -48,6 +49,16 @@ class Runtime:
         self.progress_scope = None
         self.next_reconnect = 0
         self.last_danger = 0
+        self.safety_scope = None
+        self.resume_after = 0
+        self.wait_reason = None
+        self.wait_logged_at = 0
+
+    async def report_wait(self, reason, snap=None, **details):
+        now = time.monotonic()
+        if self.journal.live_log is not None and (reason != self.wait_reason or now - self.wait_logged_at >= 5):
+            self.wait_reason, self.wait_logged_at = reason, now
+            await self.journal.event("等待", 原因=reason, 坐标=snap.pos if snap else None, **details)
 
     async def sync_progress(self, snap, start, finish):
         now = time.monotonic()
@@ -84,10 +95,16 @@ class Runtime:
             asyncio.create_task(observer.entity_loop()),
             asyncio.create_task(executor.safety_loop()),
         ]
+        if self.probe.cube_batch:
+            tasks.append(asyncio.create_task(self.probe.scan_cube(observer)))
         outcome = "时间到"
         checked_inventory = not self.from_empty
+        noticed_diamonds = set()
         try:
             await self.journal.event("启动", 模式="定向" if self.goal or self.advancement else "计分")
+            if self.probe.cube_batch:
+                await self.journal.event("矿物扫描", 接口="get_block", 范围="25×25×25",
+                                         每批上限=self.probe.cube_batch)
             while time.monotonic() < deadline:
                 for task in tasks:
                     if task.done():
@@ -95,6 +112,7 @@ class Runtime:
                         raise RuntimeError("后台通道意外停止")
                 try:
                     if not await self.ready():
+                        await self.report_wait("等待游戏就绪", 接口状态=observer.error)
                         await asyncio.sleep(0.2)
                         continue
                     snap = observer.latest
@@ -102,17 +120,24 @@ class Runtime:
                     if observer.deaths > 0:
                         changed = getattr(self, "_reported_deaths", 0)
                         if observer.deaths > changed:
+                            details = snap.status.get("last_death") or {}
                             for _ in range(observer.deaths - changed):
-                                await self.journal.event("死亡")
+                                await self.journal.event("死亡", 坐标=details.get("pos"), 原因=details.get("cause"))
                             self._reported_deaths = observer.deaths
                     if checked_inventory:
                         await executor.reconcile(snap)
-                    inventory = await self.api.observe("inventory")
                     current = observer.latest
                     if (not observer.usable(current) or current.scope != snap.scope
                             or current.status.get("busy") is not None):
+                        await self.report_wait("等待空闲或刷新状态", current, 忙碌=current.status.get("busy") if current else None)
                         await asyncio.sleep(0.15)
                         continue
+                    inventory = await observer.inventory(current)
+                    latest = observer.latest
+                    if (not observer.usable(latest) or latest.scope != current.scope
+                            or latest.status.get("busy") is not None):
+                        continue
+                    current = latest
                     bag = count_items(inventory)
                     if not checked_inventory:
                         if (bag or inventory.get("held") or inventory.get("offhand")
@@ -124,23 +149,48 @@ class Runtime:
                         await executor.reconcile(current)
                     # 生存优先于进度查询和模型。
                     serial = observer.danger
+                    if self.safety_scope != current.scope:
+                        self.safety_scope = current.scope
+                        self.last_danger = serial
+                        self.resume_after = 0
                     emergency = danger(current, self.probe) or ("受伤" if serial != self.last_danger else None)
                     if emergency:
                         self.last_danger = serial
+                        self.resume_after = time.monotonic() + 2
+                        if emergency in {"附近有敌对生物", "受伤"}:
+                            self.probe.defer("avoid_return", cell(current.pos), 35)
                         action = await self.strategy.recover(current, inventory, emergency)
                         if action and not self.probe.deferred(action.name, action_key(action)):
-                            await self.journal.event("生存接管", 原因=emergency)
+                            await self.journal.event("生存接管", 原因=emergency, 坐标=current.pos,
+                                                     血量=current.status.get("health"),
+                                                     敌情=[{"名称": entity.get("name"), "坐标": entity.get("pos")}
+                                                           for entity in current.hostiles[:5]])
                             await executor.perform(action, current, inventory, deadline)
                         else:
+                            await self.report_wait("危险尚未解除，暂无可执行的撤离动作", current,
+                                                   危险=emergency, 血量=current.status.get("health"))
                             await asyncio.sleep(0.35)
                         continue
+                    if time.monotonic() < self.resume_after:
+                        await self.report_wait("确认威胁解除后再继续任务", current)
+                        await asyncio.sleep(0.2)
+                        continue
+                    self.probe.remember_stand(current)
                     if executor.pending:
+                        await self.report_wait("等待上一条动作核对", current)
                         await asyncio.sleep(0.3)
                         continue
                     try:
                         await self.sync_progress(current, start, finish)
                     except GameError as exc:
                         await self.journal.event("进度观察失败", 原因=exc.code)
+                    if self.goal == "diamond":
+                        hits = self.probe.mineral_hits(current, {"diamond_ore", "deepslate_diamond_ore"})
+                        new = [(name, point) for name, point in hits
+                               if (current.scope, point) not in noticed_diamonds]
+                        if new:
+                            noticed_diamonds.update((current.scope, point) for _, point in new)
+                            await self.journal.event("发现钻石矿", 数量=len(new), 最近坐标=new[0][1])
                     if ((self.goal and stock(bag, self.goal) > 0)
                             or (self.advancement and self.advancement in self.completed)):
                         outcome = ("粗铁来源未确认" if self.from_empty and not executor.confirmed_iron
@@ -152,22 +202,34 @@ class Runtime:
                     candidates = await self.strategy.candidates(
                         current, inventory, self.completed, self.points, goal=self.goal,
                         advancement=self.advancement, elapsed=time.time() - start,
-                        remaining=remaining, compare_mining_targets=self.from_empty and self.advisor is not None)
+                        remaining=remaining, compare_mining_targets=self.goal is not None and self.advisor is not None)
                     if not candidates:
+                        await self.report_wait(self.strategy.blocked_reason or "当前没有可执行的采集或探路动作", current)
                         await asyncio.sleep(0.5)
                         continue
                     choice = None
                     if (self.advisor and len(candidates) > 1 and candidates[1].rank >= candidates[0].rank / 2
                             and observer.usable(observer.latest) and observer.latest.scope == current.scope
                             and observer.danger == serial and not danger(observer.latest, self.probe)):
-                        choice = await self.advisor.choose(current.status, candidates,
-                                                           remaining=deadline - time.monotonic())
+                        choice = await self.advisor.choose(
+                            current.status, candidates, remaining=deadline - time.monotonic(),
+                            abort=lambda: observer.wait_until_unsafe(
+                                current.scope, serial, lambda snap: danger(snap, self.probe)),
+                        )
+                        latest = observer.latest
+                        if (not observer.usable(latest) or latest.scope != current.scope
+                                or observer.danger != serial or danger(latest, self.probe)):
+                            continue
                     selected = candidates[0 if choice is None else choice]
                     source = "规则" if choice is None else "模型"
-                    await self.journal.event("选定任务", 目标=selected.objective, 来源=source, 动作=selected.action.name)
-                    self.logger(f"[{source}] {selected.objective} · {selected.action.summary}")
+                    await self.journal.event("选定任务", 目标=selected.objective, 来源=source,
+                                             动作=selected.action.name, 说明=selected.action.summary)
+                    if self.logger is not None:
+                        self.logger(f"[{source}] {selected.objective} · {selected.action.summary}")
                     result = await executor.perform(selected.action, current, inventory, deadline,
                                                     expected_danger=serial)
+                    if result == "success":
+                        self.wait_reason = None
                     if (selected.objective == "探路" and result == "success"):
                         self.probe.defer("explore", selected.action.evidence, 120)
                     if result != "success":
@@ -189,6 +251,9 @@ class Runtime:
             return outcome
         except asyncio.CancelledError:
             outcome = "手动停止"
+            raise
+        except Exception:
+            outcome = "运行异常"
             raise
         finally:
             for task in tasks:

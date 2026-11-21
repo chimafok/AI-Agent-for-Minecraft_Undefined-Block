@@ -1,13 +1,42 @@
 import asyncio
 import json
+import os
 import sqlite3
 import time
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 
 
 def encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+class LiveTestLog:
+    def __init__(self, stream, run_id):
+        self.stream = stream
+        self.run_id = run_id
+
+    def __call__(self, at, kind, data):
+        self.stream.write(encode({"时间": at, "场次": self.run_id, "类型": kind, "数据": data}) + "\n")
+        self.stream.flush()
+        if kind == "动作准备":
+            return
+        if kind == "动作执行":
+            action = data["动作"]
+            detail = f"#{data['编号']} {action['summary']} ({action['name']}) {encode(action['args'])}"
+        elif kind == "动作结果":
+            detail = f"#{data['编号']} {data['状态']}"
+            if data.get("原因"):
+                detail += f" · {data['原因']}"
+            if data.get("耗时") is not None:
+                detail += f" · {data['耗时']:.2f} 秒"
+        elif kind == "选定任务":
+            detail = f"[{data['来源']}] {data['说明']}"
+        else:
+            detail = encode(data) if data else ""
+        clock = datetime.fromtimestamp(at).strftime("%H:%M:%S")
+        print(f"[{clock}] [{kind}] {detail}".rstrip(), flush=True)
 
 
 @contextmanager
@@ -16,13 +45,12 @@ def lease(path):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+b") as handle:
-        handle.seek(0)
-        if handle.read(1) == b"":
+        if os.fstat(handle.fileno()).st_size == 0:
             handle.write(b"\0")
             handle.flush()
         handle.seek(0)
         try:
-            if __import__("os").name == "nt":
+            if os.name == "nt":
                 import msvcrt
                 msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
             else:
@@ -34,9 +62,10 @@ def lease(path):
 
 
 class Journal:
-    def __init__(self, path, run_id):
+    def __init__(self, path, run_id, *, live_log=None):
         self.path = Path(path)
         self.run_id = run_id
+        self.live_log = live_log
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
     def _use(self, fn, *args):
@@ -90,15 +119,23 @@ class Journal:
         await self._run(lambda db: db.execute(
             "INSERT INTO events(run,at,kind,data) VALUES (?,?,?,?)",
             (self.run_id, time.time(), kind, encode(data))))
+        self.trace(kind, **data)
+
+    def trace(self, kind, **data):
+        if self.live_log is not None:
+            self.live_log(time.time(), kind, data)
 
     async def start_action(self, action):
-        return await self._run(lambda db: db.execute(
+        ident = await self._run(lambda db: db.execute(
             "INSERT INTO actions(run,at,action) VALUES (?,?,?)",
             (self.run_id, time.time(), encode(action))).lastrowid)
+        self.trace("动作准备", 编号=ident, 意图=action)
+        return ident
 
     async def finish_action(self, ident, outcome):
         await self._run(lambda db: db.execute("UPDATE actions SET result=? WHERE id=? AND run=?",
                                               (encode(outcome), ident, self.run_id)))
+        self.trace("动作结果", 编号=ident, **outcome)
 
     async def pending_actions(self):
         def work(db):
