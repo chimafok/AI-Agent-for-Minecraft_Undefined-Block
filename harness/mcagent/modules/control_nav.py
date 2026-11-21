@@ -1081,15 +1081,21 @@ class Controller:
             # close the distance properly.  A few plain steps only cover ~2
             # blocks, which is why a tree 13 blocks away reported too_far.
             if not self._in_move:
-                # top-level dig: the planner can walk there (no re-entrancy)
-                self._move_to_inner(pos, min(20.0, max_s * 2.0))
-            else:
-                # inside move_to/carve: walk, do not recurse into move_to
-                for _ in range(40):
+                # top-level dig: just WALK closer (user: too far -> walk there).
+                # The full planner is only used as a quick first attempt; when
+                # it fails we do not fall back to the slow tunnel, we simply
+                # keep walking toward the block until it is in reach.
+                self._move_to_inner(pos, min(12.0, max_s))
+            here = self._pos()
+            if here is None or dist(here, pos) > DIG_REACH - 0.4:
+                # simple closed-loop approach: aim at the block and walk
+                for _ in range(60):
                     here = self._pos()
                     if here is None or dist(here, pos) <= DIG_REACH - 0.4:
                         break
-                    self._walk(pos)
+                    if self._stop_requested():
+                        return _failed("stopped", "operator stop")
+                    self._walk([pos[0], int(round(here[1])) + 1, pos[2]])
             here = self._pos()
             if here is None or dist(here, pos) > DIG_REACH + 0.6:
                 return _failed("too_far", f"cannot reach {pos}")
