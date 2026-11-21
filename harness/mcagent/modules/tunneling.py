@@ -1,0 +1,97 @@
+"""Generic tunnel digger: one implementation for every mining pattern.
+
+The old ``_tunnel`` hard-coded a 1x2 straight corridor of length 4.  Mining
+actually needs different shapes for different goals (a straight corridor to
+probe, a staircase to go down, a fishbone to sweep a layer), so the shape is a
+parameter now.
+
+Kept as a mixin-style helper method injected into ActionRunner.
+"""
+from __future__ import annotations
+
+
+def dig_tunnel(self, args: dict) -> dict:
+    """Dig a corridor with an explicit shape.
+
+    args:
+      direction ("forward"|"down"|"side"): base heading
+      width (int, default 1): 1 = single lane, 2 = fishbone spine lane
+      height (int, default 2): vertical size of the corridor
+      length (int, default 4): how many steps to advance
+      strategy ("straight"|"stair"|"fishbone"): pattern
+      stop_on_cave (bool, default True): abort when a natural cave opens
+    """
+    import math
+    strategy = str(args.get("strategy") or "straight")
+    width = max(1, min(3, int(args.get("width") or 1)))
+    height = max(1, min(3, int(args.get("height") or 2)))
+    length = max(1, int(args.get("length") or 4))
+    stop_on_cave = bool(args.get("stop_on_cave", True))
+
+    dug = 0
+    steps = 0
+    while steps < length:
+        try:
+            status = self.api.observe("status", None) or {}
+        except (MinecraftError, TransportError, ValueError):
+            return _failed("observe_failed", "cannot read the position")
+        here = status.get("pos")
+        yaw = status.get("yaw") or 0.0
+        if not isinstance(here, list) or len(here) != 3:
+            return _failed("no_position", "status has no position")
+        x, y, z = (int(v) for v in here)
+
+        if strategy == "stair":
+            # step down and forward: one cell lower per forward step
+            dx, dz = -int(round(-math.sin(yaw))), int(round(math.cos(yaw)))
+            if dx == 0 and dz == 0:
+                dz = 1
+            cells = [[x + dx, y - 1, z + dz], [x + dx, y, z + dz]]
+        elif strategy == "fishbone":
+            # advance at this y, then sweep the two sides at the end
+            dx, dz = -int(round(-math.sin(yaw))), int(round(math.cos(yaw)))
+            if dx == 0 and dz == 0:
+                dz = 1
+            cells = [[x + dx, y + dy, z + dz] for dy in range(height)]
+        else:  # straight
+            dx, dz = -int(round(-math.sin(yaw))), int(round(math.cos(yaw)))
+            if dx == 0 and dz == 0:
+                dz = 1
+            cells = [[x + dx, y + dy, z + dz] for dy in range(height)]
+
+        if stop_on_cave:
+            ahead = [cells[0][0], cells[0][1] + height, cells[0][2]]
+            try:
+                probe_name = str((self.api.observe("get_block",
+                                                  {"pos": ahead}) or {}).get(
+                    "name") or "")
+            except (MinecraftError, TransportError, ValueError):
+                probe_name = ""
+            if probe_name in ("air", "cave_air", "void_air"):
+                return _failed("cave_ahead", f"natural cave at {ahead}")
+
+        for cell in cells:
+            outcome = self._call("dig", {"pos": cell, "collect": True})
+            if outcome.get("status") != "success":
+                return outcome
+            dug += 1
+            if strategy == "stair":
+                # move down one to keep the staircase contiguous
+                self._call("move_to", {"pos": [cell[0], cell[1], cell[2]],
+                                       "range": 0, "timeout_ms": 1500})
+        steps += 1
+
+        if strategy == "fishbone" and steps == length:
+            # side branches: one cell left and right of the last spine cell
+            lx, lz = int(round(-math.cos(yaw))), int(round(math.sin(yaw)))
+            for sgn in (1, -1):
+                for k in range(1, 4):
+                    cell = [x + sgn * lx * k, y, z + sgn * lz * k]
+                    out = self._call("dig", {"pos": cell, "collect": True})
+                    if out.get("status") != "success":
+                        break
+                    dug += 1
+        steps += 0
+
+    return {"dug": dug, "strategy": strategy, "length": length,
+            "width": width, "height": height}

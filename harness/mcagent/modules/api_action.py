@@ -547,7 +547,11 @@ class ActionRunner:
         if action == "descend":
             return self._descend(args)
         if action == "tunnel":
-            return self._post_check(action, args, self._tunnel(args))
+            # Generic digger: shape comes from args (straight/stair/fishbone);
+            # the old fixed 1x2 corridor is just one of its strategies.
+            from .tunneling import dig_tunnel
+            return self._post_check(action, args,
+                                    dig_tunnel(self, args or {}))
         if action == "craft_manual":
             return self._post_check(action, args, self._craft_manual(args))
         if action == "attack" and isinstance(args.get("then"), dict):
