@@ -800,9 +800,13 @@ class Engine:
                                  "drops": len(self.board.drops())})
                 else:
                     # An empty find_blocks must not be retried every tick: note
-                    # the failure so the planner switches strategy (explore)
-                    # instead of querying the same spot forever.
-                    self.board.remember_failure("find_blocks", (0, 0, 0), "empty")
+                    # it so the planner switches strategy (explore) instead of
+                    # querying the same spot forever.  The key carries the
+                    # radius: an empty 16-block sweep says nothing about 48.
+                    _swept = (args or {}).get("radius")
+                    _key = ((_swept, 0, 0) if isinstance(_swept, int)
+                            else (0, 0, 0))
+                    self.board.remember_failure("find_blocks", _key, "empty")
                     self.board.remember_loop(action, "empty")
             self._note_wander_result(action, outcome)
             if action == "dig" and err in ("unsafe_floor", "lava_nearby",
