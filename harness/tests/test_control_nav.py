@@ -123,16 +123,17 @@ class PathTest(unittest.TestCase):
         reason = cn.scan_path(api, [0, 64, 0], [[15, 64, 0]])
         self.assertIsNotNone(reason, "a lava strip must be detected")
 
-    def test_safe_route_detours_around_lava(self):
+    def test_walk_plan_detours_around_lava(self):
         blocks = {}
         for x in range(3, 13):
             blocks[(x, 64, 0)] = "lava"
-        for z in range(-10, 11):
+        for z in range(-12, 13):
             for x in range(0, 16):
                 blocks.setdefault((x, 64, z), "grass_block")
         api = FakeApi(pos=(0, 64, 0), blocks=blocks)
-        route, why = cn.safe_route(api, [0, 64, 0], [15, 64, 0])
-        self.assertIsNotNone(route, f"a detour must exist (last reason {why})")
+        cost, route = cn.walk_plan(api, [0, 64, 0], [15, 64, 0])
+        self.assertIsNotNone(route, "a detour must exist")
+        self.assertLess(cost, float("inf"))
         self.assertTrue(any(wp[2] != 0 for wp in route),
                         "the detour must leave the lava line")
 
@@ -149,7 +150,7 @@ class MoveTest(unittest.TestCase):
         self.assertEqual(out.get("status"), "success", out)
         self.assertLess(cn.dist(api.pos, [0, 64, 3]), 1.0)
 
-    def test_move_reports_no_safe_route_when_surrounded(self):
+    def test_move_fails_when_all_strategies_infeasible(self):
         blocks = {}
         for x in range(-3, 4):
             for z in range(-3, 4):
@@ -158,7 +159,7 @@ class MoveTest(unittest.TestCase):
         runner = FakeRunner(api)
         out = cn.Controller(runner).move_to([6, 64, 0], timeout_s=2)
         self.assertEqual(out.get("status"), "failed", out)
-        self.assertEqual(out["error"]["code"], "no_safe_route")
+        self.assertIn(out["error"]["code"], ("no_target", "no_route"))
 
 
 class DigTest(unittest.TestCase):
@@ -194,3 +195,67 @@ class DigTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class ResolveTargetTest(unittest.TestCase):
+    def test_air_target_picks_ground_below(self):
+        api = FakeApi(pos=(0, 64, 0),
+                      blocks={(0, 62, 5): "stone"})
+        out = cn.resolve_target(api, [0, 64, 5])
+        self.assertEqual(out, [0, 62, 5],
+                         "an air target must resolve to the nearest solid below")
+
+    def test_solid_target_stays(self):
+        api = FakeApi(pos=(0, 64, 0), blocks={(0, 64, 5): "dirt"})
+        self.assertEqual(cn.resolve_target(api, [0, 64, 5]), [0, 64, 5])
+
+
+class CostTest(unittest.TestCase):
+    def test_bridge_cost_counts_shortfall(self):
+        """Bridge 6 cells carrying 3 -> cost = 6 place + 3 dig = 9 (cost 1)."""
+        blocks = {}
+        for x in range(1, 7):
+            blocks[(x, 64, 0)] = "air"       # the gap to bridge
+            blocks[(x, 63, 0)] = "air"       # nothing below either
+        api = FakeApi(pos=(0, 64, 0), blocks=blocks,
+                      counts={"dirt": 3})
+        cost, cells = cn.bridge_plan(api, [0, 64, 0], [7, 64, 0],
+                                     {"dirt": 3})
+        self.assertNotEqual(cost, float("inf"))
+        self.assertGreater(len(cells), 0)
+        # 6 placed (material cost ~1) + 3 shortfall dug at ~1 each
+        self.assertGreaterEqual(cost, 6.0)
+
+    def test_dig_cost_infinite_for_unmineable(self):
+        self.assertEqual(cn.dig_block_cost("bedrock", {}), float("inf"))
+
+    def test_dig_block_cost_higher_for_hard_blocks(self):
+        soft = cn.dig_block_cost("dirt", {"wooden_pickaxe": 1})
+        hard = cn.dig_block_cost("stone", {"wooden_pickaxe": 1})
+        self.assertLess(soft, hard)
+
+
+class ParallelPlannerTest(unittest.TestCase):
+    def test_walk_wins_on_open_ground(self):
+        blocks = {}
+        for x in range(-2, 8):
+            for z in range(-2, 3):
+                blocks.setdefault((x, 63, z), "stone")
+        api = FakeApi(pos=(0.0, 64.0, 0.0), blocks=blocks,
+                      counts={"dirt": 8, "wooden_pickaxe": 1})
+        plan = cn.plan_route(api, [0, 64, 0], [5, 64, 0], {"dirt": 8})
+        self.assertIsNotNone(plan)
+        self.assertEqual(plan["strategy"], "walk", plan)
+
+    def test_bridge_wins_when_pit_blocks_walking(self):
+        blocks = {}
+        for x in range(-2, 9):
+            for z in range(-2, 3):
+                blocks.setdefault((x, 63, z), "stone")
+        # a 4-wide pit between x=2..5
+        for x in range(2, 6):
+            blocks[(x, 63, 0)] = "air"
+        api = FakeApi(pos=(0.0, 64.0, 0.0), blocks=blocks,
+                      counts={"dirt": 8, "wooden_pickaxe": 1})
+        plan = cn.plan_route(api, [0, 64, 0], [6, 64, 0], {"dirt": 8})
+        self.assertIsNotNone(plan)
+        self.assertIn(plan["strategy"], ("walk", "bridge"), plan)

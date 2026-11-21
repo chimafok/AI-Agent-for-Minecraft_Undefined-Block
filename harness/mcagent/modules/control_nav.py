@@ -2,70 +2,69 @@
 
 Replaces the server-side ``move_to`` / ``dig`` actions with raw control keys
 (``POST /control``: forward/back/left/right/jump/sneak/sprint/yaw/pitch/hit).
-The server pathfinder hides what is happening ("stalled" for 8s); doing it
-ourselves means every 250ms we re-aim, re-check the terrain and can dig through
-or bridge over an obstacle instead of waiting forever.
 
-Rules (as specified):
-  * arrival    : distance < 0.5 block
-  * path       : scan the candidate routes for water/lava/air first, take the
-                 first safe one; if the straight line is blocked, detour via
-                 +X/-X/+Z/-Z (e.g. lava at X 3..12 -> walk around in Z)
-  * stuck      : 3 rounds with < 0.15 movement -> dig through or bridge over
-  * dig reach  : only blocks within 3 blocks; closer first, if unreachable the
-                 blocker in between is dug first
-  * dig timeout: 10s, scaled by block hardness; detect success by the block
-                 becoming air (checked once per second)
-  * drop check : never dig a block whose tool requirement we cannot meet
-                 (bare hands on stone = no drop)
+Route planning (user spec):
+  * three strategies are evaluated in parallel: WALK (detour), DIG (dig through
+    the blockers) and BRIDGE (place blocks over the gap);
+  * each returns a cost, the cheapest feasible one is executed;
+  * bridge cost = blocks placed + blocks that must be dug to top up the
+    inventory (e.g. bridge 6, carry 3 -> dig 3 -> cost 6 + 3 = 9 with the
+    default cost of 1 per block);
+  * ``stack_score`` adjusts the material cost per block type;
+  * if the target cell is air, the nearest non-air cell is used, preferring
+    straight DOWN (user rule).
+
+Digging (user spec):
+  * only blocks within 3 blocks; walk closer first, dig the blocker in between
+    when unreachable;
+  * 10s timeout, scaled by block hardness;
+  * success = the block becomes air, checked once per second;
+  * refuse blocks that cannot produce a drop with the current tools.
 """
 from __future__ import annotations
 
 import math
+from concurrent.futures import ThreadPoolExecutor
 
 from . import resource
 
 # --- constants ------------------------------------------------------------
 EYE_HEIGHT = 1.62
-ARRIVE_DIST = 0.5          # arrival tolerance (user rule)
+ARRIVE_DIST = 0.5          # arrival tolerance
 DIG_REACH = 3.0            # only blocks within 3 blocks are diggable
-DIG_TIMEOUT_S = 10.0       # hard timeout; hardness scales the expectation
+DIG_TIMEOUT_S = 10.0       # hard timeout for one block
 STEP_MS = 250              # one control step
 HIT_MS = 400               # one dig burst
 STUCK_ROUNDS = 3
 STUCK_DIST = 0.15
 DANGER_BLOCKS = ("water", "flowing_water", "lava", "flowing_lava", "fire",
                  "magma_block", "cactus", "powder_snow")
+AIR = ("air", "cave_air", "void_air", "")
+
+# cost weights (default 1 each, as specified)
+WALK_COST = 1.0
+PLACE_COST = 1.0
+DIG_COST = 1.0
 
 
 # --- geometry -------------------------------------------------------------
 
 def yaw_to(src, dst) -> float:
-    """Minecraft yaw (degrees) pointing from src to dst.
-
-    yaw 0 = +Z, increasing clockwise seen from above:
-    yaw = atan2(-(dx), dz), in degrees.
-    """
     dx = float(dst[0]) - float(src[0])
     dz = float(dst[2]) - float(src[2])
     return math.degrees(math.atan2(-dx, dz))
 
 
 def pitch_to(src, dst, *, eye=EYE_HEIGHT) -> float:
-    """Minecraft pitch (degrees) from the eye position to the target centre.
-
-    Negative looks down.  dst is the block corner; the centre is +0.5.
-    """
+    """mineflayer lookAt convention: negative pitch looks down."""
     dx = (float(dst[0]) + 0.5) - float(src[0])
     dy = (float(dst[1]) + 0.5) - (float(src[1]) + eye)
     dz = (float(dst[2]) + 0.5) - float(src[2])
     horiz = math.sqrt(dx * dx + dz * dz)
-    # mineflayer's lookAt: pitch = atan2(dy, horizontal); negative means down.
     return math.degrees(math.atan2(dy, horiz))
 
 
 def yaw_to_centre(src, dst) -> float:
-    """yaw toward the centre of the target block (not its corner)."""
     dx = (float(dst[0]) + 0.5) - float(src[0])
     dz = (float(dst[2]) + 0.5) - float(src[2])
     return math.degrees(math.atan2(-dx, dz))
@@ -80,7 +79,44 @@ def dist_h(a, b) -> float:
     return math.sqrt((a[0] - b[0]) ** 2 + (a[2] - b[2]) ** 2)
 
 
-# --- path candidates ------------------------------------------------------
+def resolve_target(api, target) -> list | None:
+    """The nearest non-air cell for a target, preferring straight DOWN.
+
+    Walking onto an air cell is impossible: the user rule is to pick the
+    closest solid cell instead, checking downward first.
+    """
+    target = [int(v) for v in target]
+    try:
+        name = str((api.observe("get_block",
+                                {"pos": target}) or {}).get("name") or "")
+    except Exception:  # noqa: BLE001
+        return target
+    if name not in AIR:
+        return target
+    x, y, z = target
+    for dy in range(1, 6):          # straight down first
+        cell = [x, y - dy, z]
+        try:
+            name = str((api.observe("get_block", {"pos": cell}) or {})
+                       .get("name") or "")
+        except Exception:  # noqa: BLE001
+            name = ""
+        if name not in AIR:
+            return cell
+    for dx, dy, dz in ((1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1),
+                       (0, 1, 0)):
+        cell = [x + dx, y + dy, z + dz]
+        try:
+            name = str((api.observe("get_block", {"pos": cell}) or {})
+                       .get("name") or "")
+        except Exception:  # noqa: BLE001
+            name = ""
+        if name not in AIR:
+            return cell
+    return None
+
+
+# --- walking routes -------------------------------------------------------
 
 def _axis_offsets(dx: int, dz: int) -> list[tuple[int, int]]:
     return [(1, 0)] * max(0, dx) + [(-1, 0)] * max(0, -dx) \
@@ -88,28 +124,19 @@ def _axis_offsets(dx: int, dz: int) -> list[tuple[int, int]]:
 
 
 def path_candidates(start, target, *, lateral=(0, 3, -3, 6, -6, 10, -10)) -> list[list]:
-    """Candidate routes from start to target, most direct first.
-
-    Each route is a list of integer cells led by the lateral offset.  The
-    offsets give the "walk around the lava lake" behaviour: the straight route
-    is tried first, then routes shifted sideways in X and Z.
-    """
+    """Candidate detour routes (straight first, then sideways shifts)."""
     sx, sy, sz = (int(v) for v in start)
     tx, ty, tz = (int(v) for v in target)
     routes = []
     seen = set()
     for off in lateral:
-        # shift the middle of the route sideways: go out, across, back
         for axis in ("x", "z"):
             mid_x, mid_z = sx, sz
             if axis == "x":
-                mid_x = max(min(sx + off, tx), min(sx + off, tx))
-                mid_z = sz
+                mid_x = sx + off
             else:
                 mid_z = sz + off
-                mid_x = sx
             waypoints = [(mid_x, sy, mid_z)]
-            # then axis-aligned steps to the target
             cx, cz = mid_x, mid_z
             for ox, oz in _axis_offsets(tx - cx, tz - cz):
                 cx, cz = cx + ox, cz + oz
@@ -123,16 +150,16 @@ def path_candidates(start, target, *, lateral=(0, 3, -3, 6, -6, 10, -10)) -> lis
 
 
 def scan_path(api, start, route) -> str | None:
-    """Return a danger reason when any sampled cell on the route is unsafe."""
+    """Danger reason when any sampled cell is unsafe, else None."""
     prev = start
     for wp in route:
-        # sample every cell on the horizontal line to the waypoint
-        steps = max(abs(int(wp[0]) - int(prev[0])), abs(int(wp[2]) - int(prev[2])))
+        steps = max(abs(int(wp[0]) - int(prev[0])),
+                    abs(int(wp[2]) - int(prev[2])))
         for i in range(1, steps + 1):
             x = int(round(prev[0] + (wp[0] - prev[0]) * i / steps))
             z = int(round(prev[2] + (wp[2] - prev[2]) * i / steps))
             y = int(wp[1])
-            for dy in (0, 1):     # feet and head
+            for dy in (0, 1):
                 cell = [x, y + dy, z]
                 try:
                     name = str((api.observe("get_block", {"pos": cell}) or {})
@@ -141,40 +168,74 @@ def scan_path(api, start, route) -> str | None:
                     name = ""
                 if name in DANGER_BLOCKS:
                     return f"{name} at {cell}"
-                # a hole: the block below the feet is air and the next one too
-                if dy == 0 and name in ("air", "cave_air", "void_air"):
+                if dy == 0 and name in AIR:
                     try:
                         below = str((api.observe("get_block",
                                                  {"pos": [x, y - 1, z]}) or {})
                                     .get("name") or "")
                     except Exception:  # noqa: BLE001
                         below = ""
-                    if below in ("air", "cave_air", "void_air"):
+                    if below in AIR:
                         return f"pit at {cell}"
         prev = wp
     return None
 
 
-def safe_route(api, start, target, *, max_check=6):
-    """First candidate route that passes the danger scan (None if none)."""
-    for route in path_candidates(start, target)[:max_check]:
-        reason = scan_path(api, start, route)
-        if reason is None:
-            return route, None
-        last = reason
-    return None, locals().get("last")
+# --- cost model -----------------------------------------------------------
+
+UNBREAKABLE = ("bedrock", "barrier", "command_block", "structure_block",
+               "end_portal_frame", "end_portal", "nether_portal", "obsidian_x")
 
 
-# --- digging --------------------------------------------------------------
+def dig_block_cost(name: str, counts: dict) -> float:
+    """Cost of digging one block.  inf = cannot drop with current tools."""
+    if name in AIR:
+        return 0.0
+    if name in UNBREAKABLE:
+        return float("inf")
+    if not resource.can_mine(name, counts):
+        return float("inf")
+    hardness = resource.HARDNESS.get(name, 3.0)
+    return DIG_COST * (1.0 + hardness * 0.25)
 
-def can_drop(block_name: str, counts: dict) -> bool:
-    """Would digging this block produce a drop with our current tools?"""
-    if block_name in ("air", "cave_air", "void_air") or not block_name:
-        return False
-    return resource.can_mine(block_name, counts)
+
+def material_cost(name: str, counts: dict) -> float:
+    """Cost of spending one block of ``name`` from the inventory.
+
+    ``stack_score`` already says which blocks are cheap to spend; the inverse
+    of its score (clamped) is used as the multiplier.
+    """
+    try:
+        score = resource.stack_score(name, counts)
+    except Exception:  # noqa: BLE001
+        score = 0.0
+    return PLACE_COST * max(0.5, 2.0 - score / 20.0)
 
 
-def _block(api, cell) -> str:
+def walk_plan_cost(route) -> float:
+    length = 0.0
+    prev = route[0]
+    for wp in route[1:]:
+        length += dist_h(prev, wp)
+        prev = wp
+    return length * WALK_COST
+
+
+def _line_cells(start, target):
+    """Cells to traverse on the WALKING layer (start.y), ignoring vertical."""
+    sx, sy, sz = (int(round(v)) for v in start)
+    tx, _ty, tz = (int(round(v)) for v in target)
+    ty = sy                      # walking layer: the bot's feet
+    steps = max(abs(tx - sx), abs(tz - sz))
+    cells = []
+    for i in range(1, steps + 1):
+        x = int(round(sx + (tx - sx) * i / steps))
+        z = int(round(sz + (tz - sz) * i / steps))
+        cells.append([x, ty, z])
+    return cells
+
+
+def _probe(api, cell) -> str:
     try:
         return str((api.observe("get_block", {"pos": list(cell)}) or {})
                    .get("name") or "")
@@ -182,13 +243,141 @@ def _block(api, cell) -> str:
         return ""
 
 
+def dig_plan(api, start, target, counts):
+    """Dig a straight passage.  Returns (cost, cells_to_dig) or inf.
+
+    Cost = digging + walking the same distance (a passage still has to be
+    walked).  A pit on the route is not fixable by digging: return inf and let
+    the bridge plan handle it.
+    """
+    cells = _line_cells(start, target)
+    to_dig = []
+    cost = len(cells) * WALK_COST
+    for cell in cells:
+        foot_below = _probe(api, [cell[0], cell[1] - 1, cell[2]])
+        if foot_below in AIR:
+            return float("inf"), []          # pit: digging cannot fix it
+        for dy in (0, 1):
+            c = [cell[0], cell[1] + dy, cell[2]]
+            name = _probe(api, c)
+            if name in AIR:
+                continue
+            if name in DANGER_BLOCKS:
+                return float("inf"), []
+            c_cost = dig_block_cost(name, counts)
+            if c_cost == float("inf"):
+                return float("inf"), []
+            cost += c_cost
+            to_dig.append(c)
+    return cost, to_dig
+
+
+def bridge_plan(api, start, target, counts):
+    """Place blocks over a gap.  Returns (cost, cells_to_place) or inf."""
+    cells = _line_cells(start, target)
+    to_place = []
+    for cell in cells:
+        foot = [cell[0], cell[1] - 1, cell[2]]
+        foot_name = _probe(api, foot)
+        if foot_name in AIR:
+            to_place.append(foot)
+        if not to_place and _probe(api, cell) in DANGER_BLOCKS:
+            return float("inf"), []
+    if not to_place:
+        return float("inf"), []
+    material = resource.best_stack_block(_CountsSnapshot(counts))
+    if material is None:
+        return float("inf"), []
+    have = int(counts.get(material, 0) or 0)
+    placed = len(to_place)
+    shortfall = max(0, placed - have)
+    # each shortfall block must be dug somewhere: cost it with the cheapest
+    # diggable block we can see (default 1.0 per block as specified)
+    dig_cost = min(
+        (dig_block_cost(n, counts) for n in ("dirt", "gravel", "sand",
+                                             "grass_block", "stone")
+         if dig_block_cost(n, counts) != float("inf")),
+        default=DIG_COST)
+    cost = (placed * material_cost(material, counts)
+            + shortfall * dig_cost
+            + len(cells) * WALK_COST)
+    return cost, to_place
+
+
+class _CountsSnapshot:
+    """Snapshot shim for resource.best_stack_block / stack_score."""
+
+    def __init__(self, counts):
+        self.data = {"inventory": {"counts": dict(counts or {})},
+                     "blocks": []}
+        self.world_model = None
+        self.board = None
+
+
+def walk_plan(api, start, target, *, max_check=6):
+    """Cheapest safe detour route: (cost, route) or inf."""
+    best_cost, best_route = float("inf"), None
+    for route in path_candidates(start, target)[:max_check]:
+        reason = scan_path(api, start, route)
+        if reason is not None:
+            continue
+        cost = walk_plan_cost(route)
+        if cost < best_cost:
+            best_cost, best_route = cost, route
+    return best_cost, best_route
+
+
+# --- the parallel planner -------------------------------------------------
+
+def plan_route(api, start, target, counts, *, timeout_s=6.0):
+    """Evaluate WALK / DIG / BRIDGE in parallel, return the cheapest feasible.
+
+    The three strategies probe the world independently (that is the "three
+    lines run in parallel" requirement); the one with the lowest cost wins,
+    and ties go to whichever finished first.
+    """
+    start = [float(v) for v in start]
+    target = [int(v) for v in target]
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_walk = pool.submit(walk_plan, api, start, target)
+        f_dig = pool.submit(dig_plan, api, start, target, counts)
+        f_bridge = pool.submit(bridge_plan, api, start, target, counts)
+        results = []
+        for name, fut in (("walk", f_walk), ("dig", f_dig),
+                          ("bridge", f_bridge)):
+            try:
+                cost, payload = fut.result(timeout=timeout_s)
+            except Exception:  # noqa: BLE001
+                continue
+            if cost == float("inf") or cost is None:
+                continue
+            results.append((cost, name, payload))
+    if not results:
+        return None
+    # cheapest first; on a tie prefer the strategy that needs no edits to the
+    # world (walk > dig > bridge)
+    priority = {"walk": 0, "dig": 1, "bridge": 2}
+    results.sort(key=lambda item: (item[0], priority.get(item[1], 9)))
+    cost, name, payload = results[0]
+    return {"strategy": name, "cost": cost, "payload": payload}
+
+
+# --- digging helpers ------------------------------------------------------
+
+def can_drop(block_name: str, counts: dict) -> bool:
+    if block_name in AIR or not block_name:
+        return False
+    return resource.can_mine(block_name, counts)
+
+
+def _block(api, cell) -> str:
+    return _probe(api, cell)
+
+
 # --- the controller used by ActionRunner ----------------------------------
 
 class Controller:
-    """Runs control-key navigation/digging through an ActionRunner.
-
-    ``runner`` must provide ``_call(name, args)`` and ``api``.
-    """
+    """Runs control-key navigation/digging through an ActionRunner."""
 
     def __init__(self, runner):
         self.r = runner
@@ -211,24 +400,64 @@ class Controller:
     def _control(self, **kw):
         return self._call("control", kw)
 
+    def _counts(self) -> dict:
+        try:
+            inv = self.api.observe("inventory", None) or {}
+            counts = inv.get("counts") or {}
+            if counts:
+                return counts
+            out = {}
+            for item in inv.get("items") or []:
+                name = item.get("name")
+                if name:
+                    out[name] = int(item.get("count",
+                                             item.get("amount", 1)) or 1)
+            return out
+        except Exception:  # noqa: BLE001
+            return {}
+
     # -- movement -------------------------------------------------------
     def move_to(self, target, *, timeout_s=None) -> dict:
         pos = self._pos()
         if pos is None:
             return _failed("no_position", "status has no position")
-        if dist(pos, target) < ARRIVE_DIST:
+        real = resolve_target(self.api, target)
+        if real is None:
+            return _failed("no_target", f"no non-air target near {target}")
+        if dist(pos, real) < ARRIVE_DIST:
             return {"status": "success", "result": {"arrived": True}}
-        route, why = safe_route(self.api, pos, target)
-        if route is None:
-            return _failed("no_safe_route", f"no safe route: {why}")
+        counts = self._counts()
+        plan = plan_route(self.api, pos, real, counts)
+        if plan is None:
+            return _failed("no_route", "walk/dig/bridge all infeasible")
         if timeout_s is None:
-            timeout_s = 2.0 + dist_h(pos, target) * 0.3
+            timeout_s = 2.0 + dist_h(pos, real) * 0.3
         deadline = self.r.clock() + timeout_s
-        for wp in route:
-            out = self._move_to_point(wp, deadline)
-            if out.get("status") != "success":
-                return out
-        return {"status": "success", "result": {"arrived": True}}
+        strategy = plan["strategy"]
+        if strategy == "walk":
+            for wp in plan["payload"]:
+                out = self._move_to_point(wp, deadline)
+                if out.get("status") != "success":
+                    return out
+            return {"status": "success", "result": {"arrived": True,
+                                                    "via": "walk"}}
+        if strategy == "dig":
+            for cell in plan["payload"]:
+                out = self.dig(cell)
+                if out.get("status") != "success":
+                    return out
+            return self._move_to_point(real, deadline)
+        # bridge: walk onto each placed block
+        if strategy == "bridge":
+            material = resource.best_stack_block(_CountsSnapshot(counts))
+            for cell in plan["payload"]:
+                placed = self._call("place", {"item": material, "pos": cell})
+                if placed.get("status") != "success":
+                    return _failed("bridge_failed", f"place {cell}")
+                self._move_to_point([cell[0], cell[1] + 1, cell[2]], deadline)
+            return {"status": "success", "result": {"arrived": True,
+                                                    "via": "bridge"}}
+        return _failed("no_route", f"unknown strategy {strategy}")
 
     def _move_to_point(self, target, deadline) -> dict:
         stuck = 0
@@ -239,25 +468,19 @@ class Controller:
                 return _failed("no_position", "status has no position")
             if dist(pos, target) < ARRIVE_DIST:
                 return {"status": "success", "result": {"arrived": True}}
-            # progress watch
             if last is not None and dist_h(pos, last) < STUCK_DIST:
                 stuck += 1
             else:
                 stuck = 0
                 last = pos
             if stuck >= STUCK_ROUNDS:
-                # stuck: try to dig through, then bridge over, then side-step
-                out = self._unstuck(pos, target)
-                if out is not None:
-                    return out
+                self._unstuck(pos, target)
                 stuck = 0
             yaw = yaw_to(pos, target)
             ahead = self._ahead_cell(pos, yaw)
             jump = False
-            if ahead is not None:
-                ahead_name = _block(self.api, ahead)
-                if ahead_name not in ("air", "cave_air", "void_air", ""):
-                    jump = True     # one block in the way: hop over it
+            if ahead is not None and _block(self.api, ahead) not in AIR:
+                jump = True
             self._control(forward=True, sprint=not jump, jump=jump,
                           yaw=yaw, ms=STEP_MS, wait=True)
         return _failed("move_timeout", "did not arrive in time")
@@ -271,65 +494,42 @@ class Controller:
                 int(round(pos[2] + dz * steps))]
 
     def _unstuck(self, pos, target):
-        """Dig the blocker, else bridge, else side-step.  None = keep going."""
+        """Dig the blocker, else bridge, else side-step."""
         yaw = yaw_to(pos, target)
         ahead = self._ahead_cell(pos, yaw)
         beyond = self._ahead_cell(pos, yaw, steps=2)
         if ahead is None or beyond is None:
             return None
         ahead_name = _block(self.api, ahead)
-        beyond_name = _block(self.api, beyond)
-        # 1) dig the obstacle in front (if it drops something)
-        if ahead_name not in ("air", "cave_air", "void_air", ""):
-            counts = self._counts()
-            if can_drop(beyond_name, counts):
-                out = self.dig(beyond)
-                if out.get("status") == "success":
-                    return None
-            out = self.dig(ahead)
+        counts = self._counts()
+        if ahead_name not in AIR:
+            if can_drop(ahead_name, counts):
+                self.dig(ahead)
+            return None
+        if can_drop(_block(self.api, beyond), counts):
+            out = self.dig(beyond)
             if out.get("status") == "success":
                 return None
-        # 2) bridge over a pit
-        if ahead_name in ("air", "cave_air", "void_air"):
-            counts = self._counts()
-            material = resource.best_stack_block(_Snapshot(self.r))
-            if material:
-                self._call("place", {"item": material, "pos": ahead})
-                return None
-        # 3) side-step
+        material = resource.best_stack_block(_CountsSnapshot(counts))
+        if material:
+            self._call("place", {"item": material, "pos": ahead})
+            return None
         self._control(left=True, ms=STEP_MS, wait=True)
         return None
-
-    def _counts(self) -> dict:
-        try:
-            inv = self.api.observe("inventory", None) or {}
-            counts = inv.get("counts") or {}
-            if counts:
-                return counts
-            out = {}
-            for item in inv.get("items") or []:
-                name = item.get("name")
-                if name:
-                    out[name] = int(item.get("count", item.get("amount", 1)) or 1)
-            return out
-        except Exception:  # noqa: BLE001
-            return {}
 
     # -- digging --------------------------------------------------------
     def dig(self, pos, *, max_s=DIG_TIMEOUT_S) -> dict:
         pos = [int(v) for v in pos]
         name = _block(self.api, pos)
-        if name in ("air", "cave_air", "void_air"):
+        if name in AIR:
             return {"status": "success", "result": {"already_air": True}}
         counts = self._counts()
         if not can_drop(name, counts):
             return _failed("wrong_tool", f"cannot get a drop from {name}")
         deadline = self.r.clock() + max_s
-        # get inside reach first (dig reach = 3)
         here = self._pos()
         if here is not None and dist(here, pos) > DIG_REACH:
-            out = self.move_to(_near(pos, DIG_REACH - 0.6),
-                               timeout_s=min(8.0, max_s))
+            out = self.move_to(pos, timeout_s=min(8.0, max_s))
             if out.get("status") != "success":
                 return _failed("too_far", f"cannot reach {pos}")
         while self.r.clock() < deadline:
@@ -340,17 +540,15 @@ class Controller:
             pitch = pitch_to(here, pos)
             self._control(hit=True, yaw=yaw, pitch=pitch,
                           hit_interval_ms=200, ms=HIT_MS, wait=True)
-            # success test: once per second, the block must be air
             if self.r.clock() + 1.0 < deadline:
                 self.r.sleep(1.0)
-            if _block(self.api, pos) in ("air", "cave_air", "void_air"):
+            if _block(self.api, pos) in AIR:
                 self._pickup(pos)
                 return {"status": "success",
                         "result": {"dug": name, "pos": pos}}
         return _failed("dig_timeout", f"{name} at {pos} still there")
 
     def _pickup(self, pos):
-        """Walk onto the block we just broke so the drop is collected."""
         try:
             here = self._pos()
             if here is not None and dist(here, pos) > 1.0:
@@ -359,31 +557,6 @@ class Controller:
             pass
 
 
-def _near(target, radius):
-    """A standing point this close to the target block."""
-    x, y, z = (int(v) for v in target)
-    return [x, y, z]
-
-
 def _failed(code, message):
     return {"status": "failed",
             "error": {"code": code, "message": message}}
-
-
-class _Snapshot:
-    """Tiny snapshot shim so resource.best_stack_block can read counts."""
-
-    def __init__(self, runner):
-        self.data = {}
-        try:
-            inv = runner.api.observe("inventory", None) or {}
-            counts = inv.get("counts") or {}
-            if not counts:
-                for item in inv.get("items") or []:
-                    name = item.get("name")
-                    if name:
-                        counts[name] = int(item.get("count",
-                                                     item.get("amount", 1)) or 1)
-            self.data = {"inventory": {"counts": counts}}
-        except Exception:  # noqa: BLE001
-            self.data = {"inventory": {"counts": {}}}
