@@ -135,14 +135,17 @@ class Blackboard:
                 return None
             return code
 
-    def remember_drops(self, blocks) -> None:
+    def remember_drops(self, blocks, keep=None) -> None:
         """Merge scan hits into the drop cache.
 
-        Deduplicated by position and ordered bottom-up: for a tree trunk the
-        lowest log has to be dug first, otherwise the rest of the trunk drops
-        above the bot and is never picked up.  Hits that turn out to be gone
-        are removed through forget_drop().
+        Deduplicated by position and ordered with the task first: blocks whose
+        name is in ``keep`` (the material the current route needs) always rank
+        above everything else, then bottom-up so a tree trunk is chopped from
+        its lowest log.  Without the keep term a busy radius pushed the route
+        target out of the (then 32-slot) cache - the "weird blocks crowd out
+        the important ones" problem.
         """
+        wanted = set(keep or ())
         with self._lock:
             merged = {}
             for block in list(blocks) + list(self.cache["known_drops"]):
@@ -150,10 +153,13 @@ class Blackboard:
                 if not pos or len(pos) != 3:
                     continue
                 merged[tuple(int(v) for v in pos)] = block
-            ordered = sorted(merged.values(),
-                             key=lambda b: (b["pos"][1], b.get("dist") or 99))
-            # 32 was too tight: the surface has more interesting blocks than
-            # that within one radius, and route targets were being evicted.
+
+            def rank(block):
+                name = str(block.get("name") or "")
+                task_first = 0 if name in wanted else 1
+                return (task_first, block["pos"][1], block.get("dist") or 99)
+
+            ordered = sorted(merged.values(), key=rank)
             self.cache["known_drops"] = ordered[:64]
 
     def forget_drop(self, pos) -> None:

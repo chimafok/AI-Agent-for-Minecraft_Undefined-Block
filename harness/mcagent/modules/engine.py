@@ -793,7 +793,15 @@ class Engine:
             if action == "find_blocks" and outcome.get("status") == "success":
                 blocks = (outcome.get("result") or {}).get("blocks") or []
                 if blocks:
-                    self.board.remember_drops(blocks)
+                    # Rank the current route material above everything else so
+                    # the cache cannot evict the block we are actually after.
+                    keep = ()
+                    nxt = str((getattr(task, "needs", None) or {}).get("next")
+                              or "")
+                    if nxt:
+                        from . import resource as _res
+                        keep = tuple(_res.BLOCKS_FOR.get(nxt) or ())
+                    self.board.remember_drops(blocks, keep=keep)
                     self.record({"type": "scan_result", "step": self.step,
                                  "count": len(blocks),
                                  "sample": blocks[:2],
