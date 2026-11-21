@@ -970,11 +970,12 @@ class Engine:
             prefetcher.start()
         try:
             outcome = self.runner.execute(action, args or {})
-        if outcome.get("status") == "success" and self.failures is not None:
-            try:
-                self.failures.note_success()
-            except Exception:  # noqa: BLE001
-                pass
+            if (outcome.get("status") == "success"
+                    and getattr(self, "failures", None) is not None):
+                try:
+                    self.failures.note_success()
+                except Exception:  # noqa: BLE001
+                    pass
             if action == "find_blocks" and outcome.get("status") == "success":
                 blocks = (outcome.get("result") or {}).get("blocks") or []
                 if blocks:
