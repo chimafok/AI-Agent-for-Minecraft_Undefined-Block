@@ -63,6 +63,12 @@ class FailureHandler:
         that used to live here was the same knowledge spread over branches.
         """
         code = (error or {}).get("code", "unknown")
+        # Death / disconnect are not "loops": the only correct response is to
+        # wait for the respawn or re-login, and it must outrank the loop
+        # detector (which used to turn every death into a model call).
+        if code in ("dead", "death_detected", "not_connected"):
+            return {"kind": "respawn", "pause_s": 2.0,
+                    "reason": f"{code}; wait for respawn"}
         board.remember_loop(action, code)
         if self.is_loop(board):
             board.cache["loop_history"].clear()
