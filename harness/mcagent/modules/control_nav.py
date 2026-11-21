@@ -630,6 +630,18 @@ class Controller:
         if jump and not self._can_jump_here(target):
             return _failed("cannot_jump",
                            f"step at {target} is higher than one block")
+        if jump:
+            here = self._pos()
+            if here is not None:
+                tx, ty, tz = (int(round(v)) for v in target)
+                gap = math.hypot(tx - here[0], tz - here[2])
+                if gap < 0.9:
+                    # hugging the block: no run-up, the hop will not clear it.
+                    # Step back along the aim direction first.
+                    rad = look_angles(here, target)[0]
+                    back_x = -math.sin(rad) * 0.9
+                    back_z = -math.cos(rad) * 0.9
+                    self._walk_exact(-back_x, -back_z, max_err=0.35)
         return self._control(forward=True, sprint=sprint and not jump,
                              jump=jump, ms=520 if jump else STEP_MS,
                              wait=True, **args)
@@ -1070,7 +1082,8 @@ class Controller:
         Returns "ok", "failed" or "stopped".  ``stopped`` must never become a
         blacklist entry: the operator's stop has the highest priority.
         """
-        for _ in range(14):
+        hops = 0
+        for _ in range(10):
             if self._stop_requested():
                 return "stopped"
             here = self._pos()
@@ -1086,6 +1099,11 @@ class Controller:
             if _name(self.api, [cell[0], cell[1], cell[2]]) not in AIR:
                 return "failed"                 # cell itself blocked
             jump = dy == 1
+            if jump:
+                hops += 1
+                if hops >= 3:
+                    # three hops in place: this wall needs a different route
+                    return "failed"
             self._walk([cell[0], cell[1] + 1, cell[2]], jump=jump, aim=aim)
         if self._stop_requested():
             return "stopped"
