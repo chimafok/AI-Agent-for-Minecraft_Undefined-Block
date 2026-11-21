@@ -9,6 +9,8 @@ way through.  The important asymmetry from the design doc:
 """
 from __future__ import annotations
 
+import math
+
 from ..api import MinecraftError, TransportError
 from . import probe
 
