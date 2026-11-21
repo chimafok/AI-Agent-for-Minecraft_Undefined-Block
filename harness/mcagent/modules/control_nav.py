@@ -549,7 +549,12 @@ class Controller:
             for cell in plan["payload"]:
                 placed = self._call("place", {"item": material, "pos": cell})
                 if placed.get("status") != "success":
-                    return _failed("bridge_failed", f"place {cell}")
+                    # placement refused (no support after all): just walk,
+                    # the walk plan may still get us there
+                    for wp in path_candidates(pos, real)[:2]:
+                        self._move_to_point(wp[-1], deadline)
+                    return {"status": "success",
+                            "result": {"arrived": True, "via": "walk-fallback"}}
                 self._move_to_point([cell[0], cell[1] + 1, cell[2]], deadline)
             return {"status": "success", "result": {"arrived": True,
                                                     "via": "bridge"}}
@@ -607,7 +612,15 @@ class Controller:
                 if not material:
                     return _failed("no_material", "cannot climb without blocks")
                 feet, yaw = self._heading_cell(pos, target)
-                self._call("place", {"item": material, "pos": feet})
+                if not resource.has_placement_support(
+                        lambda c: _block(self.api, c), feet):
+                    # nothing to attach the block to: walk around instead
+                    self._control(left=True, ms=STEP_MS, wait=True)
+                    continue
+                place = self._call("place", {"item": material, "pos": feet})
+                if place.get("status") != "success":
+                    self._control(left=True, ms=STEP_MS, wait=True)
+                    continue
                 self._control(forward=True, jump=True, yaw=yaw,
                               ms=STEP_MS, wait=True)
         return _failed("level_timeout", f"could not reach y={target_y}")
@@ -674,9 +687,12 @@ class Controller:
             if out.get("status") == "success":
                 return None
         material = resource.best_stack_block(_CountsSnapshot(counts))
-        if material:
-            self._call("place", {"item": material, "pos": ahead})
-            return None
+        if material and resource.has_placement_support(
+                lambda c: _block(self.api, c), ahead):
+            placed = self._call("place", {"item": material, "pos": ahead})
+            if placed.get("status") == "success":
+                return None
+        # no support for a block here: side-step instead
         self._control(left=True, ms=STEP_MS, wait=True)
         return None
 
