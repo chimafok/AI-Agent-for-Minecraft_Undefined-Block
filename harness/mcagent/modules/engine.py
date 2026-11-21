@@ -760,7 +760,9 @@ class Engine:
                 depth += 1
             else:
                 break
-        if hazard in ("lava", "water", "flowing_lava", "flowing_water"):
+        # Water is a SAFE landing: no fall damage in water.  Only lava must
+        # never be dropped into.
+        if hazard in ("lava", "flowing_lava"):
             return None
         if 3 <= depth <= self._DROP_SAFE:
             self._show("B", 计划="跳到下方地面", 理由=f"脚下 {depth} 格是空气，下面是地",
