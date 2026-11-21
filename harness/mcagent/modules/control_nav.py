@@ -1021,8 +1021,8 @@ class Controller:
     def _exec_step(self, cell, aim=None) -> str:
         """Walk exactly onto ``cell``: flat / one-block hop / drop.
 
-        Returns "ok", "failed" or "stopped".  ``stopped`` must never become a
-        blacklist entry: the operator's stop has the highest priority.
+        Returns ok, failed or stopped.  A stopped result must never become a
+        blacklist entry: the operator stop has the highest priority.
         """
         for _ in range(14):
             if self._stop_requested():
