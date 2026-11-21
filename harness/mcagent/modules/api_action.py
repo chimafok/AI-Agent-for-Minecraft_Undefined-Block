@@ -220,7 +220,6 @@ class ActionRunner:
         # falls out of pickup range (this is why mining a block over a cave
         # yields nothing).  Refuse instead of digging for a lost item.
         try:
-            from . import probe
             under = [int(pos[0]), int(pos[1]) - 1, int(pos[2])]
             under_block = self._safe_probe(under)
             under_name2 = str(under_block.get("name") or "")
@@ -241,7 +240,6 @@ class ActionRunner:
                                f"hole under {pos}: the drop would fall away")
         lava = None
         try:
-            from . import probe
             lava = probe.lava_nearby(self.api, radius=5)
         except (MinecraftError, TransportError, ValueError):
             lava = None
@@ -253,7 +251,6 @@ class ActionRunner:
         # the cells under the target first; for a dig right under our feet the
         # whole fall path matters, not just the next cell.
         try:
-            from . import probe
             status = self.api.observe("status", None) or {}
             feet = status.get("pos")
             under_target = probe.floor_check(self.api, pos, depth=3)
