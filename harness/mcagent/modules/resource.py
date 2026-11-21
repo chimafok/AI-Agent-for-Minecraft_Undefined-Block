@@ -239,6 +239,36 @@ def tool_candidates(snapshot) -> list[Candidate]:
 
 # The directed route (log -> table -> pickaxe -> ...) is the only thing that
 # knows what to do NEXT; these tables translate one route step into actions.
+# How players decide "surface vs underground" (Minecraft Wiki + experience):
+#   * sea level is Y=63: trees, grass, flowers and structures live at/above it,
+#   * caves and the stone layers are below it, deepslate takes over under Y=0,
+#   * ores spawn underground (rarely exposed on the surface).
+# So a target is "surface" when its blocks only exist near the top of the
+# world, and "underground" when they are found by digging.  Surface targets may
+# use the cheap wide find_blocks; underground targets rely on get_block scans
+# plus our own tunnel.
+SURFACE_TARGETS = {"log", "coal", "crafting_table", "stick", "furnace",
+                   "wooden_pickaxe", "stone_pickaxe", "grass", "flower",
+                   "sand"}
+UNDERGROUND_TARGETS = {"iron_ore", "raw_iron", "diamond", "stone",
+                       "cobblestone", "gold_ore", "redstone_ore",
+                       "lapis_ore", "deepslate", "copper_ore"}
+SEA_LEVEL = 63
+
+
+def is_surface_target(step: str) -> bool:
+    """True when the route step only exists near the surface."""
+    if step in SURFACE_TARGETS:
+        return True
+    if step in UNDERGROUND_TARGETS:
+        return False
+    return False            # unknown steps default to the safe (dig) path
+
+
+def at_surface(pos) -> bool:
+    return isinstance(pos, (list, tuple)) and len(pos) == 3 and pos[1] >= SEA_LEVEL - 8
+
+
 BLOCKS_FOR = {
     "log": ("oak_log", "birch_log", "spruce_log", "jungle_log",
             "acacia_log", "dark_oak_log", "mangrove_log", "cherry_log",
@@ -454,16 +484,17 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
                                      f"tunnel toward {nxt}", "route"))
                 return out
         wanted = set(BLOCKS_FOR[nxt])
-        # A block already seen by the WorldModel is the cheapest target: no
-        # extra find_blocks round trip, and it is by construction the nearest.
+        # 1) The radius-5 get_block model is the main source: a cached block is
+        #    the nearest by construction and costs nothing to look up.
         model = getattr(snapshot, "world_model", None)
-        if model is not None:
-            hit = model.find(wanted, origin=pos, max_dist=24) if isinstance(pos, list) else None
+        if model is not None and isinstance(pos, list):
+            hit = model.find(wanted, origin=pos, max_dist=12)
             if hit and can_mine(hit["name"], counts):
                 out.append(Candidate("dig",
                                      {"pos": hit["pos"], "collect": True},
-                                     85.0, f"route: cached {hit['name']}",
+                                     88.0, f"route: cached {hit['name']}",
                                      "route"))
+                return out
         if board is not None:
             model = getattr(snapshot, "world_model", None)
             for block in board.drops()[:2]:
@@ -483,8 +514,7 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
         # blocks, so it would send the bot into caves.  The get_block scanner
         # (radius 5) feeds board.drops instead; with nothing cached we tunnel
         # forward and let the scanner watch the fresh walls.
-        surface_material = nxt in ("log", "stone", "cobblestone", "dirt",
-                                   "coal")
+        surface_material = is_surface_target(nxt)
         empty = (board is not None
                  and board.failure("find_blocks", (0, 0, 0)) == "empty")
         if surface_material and not empty:
