@@ -869,7 +869,25 @@ class Engine:
                         # scan cache, a fresh find_blocks would re-add it.
                         self.board.remember_failure("dig", pos, err)
             if outcome.get("status") != "success":
-                self._handle_failure(action, outcome.get("error") or {})
+                error = outcome.get("error") or {}
+                cause = str((error.get("details") or {}).get("cause") or "")
+                if cause == "hurt":
+                    # Something is hitting us while we dig (mobs hidden in
+                    # tall grass are invisible to the entity query).  React to
+                    # the fight instead of retrying the same dig into our death
+                    # - that is how two deaths in one run happened.
+                    try:
+                        threat = safety.evaluate(snap)
+                        if threat.score >= 30:
+                            combat.fight(self.api, snap, threat)
+                        else:
+                            combat.flee(self.api, snap, threat)
+                        self.record({"type": "hurt_react", "step": self.step,
+                                     "cause": "hurt",
+                                     "threat": threat.score})
+                    except Exception:  # noqa: BLE001
+                        pass
+                self._handle_failure(action, error)
             self.record({"type": "action", "step": self.step,
                          "action": action, "args": args,
                          "status": outcome.get("status"),

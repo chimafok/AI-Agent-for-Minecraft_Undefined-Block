@@ -628,6 +628,13 @@ def cached_gather_candidates(snapshot) -> list[Candidate]:
     # each dig re-reads the cache and the list shrinks as hits are consumed.
     counts = (snapshot.data.get("inventory") or {}).get("counts") or {}
     model = getattr(snapshot, "world_model", None)
+    # Only blocks worth the walk: the cache also holds grass/dirt the bot
+    # remembered on the way, and digging those burned a whole run (it sat on a
+    # meadow mining grass_block until mobs killed it twice).
+    valuable = set()
+    for names in BLOCKS_FOR.values():
+        valuable.update(names)
+    valuable.update(("coal_ore", "deepslate_coal_ore", "torch", "furnace"))
     for block in board.drops()[:3]:
         pos = block.get("pos")
         if not pos:
@@ -635,6 +642,8 @@ def cached_gather_candidates(snapshot) -> list[Candidate]:
         if board.failure("dig", pos):
             continue          # this spot already refused a dig recently
         name = str(block.get("name") or "block")
+        if name not in valuable:
+            continue          # pointless dig: grass, dirt, saplings...
         if not can_mine(name, counts):
             # Wrong pickaxe tier: proposing this dig only produced wrong_tool
             # loops.  Let the route craft the tool first.
