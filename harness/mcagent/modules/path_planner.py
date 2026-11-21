@@ -97,8 +97,15 @@ class Walker:
                     ncell = (nx, y + dy, nz)
                     if not self.standable(ncell):
                         continue
-                    if dy == 1 and self.name((x, y + 2, z)) not in AIR:
-                        continue        # no headroom to jump
+                    if dy == 1:
+                        # take-off cell needs 2 air above the feet
+                        if (self.name((x, y + 1, z)) not in AIR
+                                or self.name((x, y + 2, z)) not in AIR):
+                            continue
+                        # landing cell needs 3 air above (block jumped onto)
+                        if (self.name((nx, y + dy + 1, nz)) not in AIR
+                                or self.name((nx, y + dy + 2, nz)) not in AIR):
+                            continue
                     if dy < 0:
                         blocked = any(
                             self.name((nx, fy, nz)) not in AIR
