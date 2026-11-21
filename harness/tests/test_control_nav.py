@@ -75,8 +75,12 @@ class FakeRunner:
 
     def _call(self, name, args):
         if name == "dig":
-            # the server dig removes the block (control "hit" cannot)
+            # the server dig removes the block (control "hit" cannot); bedrock
+            # stays, so the timeout path can be tested
             cell = tuple((args or {}).get("pos") or ())
+            if self.api.blocks.get(cell) == "bedrock":
+                return {"status": "failed",
+                        "error": {"code": "not_diggable", "message": "bedrock"}}
             self.api.blocks[cell] = "air"
             self.api.calls.append(("dig", dict(args or {})))
             return {"status": "success", "result": {"dug": "block"},
@@ -194,10 +198,11 @@ class DigTest(unittest.TestCase):
         api = FakeApi(pos=(0.0, 64.0, 0.0),
                       blocks={(1, 64, 0): "bedrock"},
                       counts={"iron_pickaxe": 1})
-        # bedrock is not mined by can_mine -> refused before the loop
         runner = FakeRunner(api)
-        out = cn.Controller(runner).dig([1, 64, 0], max_s=2)
+        out = cn.Controller(runner).dig([1, 64, 0], max_s=1.5)
         self.assertEqual(out.get("status"), "failed", out)
+        self.assertEqual(out["error"]["code"], "dig_timeout")
+        self.assertEqual(api.blocks[(1, 64, 0)], "bedrock")
 
 
 if __name__ == "__main__":
