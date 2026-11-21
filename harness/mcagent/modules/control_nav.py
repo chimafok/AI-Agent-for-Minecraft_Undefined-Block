@@ -1154,7 +1154,7 @@ class Controller:
 
         Matching a bare substring fired on any chat line containing "stop"
         (other players, system messages), aborting a healthy run.  Only the
-        operator's own chat message counts: "<alysac> stop" or "stop".
+        operator's own chat message counts: '<alysac> stop' or 'stop'.
         """
         try:
             ev = self.api.observe("events", None) or {}
