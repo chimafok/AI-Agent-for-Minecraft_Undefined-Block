@@ -107,10 +107,8 @@ def dig_toward(self, target, *, height: int = 2,
             except (MinecraftError, TransportError, ValueError):
                 probe_name = ""
             if probe_name in ("air", "cave_air", "void_air"):
-                walked = self._call("move_to", {"pos": cell, "range": 0,
-                                                "timeout_ms": 1500})
-                if walked.get("status") == "success":
-                    pos_moved = True
+                self._call("move_to", {"pos": cell, "range": 0,
+                                        "timeout_ms": 1500})
                 continue
             out = self._call("dig", {"pos": cell, "collect": True})
             err_code = (out.get("error") or {}).get("code")
