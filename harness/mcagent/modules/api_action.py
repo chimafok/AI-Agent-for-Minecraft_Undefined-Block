@@ -14,6 +14,7 @@ import time
 
 from ..direct_executor import DirectExecutor
 from ..api import MinecraftError, TransportError
+from . import probe
 
 
 class ActionRunner:
