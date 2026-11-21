@@ -64,17 +64,48 @@ def _detour(api, status, target, yaw):
 
 
 def swim_out(api, status):
-    """In water: rise and head for the nearest dry ground."""
+    """Get out of the water by swimming at the nearest dry block.
+
+    The old version just pressed forward+jump, which is why the bot bobbed in
+    the shallows for half a minute (video 54-86s).  Look around first: the
+    nearest non-water cell at our own level is the shore, and that is where we
+    swim (with a small jump to clear the bank).
+    """
     pos = status.get("pos") if isinstance(status, dict) else None
-    if not isinstance(pos, list):
-        return ("control", {"forward": True, "jump": True, "ms": 700, "wait": True})
-    shore = probe.shore_check(api, pos)
-    if shore.get("shore"):
-        yaw = _yaw(pos, shore["shore"])
-        return ("control", {"forward": True, "jump": True, "yaw": yaw,
-                            "ms": 900, "wait": True})
-    # No shore found: keep rising and swimming forward.
-    return ("control", {"forward": True, "jump": True, "ms": 800, "wait": True})
+    if not isinstance(pos, list) or len(pos) != 3:
+        return ("control", {"forward": True, "jump": True, "ms": 700,
+                            "wait": True})
+    here = [int(round(v)) for v in pos]
+    best = None
+    best_dist = 99
+    for radius in (2, 3, 4, 5):
+        for dx in range(-radius, radius + 1):
+            for dz in range(-radius, radius + 1):
+                if abs(dx) != radius and abs(dz) != radius:
+                    continue
+                cell = [here[0] + dx, here[1], here[2] + dz]
+                try:
+                    block = probe._get(api, cell)
+                except Exception:  # noqa: BLE001
+                    continue
+                name = str(block.get("name") or "")
+                if not name or name in probe.LIQUIDS or name in probe.AIR:
+                    continue
+                dist = (dx * dx + dz * dz) ** 0.5
+                if dist < best_dist:
+                    best = cell
+                    best_dist = dist
+        if best is not None:
+            break
+    if best is None:
+        # No shore in sight: swim forward and hope; the attempt counter in the
+        # engine stops this after five tries anyway.
+        return ("control", {"forward": True, "jump": True, "ms": 800,
+                            "wait": True})
+    yaw = math.atan2(-(best[0] - here[0]), best[2] - here[2])
+    return ("control", {"forward": True, "jump": True, "yaw": yaw,
+                        "ms": 800, "wait": True})
+
 
 
 def descend(api, pos, target_y: int = 12, *, depth: int = 4):
