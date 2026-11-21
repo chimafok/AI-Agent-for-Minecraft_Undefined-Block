@@ -125,8 +125,14 @@ class ActionRunner:
         vanished, a craft whose output never entered the bag).  Reporting that
         as success hid real failures from the failure handler.
         """
+        # Composite actions (tunnel/descend/bunker) return a bare payload
+        # ("{dug: 2}"), not the {status,result,error} envelope.  Wrap it here
+        # so every caller sees one contract - the missing status was what
+        # showed up as "status: null" and made failures mysterious.
         if not isinstance(out, dict):
             return _failed("no_result", "action produced no result")
+        if "status" not in out:
+            return {"status": "success", "result": out, "error": None}
         if out.get("status") != "success":
             return out
         result = out.get("result") or {}
