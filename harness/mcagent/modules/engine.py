@@ -318,9 +318,10 @@ class Engine:
                     swim_status[key] = str(cell.get("name") or "")
                 except (MinecraftError, TransportError, ValueError):
                     pass
-        oxygen = swim_status.get("oxygen")
-        in_water = (swim_status.get("in_water") or swim_status.get("swimming")
-                    or (isinstance(oxygen, (int, float)) and oxygen < 300))
+        # Water is judged ONLY from the block under the feet.  The oxygen bar
+        # is 0-20 on this server (full = 20), so the old "oxygen < 300" check
+        # was always true and the bot "swam" across dry land for whole runs.
+        in_water = "water" in str(swim_status.get("feet") or "")
         if in_water:
             # Keep the observation line even on the swim shortcut, otherwise
             # the log has B/C lines with no context of where the bot was.

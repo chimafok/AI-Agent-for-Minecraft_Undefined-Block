@@ -58,6 +58,11 @@ $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
 $runLog = Join-Path $testDir "logs\agent_$stamp.log"
 New-Item -ItemType Directory -Force -Path (Split-Path $runLog) | Out-Null
 
+# Local test runs: the operator's chat "stop" must work (top priority).
+# The competition build must NOT define this variable.
+$env:MC_AGENT_TEST_STOP = "1"
+$env:MC_AGENT_TEST_STOP_FOR_WATCHER = "1"
+
 $inner = @"
 `$Host.UI.RawUI.WindowTitle = "MC Agent  |  goal=$Goal  |  steps=$Steps"
 `$env:MC_AGENT_API_URL = "$ApiUrl"
@@ -77,6 +82,7 @@ Write-Host "  model=deepseek-flash   steps=$Steps   budget=${Seconds}s" -Foregro
 Write-Host "  log=$runLog" -ForegroundColor DarkGray
 Write-Host "==============================================" -ForegroundColor Cyan
 Write-Host ""
+`$env:MC_AGENT_TEST_STOP = "1"
 python -B -u -m mcagent.runner --planning-mode modules --goal-item $Goal --max-steps $Steps --max-seconds $Seconds --pretty --log "$runLog"
 Write-Host ""
 Write-Host "=== agent exited (window stays open) ===" -ForegroundColor Yellow
