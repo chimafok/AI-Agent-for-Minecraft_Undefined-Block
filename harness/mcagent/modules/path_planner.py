@@ -19,6 +19,77 @@ MAX_DROP = 3
 DEFAULT_MAX_NODES = 1500
 
 
+def _sgn(v):
+    return (v > 0) - (v < 0)
+
+
+def plan_greedy(walker, start, target, *, max_steps=400):
+    """Greedy route: probe one cell at a time toward the target.
+
+    User algorithm: compute dX/dY/dZ, try the neighbouring cells that reduce
+    them (larger remaining axis first), flat first, then a drop of up to 3,
+    then a one-block climb.  The first walkable cell becomes the next node and
+    the probe continues from there, so sum(dx)=dX, sum(dy)=dY, sum(dz)=dZ.
+    Returns the cell list, or None when the next step needs building/digging.
+    """
+    sx, sy, sz = (int(round(v)) for v in start)
+    tx, ty, tz = (int(round(v)) for v in target)
+    cur = (sx, sy, sz)
+    goal = (tx, ty, tz)
+    path = [list(cur)]
+    if not walker.standable(cur):
+        # start may be mid-air right after a jump: settle one down
+        for dy in (-1, 1, -2):
+            c = (sx, sy + dy, sz)
+            if walker.standable(c):
+                cur = c
+                break
+        else:
+            return None
+    for _ in range(max_steps):
+        if cur == goal:
+            return path
+        dx = tx - cur[0]
+        dy = ty - cur[1]
+        dz = tz - cur[2]
+        moves = []
+        if abs(dx) >= abs(dz):
+            if dx:
+                moves.append((_sgn(dx), 0, 0))
+            if dz:
+                moves.append((0, 0, _sgn(dz)))
+        else:
+            if dz:
+                moves.append((0, 0, _sgn(dz)))
+            if dx:
+                moves.append((_sgn(dx), 0, 0))
+        # vertical order: flat, then drop 1..3, then one-block climb
+        dy_order = [0]
+        if dy < 0:
+            dy_order += [-1, -2, -3]
+        elif dy > 0:
+            dy_order += [1]
+        else:
+            dy_order += [-1, -2, -3, 1]
+        stepped = False
+        for mx, mz in [(m[0], m[2]) for m in moves]:
+            for ddy in dy_order:
+                cell = (cur[0] + mx, cur[1] + ddy, cur[2] + mz)
+                if cell in walker._blocked:
+                    continue
+                if not walker.standable(cell):
+                    continue
+                cur = cell
+                path.append(list(cell))
+                stepped = True
+                break
+            if stepped:
+                break
+        if not stepped:
+            return None            # needs bridge/dig: caller decides
+    return None
+
+
 class Walker:
     """Cached world queries + A* over standable cells."""
 

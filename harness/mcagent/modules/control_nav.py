@@ -721,7 +721,12 @@ class Controller:
                 return {"status": "success",
                         "result": {"arrived": True, "replans": replans}}
             # PLAN THE WHOLE ROUTE FIRST (standable cells only)
-            path = walker.plan(pos, real)
+            # user algorithm first: greedy one-cell probe toward the goal.
+            # It guarantees sum(dx)=dX etc. and never makes big loops.
+            from .path_planner import plan_greedy
+            path = plan_greedy(walker, pos, real)
+            if path is None or len(path) < 2:
+                path = walker.plan(pos, real)
             if not path or len(path) < 2:
                 # user rule: down is jumpable, up must be BUILT.  Try stacking
                 # blocks first when the target is above us, then tunnel.
