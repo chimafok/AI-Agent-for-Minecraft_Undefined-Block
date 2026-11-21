@@ -216,6 +216,29 @@ class ActionRunner:
         if need and not resource.can_mine(name, counts):
             return _failed("wrong_tool", f"digging {name} needs {need}",
                            {"needed": need})
+        # Drop reachability: if the cell below the target is a hole, the drop
+        # falls out of pickup range (this is why mining a block over a cave
+        # yields nothing).  Refuse instead of digging for a lost item.
+        try:
+            from . import probe
+            under = [int(pos[0]), int(pos[1]) - 1, int(pos[2])]
+            under_block = self._safe_probe(under)
+            under_name2 = str(under_block.get("name") or "")
+        except (MinecraftError, TransportError, ValueError):
+            under_name2 = ""
+        if under_name2 in ("air", "cave_air", "void_air") and name not in (
+                "air", "cave_air", "void_air"):
+            # A hole right below: the drop disappears below us.  Allow it only
+            # when there is a floor within two cells (drop still reachable).
+            try:
+                deeper = self._safe_probe([int(pos[0]), int(pos[1]) - 2,
+                                           int(pos[2])])
+                deeper_name = str(deeper.get("name") or "")
+            except (MinecraftError, TransportError, ValueError):
+                deeper_name = ""
+            if deeper_name in ("air", "cave_air", "void_air", ""):
+                return _failed("drop_unreachable",
+                               f"hole under {pos}: the drop would fall away")
         lava = None
         try:
             from . import probe

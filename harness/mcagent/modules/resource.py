@@ -55,6 +55,7 @@ class Candidate:
     priority: float = 0.0
     reason: str = ""
     source: str = "resource"
+    precondition: str | None = None   # known hurdle (needs tool/clearance...)
 
 
 def stack_score(block_name: str, counts: dict, nearby=None) -> float:
