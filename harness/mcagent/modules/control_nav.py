@@ -30,7 +30,7 @@ from . import resource
 
 # --- constants ------------------------------------------------------------
 EYE_HEIGHT = 1.62
-ARRIVE_DIST = 0.5          # arrival tolerance
+ARRIVE_DIST = 1.0          # arrival tolerance (0.5 missed real arrivals)
 DIG_REACH = 3.0            # only blocks within 3 blocks are diggable
 DIG_TIMEOUT_S = 10.0       # hard timeout for one block
 STEP_MS = 250              # one control step
@@ -539,8 +539,8 @@ class Controller:
         real = resolve_target(self.api, target)
         if real is None:
             return _failed("no_target", f"no non-air target near {target}")
-        if dist_h(pos, real) < ARRIVE_DIST and abs(
-                int(pos[1]) - int(real[1])) <= 2:
+        if (dist_h(pos, real) <= ARRIVE_DIST
+                and abs(int(pos[1]) - int(real[1])) <= 1):
             return {"status": "success", "result": {"arrived": True}}
         # Three strategies are priced in parallel (walk / dig / bridge); the
         # cheapest one is executed.  Digging clears the blockers first, the
@@ -584,8 +584,10 @@ class Controller:
             pos = self._pos()
             if pos is None:
                 return _failed("no_position", "status has no position")
-            if dist_h(pos, real) < ARRIVE_DIST:
-                if abs(int(pos[1]) - int(real[1])) > 2:
+            if dist_h(pos, real) <= ARRIVE_DIST:
+                if abs(int(pos[1]) - int(real[1])) > 1:
+                    # height still off by 2+: dig a stair / jump up, then
+                    # re-check the arrival condition
                     lvl = self._change_level(int(real[1]), real,
                                              min(20.0,
                                                  deadline - self.r.clock()))
