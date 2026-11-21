@@ -179,6 +179,12 @@ class Engine:
         in_water = (swim_status.get("in_water") or swim_status.get("swimming")
                     or (isinstance(oxygen, (int, float)) and oxygen < 300))
         if in_water:
+            # Keep the observation line even on the swim shortcut, otherwise
+            # the log has B/C lines with no context of where the bot was.
+            wp = swim_status.get("pos")
+            self._show("A", 观察=f"位置{wp} 在水里（feet={feet or head or '?'}） "
+                                f"血{liquify(swim_status.get('health'))} "
+                                f"氧气{liquify(swim_status.get('oxygen'))}")
             step = None
             try:
                 from . import navigation
@@ -186,9 +192,17 @@ class Engine:
             except (MinecraftError, TransportError, ValueError):
                 step = None
             if step:
-                self._show("B", 计划="游出水面", 理由="在水里", 参数=step[1])
-                self._run_locked("navigate", step)
-                return None
+                with self.board._lock:
+                    attempts = int(self.board.cache.get("swim_attempts") or 0) + 1
+                    self.board.cache["swim_attempts"] = attempts
+                # Five fruitless swims means the water judgement is wrong (or
+                # we are in a lake with no nearby shore): stop swimming and let
+                # the normal planner act.
+                if attempts <= 5:
+                    self._show("B", 计划="游出水面", 理由=f"在水里（第{attempts}次）",
+                               参数=step[1])
+                    self._run_locked("navigate", step)
+                    return None
         counts = (world.get("inventory") or {}).get("counts") or {}
         # Show whatever actually matters right now; a fixed key list hid the
         # logs and planks that the route was waiting for.
