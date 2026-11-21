@@ -136,7 +136,10 @@ class ActionRunner:
                 # as a soft signal so the tool chain can prepare a replacement.
                 self.last_warning = warning
             if dug in self._VALUABLE_BLOCKS and not gained:
-                return _failed("no_drop", f"dug {dug} but got no drop")
+                # Not necessarily a failure: the drop lands on the ground and
+                # the engine walks onto it right after this call.  Keep the
+                # signal for the log but do not blacklist a good block.
+                self.last_warning = f"no_drop:{dug} (will walk onto it)"
         if action == "craft":
             if int(result.get("gained") or 0) <= 0:
                 return _failed("craft_no_result",

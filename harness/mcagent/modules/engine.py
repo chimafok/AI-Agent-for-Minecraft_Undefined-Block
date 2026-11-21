@@ -975,6 +975,16 @@ class Engine:
                     self.record({"type": "dig_refused", "step": self.step,
                                  "pos": cell, "code": err})
             if action == "dig":
+                # The drop lands where the block was, usually one step away:
+                # walk onto it or the item is never picked up (six "no_drop"
+                # digs in a row left the bag without a single cobblestone).
+                cell = (args or {}).get("pos")
+                if isinstance(cell, list) and len(cell) == 3:
+                    try:
+                        self._call("move_to", {"pos": cell, "range": 1,
+                                               "timeout_ms": 3000})
+                    except Exception:  # noqa: BLE001
+                        pass
                 # Either we broke it or it was not there any more; in both
                 # cases the cached coordinate is useless now and keeping it
                 # makes the planner dig the same air block forever.
