@@ -314,3 +314,22 @@ class TunnelTest(unittest.TestCase):
                                                runner.clock() + 5)
         self.assertEqual(out.get("status"), "failed", out)
         self.assertEqual(out["error"]["code"], "no_tool")
+
+class WaterGroundTest(unittest.TestCase):
+    def test_water_is_not_ground(self):
+        api = FakeApi(pos=(0, 64, 0), blocks={(0, 63, 5): "water"})
+        self.assertFalse(cn.standing_ok(api, [0, 64, 5]))
+
+    def test_water_target_retreats_to_nearest_ground(self):
+        # target sits over water; ground is 4 blocks back towards the bot
+        blocks = {}
+        for x in range(0, 6):
+            blocks[(x, 63, 5)] = "water"
+        for x in range(0, 4):
+            blocks[(x, 63 - 0, 5)] = "water"
+        blocks[(0, 63, 5)] = "grass_block"      # ground near the bot side
+        api = FakeApi(pos=(0, 64, 0), blocks=blocks)
+        cell, carve = cn.resolve_target(api, [5, 64, 5], from_pos=[0, 64, 0])
+        # must not land on/in water
+        below = api.blocks.get((cell[0], cell[1] - 1, cell[2]))
+        self.assertNotEqual(below, "water", f"landed on water at {cell}")

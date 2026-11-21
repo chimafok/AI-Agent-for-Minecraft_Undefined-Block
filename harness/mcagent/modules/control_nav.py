@@ -156,10 +156,35 @@ def standing_ok(api, cell) -> bool:
     feet = _name(api, [x, y, z])
     head = _name(api, [x, y + 1, z])
     below = _name(api, [x, y - 1, z])
-    return feet in AIR and head in AIR and below not in AIR
+    return (feet in AIR and head in AIR
+            and below not in AIR and below not in WATER_HARD)
 
 
-def resolve_target(api, target) -> tuple | None:
+WATER_HARD = ("water", "flowing_water")
+
+
+def _nearest_ground_toward(api, water_cell, from_pos, *, steps=24):
+    """Walk from the water cell towards the bot, return the nearest standable
+    ground (water is not a valid landing spot)."""
+    if from_pos is None:
+        return None
+    wx, wy, wz = (int(v) for v in water_cell)
+    fx, fy, fz = (float(v) for v in from_pos)
+    for i in range(1, steps + 1):
+        t = i / float(steps)
+        x = int(round(wx + (fx - wx) * t))
+        z = int(round(wz + (fz - wz) * t))
+        # the ground next to the water is at/below the water surface
+        for dy in range(0, -4, -1):
+            cand = [x, wy + dy, z]
+            name = _name(api, [x, wy + dy - 1, z])
+            if (name not in AIR and name not in WATER_HARD
+                    and standing_ok(api, cand)):
+                return cand
+    return None
+
+
+def resolve_target(api, target, from_pos=None) -> tuple | None:
     """Resolve a target to a standable cell.
 
     Returns (cell, need_carve):
@@ -168,6 +193,13 @@ def resolve_target(api, target) -> tuple | None:
       * air without floor  -> nearest standable below, else (cell, True)
     """
     cell = [int(v) for v in target]
+    feet_name0 = _name(api, cell)
+    below0 = _name(api, [cell[0], cell[1] - 1, cell[2]])
+    if feet_name0 in WATER_HARD or below0 in WATER_HARD:
+        # no standing in/on water: use the nearest real ground on our side
+        ground = _nearest_ground_toward(api, cell, from_pos)
+        if ground is not None:
+            return ground, False
     if standing_ok(api, cell):
         return cell, False
     x, y, z = cell
@@ -595,7 +627,7 @@ class Controller:
         pos = self._pos()
         if pos is None:
             return _failed("no_position", "status has no position")
-        resolved = resolve_target(self.api, target)
+        resolved = resolve_target(self.api, target, self._pos())
         if resolved is None:
             return _failed("no_target", f"no standable cell near {target}")
         real, need_carve = resolved
@@ -603,7 +635,7 @@ class Controller:
             # decided up front: the destination cannot be stood in yet, so plan
             # to the top of it, dig down, and only then walk in
             self._carve_to_stand(real)
-            resolved = resolve_target(self.api, target) or (real, False)
+            resolved = resolve_target(self.api, target, self._pos()) or (real, False)
             real, need_carve = resolved
             if need_carve:
                 return _failed("unreachable",
