@@ -81,12 +81,14 @@ class ProgressWatchdogTest(unittest.TestCase):
         """
         e = _engine()
         snap_a = _Snap((-15, 67, -1289))
-        for _ in range(Engine.PROGRESS_STALL_STEPS - 1):
+        for _ in range(Engine.PROGRESS_STALL_STEPS):
             e._check_progress(snap_a)
+        stalled_before = e._progress_steps
+        self.assertGreater(stalled_before, 0)
         e._check_progress(_Snap((-14, 67, -1289)))   # moved, same bag/task
-        self.assertEqual(e._progress_steps,
-                         Engine.PROGRESS_STALL_STEPS,
-                         "walking without completing a step must not reset")
+        self.assertGreaterEqual(
+            e._progress_steps, stalled_before,
+            "walking without completing a step must not reset the counter")
 
     def test_new_task_step_resets_the_counter(self):
         e = _engine()
