@@ -941,7 +941,7 @@ class Engine:
             err = (outcome.get("error") or {}).get("code")
             if action == "tunnel" and err:
                 # Policy table decides which codes invalidate the heading.
-                policy = getattr(self.failures, "POLICY", {}).get(err) or {}
+                policy = failure.POLICY.get(err) or {}
                 if "tunnel" in (policy.get("block") or ()):
                     try:
                         self.board.remember_failure("tunnel", (0, 0, 0), err)
@@ -957,8 +957,7 @@ class Engine:
                 self.record({"type": "need_pickaxe", "step": self.step})
             _dig_policy = {}
             if err:
-                _dig_policy = (getattr(self.failures, "POLICY", {})
-                               .get(err) or {})
+                _dig_policy = failure.POLICY.get(err) or {}
             if action == "dig" and "dig" in (_dig_policy.get("block") or ()):
                 # A refused dig is not retried: report it to the failure module
                 # (already recorded in _handle_failure), remember the cell for
