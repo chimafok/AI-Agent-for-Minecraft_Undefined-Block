@@ -1064,13 +1064,18 @@ class Controller:
         deadline = self.r.clock() + max_s
         here = self._pos()
         if here is not None and dist(here, pos) > DIG_REACH:
-            # close the distance with plain steps: calling move_to() here
-            # recursed (move_to -> carve -> dig -> move_to -> ...).
-            for _ in range(8):
-                here = self._pos()
-                if here is None or dist(here, pos) <= DIG_REACH - 0.4:
-                    break
-                self._walk(pos)
+            # close the distance properly.  A few plain steps only cover ~2
+            # blocks, which is why a tree 13 blocks away reported too_far.
+            if not self._in_move:
+                # top-level dig: the planner can walk there (no re-entrancy)
+                self._move_to_inner(pos, min(20.0, max_s * 2.0))
+            else:
+                # inside move_to/carve: walk, do not recurse into move_to
+                for _ in range(40):
+                    here = self._pos()
+                    if here is None or dist(here, pos) <= DIG_REACH - 0.4:
+                        break
+                    self._walk(pos)
             here = self._pos()
             if here is None or dist(here, pos) > DIG_REACH + 0.6:
                 return _failed("too_far", f"cannot reach {pos}")
