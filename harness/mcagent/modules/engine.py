@@ -90,8 +90,12 @@ class Engine:
         started = self.clock()
         if self.world is None:
             try:
-                pos = (self.board.read_latest().data.get("status") or {}).get("pos") \
-                    if self.board.read_latest() else None
+                # The board has no snapshot yet at this point (the first tick
+                # fills it), so ask the API directly - reading the board was
+                # why the world model never started and the get_block sweep was
+                # never used.
+                st = self.api.observe("status", None) or {}
+                pos = st.get("pos")
                 if isinstance(pos, list) and len(pos) == 3:
                     self.world = probe.WorldModel(self.api, radius=5).start(pos)
                     self.record({"type": "world_model", "why": "started",
@@ -135,6 +139,17 @@ class Engine:
                               step=self.step, resources=self.resources,
                               force_inventory=self._inv_dirty)
         self._maybe_reset_for_move(snap)
+        if self.world is None:
+            # Late start (run() could not read the position): begin the
+            # get_block sweep from the first real snapshot instead of never.
+            pos = (snap.data.get("status") or {}).get("pos")
+            if isinstance(pos, list) and len(pos) == 3:
+                try:
+                    self.world = probe.WorldModel(self.api, radius=5).start(pos)
+                    self.record({"type": "world_model", "why": "started_late",
+                                 "center": pos})
+                except Exception:  # noqa: BLE001
+                    self.world = None
         # Operator stop has the highest priority in the whole agent: no safety
         # rule, swim, magma or planner check runs before this one.
         stop = self._stop_signal()
