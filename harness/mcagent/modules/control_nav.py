@@ -938,9 +938,9 @@ class Controller:
         """Wurst-style scaffold: walk toward the target, placing blocks under
         ourselves over every gap (bridge across pits/water while advancing).
 
-        Adapted from Wurst7 ScaffoldWalkHack: the check is "cell below the next
-        step is air -> put a block there", repeated each step.  Requires in-hand
-        material and 6-face support for the placement.
+        Adapted from Wurst7 ScaffoldWalkHack: the check is whether the cell
+        under the next step is air, and if so place a block there; repeat
+        each step.  Requires in-hand material and 6-face support.
         """
         placed = 0
         while self.r.clock() < deadline:
