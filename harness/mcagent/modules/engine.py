@@ -14,7 +14,7 @@ import threading
 import traceback
 
 from ..api import MinecraftError, TransportError
-from . import (api_action, combat, env as env_mod, failure, probe, resource, safety,
+from . import (api_action, combat, env as env_mod, failure, probe, resource, route as route_mod, safety,
                status as state_mod, thinking)
 from .action_lock import ActionLock
 from .blackboard import Blackboard
@@ -58,6 +58,7 @@ class Engine:
         self.username = _os0.environ.get("MC_AGENT_USERNAME", "Test_Bot")
         self.observer = None
         self.env = env_mod.Environment()
+        self.route = None
         self._operator_stopped = False
         self._task = None
         self._snap = None
@@ -247,6 +248,37 @@ class Engine:
                                参数=model_args)
                     self._run_locked("action", (action, model_args))
                     return None
+
+        # Planned routes run first: their steps were validated during
+        # planning (direction safe, target exists), so they outrank the
+        # generic candidate list.
+        if self.route is not None and not self.route.empty():
+            step = self.route.next_step()
+            if step is not None:
+                self._show("B", 计划=f"路线：{self.route.kind}",
+                           理由=self.route.reason, 参数=step.args)
+                self._run_locked("action", step.as_tuple())
+                return None
+            self.route = None
+
+        # Build a route when the task maps onto one of the planners.
+        if self.route is None:
+            try:
+                self.route = self._plan_route_for(snap, self._task)
+            except Exception:  # noqa: BLE001
+                self.route = None
+            if self.route is not None and not self.route.empty():
+                step = self.route.next_step()
+                if step is not None:
+                    self.record({"type": "route", "step": self.step,
+                                 "kind": self.route.kind,
+                                 "reason": self.route.reason,
+                                 "steps": len(self.route.steps)})
+                    self._show("B", 计划=f"路线：{self.route.kind}",
+                               理由=self.route.reason, 参数=step.args)
+                    self._run_locked("action", step.as_tuple())
+                    return None
+            self.route = None
 
         urgent = self.board.pop_urgent()
         threat = urgent or safety.evaluate(snap)
@@ -804,6 +836,30 @@ class Engine:
                              ("control", {"forward": True, "jump": True,
                                           "ms": 600, "wait": True}))
             return True
+        return None
+
+    # ---- route planning --------------------------------------------------
+
+    def _plan_route_for(self, snap, task):
+        """Map the current task onto a route planner, or return None."""
+        if task is None:
+            return None
+        nxt = str((getattr(task, "needs", None) or {}).get("next") or "")
+        if not nxt:
+            return None
+        # mining depth for the next material
+        layer = resource.ORE_Y.get(nxt)
+        pos = (snap.data.get("status") or {}).get("pos")
+        if layer is not None and isinstance(pos, list):
+            if pos[1] > layer + 6:
+                mode = "auto"
+                if layer < -20:
+                    mode = "staircase"
+                if layer > 20 and pos[1] - layer > 20:
+                    mode = "shaft"
+                return route_mod.plan("mine", self.api,
+                                      snap.data.get("status"),
+                                      target_y=layer, mode=mode)
         return None
 
     def _maybe_reset_for_move(self, snap) -> None:
