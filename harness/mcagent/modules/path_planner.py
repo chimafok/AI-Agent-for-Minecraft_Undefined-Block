@@ -25,6 +25,19 @@ class Walker:
     def __init__(self, api):
         self.api = api
         self._cache = {}
+        # Cells the executor proved unwalkable.  Without this feedback the
+        # planner re-emits the same dead route forever (the 40-replan loop).
+        self._blocked = set()
+
+    def block(self, cell):
+        """Mark a cell the executor could not walk to."""
+        try:
+            self._blocked.add((int(cell[0]), int(cell[1]), int(cell[2])))
+        except (TypeError, ValueError):
+            pass
+
+    def is_blocked(self, cell) -> bool:
+        return (int(cell[0]), int(cell[1]), int(cell[2])) in self._blocked
 
     # -- world queries ---------------------------------------------------
     def name(self, cell) -> str:
@@ -95,6 +108,8 @@ class Walker:
                     if dy > 1:
                         continue
                     ncell = (nx, y + dy, nz)
+                    if ncell in self._blocked:
+                        continue
                     if not self.standable(ncell):
                         continue
                     if dy == 1:

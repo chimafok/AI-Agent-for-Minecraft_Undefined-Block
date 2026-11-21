@@ -689,40 +689,25 @@ class Controller:
             # PLAN THE WHOLE ROUTE FIRST (standable cells only)
             path = walker.plan(pos, real)
             if not path or len(path) < 2:
-                # no standable route: dig a walkable tunnel through (rbot style)
                 return self._tunnel_to(real, deadline)
             replanned = False
             for idx in range(1, len(path)):
                 if self._stop_requested():
                     return _failed("stopped", "operator stop")
                 nxt = path[idx]
-                if not walker.standable(nxt):
+                if not walker.standable(nxt) or walker.is_blocked(nxt):
                     replanned = True
                     break
-                for _ in range(8):
-                    here = self._pos()
-                    if here is None:
-                        return _failed("no_position", "status has no position")
-                    # FELL below the planned cell -> replan from here
-                    if here[1] < nxt[1] - 3.5:
-                        replanned = True
-                        break
-                    if dist_h(here, nxt) <= ARRIVE_DIST and abs(
-                            int(here[1]) - int(nxt[1])) <= 1:
-                        break
-                    need_jump = int(nxt[1]) - int(round(here[1])) >= 1
-                    out = self._walk([nxt[0], nxt[1] + 1, nxt[2]],
-                                     jump=need_jump)
-                    if out.get("status") != "success":
-                        replanned = True   # wall too high: let A* reroute
-                        break
-                else:
-                    replanned = True     # could not reach this cell
-                if replanned:
+                ok = self._exec_step(nxt)
+                if not ok:
+                    # report the failure back to the planner: blacklist the
+                    # cell so the next plan routes around it
+                    walker.block(nxt)
+                    replanned = True
                     break
             if replanned:
                 replans += 1
-                walker.invalidate()      # reality changed: replan
+                walker.invalidate()
                 continue
         pos = self._pos()
         short = dist_h(pos, real) if pos else -1
@@ -830,6 +815,37 @@ class Controller:
             if standing_ok(self.api, cand):
                 return cand
         return None
+
+    def _exec_step(self, cell) -> bool:
+        """Walk exactly onto ``cell``: flat / one-block hop / drop.
+
+        Returns False when the step is impossible from here or the bot stalls;
+        the caller turns that into a blacklist entry so the planner reroutes
+        instead of retrying the same dead cell.
+        """
+        for _ in range(14):
+            here = self._pos()
+            if here is None:
+                return False
+            if (dist_h(here, cell) <= 0.8
+                    and abs(int(round(here[1])) - int(cell[1])) <= 1):
+                return True
+            hy = int(round(here[1]))
+            dy = int(cell[1]) - hy
+            if dy > 1:
+                return False                    # too high to jump
+            if _name(self.api, [cell[0], cell[1], cell[2]]) not in AIR:
+                return False                    # cell itself blocked
+            dest = [cell[0], cell[1] + 1, cell[2]]
+            self._look_at(dest)
+            jump = dy == 1
+            self._control(forward=True, sprint=not jump, jump=jump,
+                          ms=520 if jump else STEP_MS, wait=True)
+        here = self._pos()
+        if here is None:
+            return False
+        return (dist_h(here, cell) <= 1.2
+                and abs(int(round(here[1])) - int(cell[1])) <= 1)
 
     def _carve_to_stand(self, cell):
         """Two-stage approach to an underground target (planned up front).
