@@ -950,6 +950,12 @@ class Engine:
                     pass
                 self.record({"type": "tunnel_blocked", "step": self.step,
                              "code": err})
+            if (action == "dig" and err == "wrong_tool"
+                    and "pickaxe" in str(
+                        (outcome.get("error") or {}).get("message") or "")):
+                # No pickaxe: the route must craft one first, never dig stone
+                # bare-handed (zero drops, seven no_drop digs in one run).
+                self.record({"type": "need_pickaxe", "step": self.step})
             if action == "dig" and err in ("unsafe_floor", "lava_nearby",
                                            "nothing_to_dig", "not_diggable",
                                            "stalled"):
