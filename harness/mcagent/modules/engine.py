@@ -315,6 +315,26 @@ class Engine:
         # Magma blocks burn 1 HP/s while stood on.  Treat them like a hazard
         # even though the block under us is solid.
         hazard_status = world.get("status") or {}
+        # Standing on air (tree canopy, ledge, water surface): every downward
+        # action is doomed until we get to the ground.  Probe the cell under
+        # the feet directly instead of asking the server to dig air.
+        try:
+            here_pos = (self._snap.data.get("status") or {}).get("pos") \
+                if self._snap is not None else None
+            if isinstance(here_pos, list) and len(here_pos) == 3:
+                below = self.api.observe(
+                    "get_block",
+                    {"pos": [int(here_pos[0]), int(here_pos[1]) - 1,
+                             int(here_pos[2])]}) or {}
+                below_name = str(below.get("name") or "")
+                if below_name in ("air", "cave_air", "void_air"):
+                    fell = self._drop_below(self._snap)
+                    if fell:
+                        self.record({"type": "drop_to_ground", "step": self.step,
+                                     "why": "standing on air"})
+                        return None
+        except (MinecraftError, TransportError, ValueError):
+            pass
         feet_block = str(hazard_status.get("feet") or "")
         if feet_block in ("magma_block", "magma", "lava", "flowing_lava"):
             here = hazard_status.get("pos") or [0, 64, 0]
@@ -1399,7 +1419,7 @@ class Engine:
             self.board.remember_failure("smelt", (0, 0, 0),
                                         (error or {}).get("code") or "failed")
         if action == "descend" and (error or {}).get("code") in (
-                "blocked", "stalled", "path_not_found"):
+                "blocked", "stalled", "path_not_found", "nothing_to_dig"):
             # Vertical digging cannot proceed (no floor / island edge): falling
             # to the land below is the fastest way down.
             if self._drop_below(self._snap):
