@@ -544,7 +544,34 @@ class Controller:
     def _control(self, **kw):
         return self._call("control", kw)
 
-    YAW_DEAD_ZONE = 0.20      # ~11.5 degrees: keep the current heading
+    YAW_DEAD_ZONE = 0.45      # ~26 degrees: keep the current heading
+    WALK_SPEED = 4.3          # blocks/second (measured live)
+
+    def _walk_exact(self, dx: float, dz: float, *, max_err=0.55) -> bool:
+        """Move by an exact displacement (e.g. dx=2, dz=-2) in one call.
+
+        The bridge holds forward for the time needed to cover the distance; a
+        short verification loop corrects any residual.  This is the strict
+        "walk exactly N blocks" primitive.
+        """
+        if abs(dx) < 1e-6 and abs(dz) < 1e-6:
+            return True
+        for _ in range(6):
+            here = self._pos()
+            if here is None:
+                return False
+            if abs(dx) <= max_err and abs(dz) <= max_err:
+                return True
+            dist = math.hypot(dx, dz)
+            yaw = math.atan2(-dx, -dz)       # mineflayer: 0 = -Z
+            ms = int(max(60, min(1500, dist / self.WALK_SPEED * 1000)))
+            self._control(forward=True, yaw=yaw, pitch=0.0, ms=ms, wait=True)
+            moved = self._pos()
+            if moved is None:
+                return False
+            dx -= moved[0] - here[0]
+            dz -= moved[2] - here[2]
+        return abs(dx) <= max_err and abs(dz) <= max_err
 
     def _aim_args(self, target, *, level=False):
         """yaw/pitch (radians) toward the target, with a smoothing dead zone.
