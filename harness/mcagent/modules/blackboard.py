@@ -38,7 +38,7 @@ class Blackboard:
     def __init__(self, slots: int = SLOTS):
         self._slots: list[Snapshot | None] = [None] * slots
         self._stamp = 0
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()   # re-entrant: helpers call each other
         # Shared caches (state module owns writes; everyone may read).
         self.cache: dict[str, Any] = {
             "scanned": set(),          # cells already probed by the ore scanner

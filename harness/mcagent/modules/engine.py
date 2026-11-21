@@ -115,10 +115,10 @@ class Engine:
                             "live_status", "urgent"):
                     self.board.cache[key] = None
                 self.board.cache["known_drops"] = []
-                self.board.forget_all_stations()
                 self.board.cache["scanned"].clear()
                 self.board.cache["failed_targets"].clear()
                 self.board.cache["loop_history"].clear()
+            self.board.forget_all_stations()   # outside the lock block
             self.world = None
             self.ore_scanner = None
             self.record({"type": "fresh_start", "why": "caches cleared"})
