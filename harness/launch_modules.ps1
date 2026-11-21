@@ -20,11 +20,14 @@ $runsDir = Join-Path $testDir "runs"
 
 New-Item -ItemType Directory -Force -Path $runsDir | Out-Null
 
-# Clean stale windows from previous runs: every launch used to leave one
-# agent console and one stop-watcher powershell behind.
-Get-Process powershell -ErrorAction SilentlyContinue |
-    Where-Object { $_.MainWindowTitle -like "MC Agent*" } |
-    ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
+# Clean stale windows from previous runs.  Console windows report
+# MainWindowHandle = 0, so Get-Process/MainWindowTitle cannot see them:
+# the close helper enumerates real windows instead.
+$closer = Join-Path $root "harness\close_agent_windows.ps1"
+if (Test-Path $closer) {
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $closer -TitleLike "*MC Agent*" 2>&1 |
+        ForEach-Object { Write-Host $_ -ForegroundColor DarkGray }
+}
 Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
     Where-Object { $_.CommandLine -match 'stop_watch' } |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
