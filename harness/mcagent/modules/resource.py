@@ -117,6 +117,35 @@ def required_tool(block: str):
     return REQUIRED_TOOL.get(str(block))
 
 
+# Blocks that are NOT solid for placement support purposes.  Minecraft's rule:
+# the new block needs at least one face touching a solid block.
+_NON_SOLID = ("air", "cave_air", "void_air", "water", "flowing_water",
+              "lava", "flowing_lava", "unknown", "")
+
+PLACE_NEIGHBOURS = ((0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1),
+                    (-1, 0, 0), (1, 0, 0))
+
+
+def has_placement_support(get_name, cell) -> bool:
+    """True when any of the six neighbours of ``cell`` is solid.
+
+    ``get_name(cell)`` returns a block name ("" for unknown).  This is the real
+    Minecraft rule; the earlier code only looked straight down, which made every
+    bridge attempt impossible (a bridge cell floats above air by definition).
+    """
+    if not (isinstance(cell, (list, tuple)) and len(cell) == 3):
+        return False
+    x, y, z = (int(v) for v in cell)
+    for dx, dy, dz in PLACE_NEIGHBOURS:
+        try:
+            name = str(get_name([x + dx, y + dy, z + dz]) or "")
+        except Exception:  # noqa: BLE001
+            name = ""
+        if name not in _NON_SOLID:
+            return True
+    return False
+
+
 def can_mine(block: str, counts: dict) -> bool:
     """True when the bag holds a pickaxe good enough for ``block``."""
     need = required_tool(block)
@@ -734,11 +763,10 @@ def bridge_candidates(snapshot) -> list[Candidate]:
         ahead_name = str(model.get(ahead) or "")
         if ahead_name not in ("air", "cave_air", "void_air"):
             continue
-        # A block placed in mid-air is refused ("no_support"), which is what
-        # made a bridge candidate fire 83 times in a row.  Only bridge when
-        # the cell below the target is solid (i.e. we extend a floor).
-        support = str(model.get([ahead[0], ahead[1] - 1, ahead[2]]) or "")
-        if support in ("air", "cave_air", "void_air", "unknown", ""):
+        # Real rule: ANY of the six faces touching a solid block.  The old
+        # "solid below" check made a bridge cell (always floating over air)
+        # impossible, so this candidate never fired.
+        if not has_placement_support(model.get, ahead):
             continue
         if board is not None and board.failure("place", tuple(ahead)):
             continue
