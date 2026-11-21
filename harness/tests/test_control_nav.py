@@ -219,11 +219,22 @@ class ResolveTargetTest(unittest.TestCase):
                          "an air target resolves to the nearest standable cell")
         self.assertFalse(carve)
 
+    def test_surface_target_stands_on_top(self):
+        # a solid surface block: just stand on it, no carving needed
+        api = FakeApi(pos=(0, 64, 0), blocks={(0, 64, 5): "grass_block",
+                                              (0, 63, 5): "stone"})
+        cell, carve = cn.resolve_target(api, [0, 64, 5])
+        self.assertEqual(cell, [0, 65, 5])
+        self.assertFalse(carve)
+
     def test_buried_target_needs_carving(self):
-        api = FakeApi(pos=(0, 64, 0), blocks={(0, 64, 5): "stone"})
+        # solid above as well: genuinely buried, must be dug out
+        api = FakeApi(pos=(0, 64, 0),
+                      blocks={(0, 64, 5): "stone", (0, 65, 5): "stone",
+                              (0, 66, 5): "stone"})
         cell, carve = cn.resolve_target(api, [0, 64, 5])
         self.assertEqual(cell, [0, 64, 5])
-        self.assertTrue(carve, "a solid target must be dug out")
+        self.assertTrue(carve, "a buried target must be dug out")
 
     def test_standing_ok_requires_floor(self):
         api = FakeApi(pos=(0, 64, 0), blocks={(0, 63, 5): "stone"})
