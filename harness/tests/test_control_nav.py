@@ -76,13 +76,18 @@ class FakeRunner:
 
     def _call(self, name, args):
         if name == "dig":
-            # the server dig removes the block (control "hit" cannot); bedrock
-            # stays, so the timeout path can be tested
+            # the server dig removes the block and drops it into the bag
+            # (control "hit" cannot); bedrock stays, so timeouts can be tested
             cell = tuple((args or {}).get("pos") or ())
             if self.api.blocks.get(cell) == "bedrock":
                 return {"status": "failed",
                         "error": {"code": "not_diggable", "message": "bedrock"}}
+            broken = self.api.blocks.get(cell, "air")
             self.api.blocks[cell] = "air"
+            drop = {"stone": "cobblestone", "dirt": "dirt",
+                    "grass_block": "dirt"}.get(broken, broken)
+            if drop and drop != "air":
+                self.api.counts[drop] = self.api.counts.get(drop, 0) + 1
             self.api.calls.append(("dig", dict(args or {})))
             return {"status": "success", "result": {"dug": "block"},
                     "error": None}

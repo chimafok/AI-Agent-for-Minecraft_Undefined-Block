@@ -574,17 +574,15 @@ class Controller:
         return self.WALK_SPEED
 
     def _walk_exact(self, dx: float, dz: float, *, max_err=0.55) -> bool:
-        """Move by an exact displacement in ONE control call (no correction).
+        """One control call: hold forward for distance/speed.  No correction.
 
-        User rule: hold the key for distance/speed and accept the outcome -
-        overshooting a little is fine, walking back is not.  The speed is
-        calibrated once so a single hold lands close to the target.
+        User rule: accept the outcome, never turn around to fix a small error.
         """
         if abs(dx) < 1e-6 and abs(dz) < 1e-6:
             return True
         speed = self._measure_walk_speed()
         dist = math.hypot(dx, dz)
-        yaw = math.atan2(-dx, -dz)       # mineflayer: 0 = -Z
+        yaw = math.atan2(-dx, -dz)
         ms = int(max(60, min(2500, dist / speed * 1000)))
         self._control(forward=True, yaw=yaw, pitch=0.0, ms=ms, wait=True)
         return True
@@ -644,12 +642,10 @@ class Controller:
                 tx, ty, tz = (int(round(v)) for v in target)
                 gap = math.hypot(tx - here[0], tz - here[2])
                 if gap < 0.9:
-                    # hugging the block: no run-up, the hop will not clear it.
-                    # Step back along the aim direction first.
-                    rad = look_angles(here, target)[0]
-                    back_x = -math.sin(rad) * 0.9
-                    back_z = -math.cos(rad) * 0.9
-                    self._walk_exact(-back_x, -back_z, max_err=0.35)
+                    # a wall, not a gap: hopping in place will not work.  Let
+                    # the caller detour/climb instead of faking a run-up.
+                    return _failed("wall_too_close",
+                                   "step needs climbing, not a hop")
         return self._control(forward=True, sprint=sprint and not jump,
                              jump=jump, ms=520 if jump else STEP_MS,
                              wait=True, **args)
@@ -1436,6 +1432,11 @@ class Controller:
             last_error = (out.get("error") or {}).get("code")
             if out.get("status") == "success" and _block(self.api, pos) in AIR:
                 self._pickup(pos)
+                # a "success" that leaves the bag empty is a lie: verify the
+                # drop actually landed in the inventory
+                if not self._pickup_ok(name):
+                    return _failed("no_drop",
+                                   f"{name} broke at {pos} but no drop picked up")
                 return {"status": "success",
                         "result": {"dug": name, "pos": pos,
                                    "attempts": attempts}}
@@ -1457,6 +1458,19 @@ class Controller:
         return _failed("dig_timeout",
                        f"{name} at {pos} still there "
                        f"(last_error={last_error}, attempts={attempts})")
+
+    def _pickup_ok(self, block_name) -> bool:
+        """True when the bag shows a drop of (or related to) the block."""
+        counts = self._counts()
+        if not counts:
+            return False
+        base = block_name.replace("grass_block", "dirt")
+        # any log/plank variant counts for a log, etc.
+        for key, amount in counts.items():
+            if amount and (key == base or key == block_name
+                           or key.startswith(base.split("_")[0])):
+                return True
+        return False
 
     def _pickup(self, pos):
         try:
