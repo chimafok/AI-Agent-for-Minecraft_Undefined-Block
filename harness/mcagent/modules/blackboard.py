@@ -234,7 +234,8 @@ class Blackboard:
     STATION_LIMIT = 12
 
     def remember_station(self, name: str, pos) -> None:
-        if name not in self.STATION_NAMES:
+        from .stations import is_remembered
+        if not is_remembered(name):
             return
         if not (isinstance(pos, (list, tuple)) and len(pos) == 3):
             return
@@ -320,19 +321,4 @@ class Blackboard:
     def loop_history(self) -> list:
         with self._lock:
             return list(self.cache["loop_history"])
-
-    def read_latest(self) -> Snapshot | None:
-        with self._lock:
-            latest = None
-            for snap in self._slots:
-                if snap is not None and (latest is None or snap.stamp > latest.stamp):
-                    latest = snap
-            if latest is not None:
-                latest.readers += 1
-            return latest
-
-    def reset_search_stage(self) -> None:
-        with self._lock:
-            self.cache["search_stage"] = 0
-
 

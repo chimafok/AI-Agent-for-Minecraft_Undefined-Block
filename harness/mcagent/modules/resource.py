@@ -749,11 +749,19 @@ def bridge_candidates(snapshot) -> list[Candidate]:
     pos = (snapshot.data.get("status") or {}).get("pos")
     if model is None or not isinstance(pos, list):
         return []
+    # Use the scored picker instead of the first hardcoded block: it prefers
+    # cheap (low hardness) blocks we carry a lot of, and never picks a block
+    # the route still needs.  _BRIDGE_BLOCKS stays as the hard fallback.
     material = None
-    for name in _BRIDGE_BLOCKS:
-        if int(counts.get(name, 0) or 0) > 0:
-            material = name
-            break
+    try:
+        material = best_stack_block(snapshot)
+    except Exception:  # noqa: BLE001
+        material = None
+    if material is None:
+        for name in _BRIDGE_BLOCKS:
+            if int(counts.get(name, 0) or 0) > 0:
+                material = name
+                break
     if material is None:
         return []
     x, y, z = (int(v) for v in pos)
@@ -1005,5 +1013,3 @@ def best_stack_block(snapshot) -> str | None:
     return best
 
 
-def at_surface(pos) -> bool:
-    return isinstance(pos, (list, tuple)) and len(pos) == 3 and pos[1] >= SEA_LEVEL - 8
