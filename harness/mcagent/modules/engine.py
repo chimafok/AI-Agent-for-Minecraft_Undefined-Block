@@ -207,8 +207,13 @@ class Engine:
         except (MinecraftError, TransportError, ValueError):
             _urgent_threat = None
         if _urgent_threat is not None:
-            self._engage_threat(snap, _urgent_threat)
-            return None
+            if str(getattr(_urgent_threat, "level", "")) in ("none", ""):
+                _urgent_threat = None
+        if _urgent_threat is not None:
+            # A "none"/low threat that produces no action must NOT swallow the
+            # tick: that made every step return without planning anything.
+            if self._engage_threat(snap, _urgent_threat):
+                return None
 
         try:
             self.env.update((snap.data or {}).get("status") or {})
@@ -327,12 +332,27 @@ class Engine:
         # failures and no movement at all.
         if self.clock() < self._force_wander_until:
             step = self._wander(snap, self._task)
-            if step:
-                self._show("B", 计划=f"{step[0]}（换位置）",
-                           理由="no progress: move somewhere else",
-                           参数=step[1] if len(step) > 1 else {})
-                self._run_locked("action", step)
-                return None
+            if not step:
+                # fall back to a real reposition: a forced wander that does
+                # nothing is how the loop reached "no action at all".
+                pos = (snap.data.get("status") or {}).get("pos")
+                if isinstance(pos, list) and len(pos) == 3:
+                    import random
+                    dx, dz = random.choice(((1, 0), (-1, 0), (0, 1), (0, -1)))
+                    step = ("move_to", {"pos": [int(pos[0]) + dx * 2,
+                                                int(pos[1]),
+                                                int(pos[2]) + dz * 2],
+                                        "range": 1})
+                else:
+                    step = ("find_blocks",
+                            {"types": ["oak_log", "birch_log",
+                                       "spruce_log"], "radius": 32,
+                             "limit": 8})
+            self._show("B", 计划=f"{step[0]}（换位置）",
+                       理由="no progress: move somewhere else",
+                       参数=step[1] if len(step) > 1 else {})
+            self._run_locked("action", step)
+            return None
 
         urgent = self.board.pop_urgent()
         threat = urgent or safety.evaluate(snap)
@@ -789,7 +809,7 @@ class Engine:
             return False
         return any(step in nxt for step in self._UNDERGROUND_STEPS)
 
-    def _engage_threat(self, snap, threat) -> None:
+    def _engage_threat(self, snap, threat) -> bool:
         """Cancel whatever is running and deal with the hostile.
 
         Review #1: a preempt must not just *request* the lock - it must tell
@@ -817,8 +837,10 @@ class Engine:
                                     shield=combat.has_shield(counts))
             if step:
                 self._run_locked("combat", step)
+                return True
         except Exception:  # noqa: BLE001
             pass
+        return False
 
     def _wander(self, snap, task=None):
         """Nothing to do nearby: head out and load new terrain.
@@ -1469,6 +1491,7 @@ class Engine:
             return
         # --- soft break: drop the plan and force a different area ---
         self._stall_events += 1
+        self._progress_steps = 0          # one event, not one per tick
         self.record({"type": "no_progress", "step": self.step,
                      "stalled_steps": n, "event": self._stall_events,
                      "pos": (getattr(self, "_snap", None) and
