@@ -427,6 +427,17 @@ class Controller:
         if dist(pos, real) < ARRIVE_DIST:
             return {"status": "success", "result": {"arrived": True}}
         counts = self._counts()
+        # A different Y is not walkable with control keys alone: dig a
+        # staircase down, or jump/place up, before the horizontal plan.
+        if abs(int(real[1]) - int(pos[1])) > 1:
+            level = self._change_level(int(real[1]), real, timeout_s)
+            if level.get("status") != "success":
+                return level
+            pos = self._pos()
+            if pos is None:
+                return _failed("no_position", "status has no position")
+            if dist(pos, real) < ARRIVE_DIST:
+                return {"status": "success", "result": {"arrived": True}}
         plan = plan_route(self.api, pos, real, counts)
         if plan is None:
             return _failed("no_route", "walk/dig/bridge all infeasible")
@@ -458,6 +469,62 @@ class Controller:
             return {"status": "success", "result": {"arrived": True,
                                                     "via": "bridge"}}
         return _failed("no_route", f"unknown strategy {strategy}")
+
+    def _heading_cell(self, pos, target, *, down=0):
+        yaw = yaw_to(pos, target)
+        rad = math.radians(yaw)
+        dx = int(round(-math.sin(rad)))
+        dz = int(round(math.cos(rad)))
+        x, y, z = (int(v) for v in pos)
+        return [x + dx, y + down, z + dz], yaw
+
+    def _change_level(self, target_y: int, target, timeout_s) -> dict:
+        """Move to another Y: staircase down (dig) or jump/place up."""
+        deadline = self.r.clock() + (timeout_s or 60.0)
+        while self.r.clock() < deadline:
+            pos = self._pos()
+            if pos is None:
+                return _failed("no_position", "status has no position")
+            cur = int(pos[1])
+            if cur == target_y:
+                return {"status": "success", "result": {"level": cur}}
+            down = target_y < cur
+            if down and (cur - target_y) <= 3:
+                # safe short fall: hop off the edge facing the target
+                _, yaw = self._heading_cell(pos, target)
+                self._control(forward=True, jump=True, yaw=yaw,
+                              ms=STEP_MS, wait=True)
+                continue
+            if (not down) and (target_y - cur) == 1:
+                _, yaw = self._heading_cell(pos, target)
+                self._control(forward=True, jump=True, yaw=yaw,
+                              ms=STEP_MS, wait=True)
+                continue
+            if down:
+                # dig a staircase step: clear the cell in front at our feet
+                # level and the one below, then walk into it
+                below, yaw = self._heading_cell(pos, target, down=-1)
+                ahead, _ = self._heading_cell(pos, target)
+                for cell in (below, ahead):
+                    name = _block(self.api, cell)
+                    if name in AIR:
+                        continue
+                    out = self.dig(cell, max_s=5.0)
+                    if out.get("status") != "success":
+                        return out
+                self._control(forward=True, jump=True, yaw=yaw,
+                              ms=STEP_MS, wait=True)
+            else:
+                # place a block under us to climb one level
+                counts = self._counts()
+                material = resource.best_stack_block(_CountsSnapshot(counts))
+                if not material:
+                    return _failed("no_material", "cannot climb without blocks")
+                feet, yaw = self._heading_cell(pos, target)
+                self._call("place", {"item": material, "pos": feet})
+                self._control(forward=True, jump=True, yaw=yaw,
+                              ms=STEP_MS, wait=True)
+        return _failed("level_timeout", f"could not reach y={target_y}")
 
     def _move_to_point(self, target, deadline) -> dict:
         stuck = 0
