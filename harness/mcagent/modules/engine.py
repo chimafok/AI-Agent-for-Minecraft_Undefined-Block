@@ -1124,7 +1124,7 @@ class Engine:
                                      "threat": threat.score})
                     except Exception:  # noqa: BLE001
                         pass
-                self._handle_failure(action, error)
+                self._handle_failure(action, error, args)
             _res = outcome.get("result")
             self.record({"type": "action", "step": self.step,
                          "action": action, "args": args,
@@ -1200,7 +1200,8 @@ class Engine:
         self.record({"type": "watchdog", "step": self.step, "action": action,
                      "why": f"action ran longer than {self.max_action_seconds}s"})
 
-    def _handle_failure(self, action: str, error: dict) -> None:
+    def _handle_failure(self, action: str, error: dict,
+                        args: dict | None = None) -> None:
         if action == "bunker":
             self._bunker_failures += 1
             self._bunker_disabled_until = self.clock() + 60.0
@@ -1250,7 +1251,7 @@ class Engine:
             # working right now", not about one exact coordinate.
             self.board.remember_failure("descend", (0, 0, 0),
                                         (error or {}).get("code") or "failed")
-        plan = self.failures.handle(action, error, self.board)
+        plan = self.failures.handle(action, error, self.board, args=args)
         self._last_failure = {"action": action, "error": error, "plan": plan}
         if (plan or {}).get("kind") == "model":
             # Unclassified failure: ask the model on the next tick with the

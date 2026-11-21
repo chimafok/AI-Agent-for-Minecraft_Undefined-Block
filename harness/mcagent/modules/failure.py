@@ -1,108 +1,173 @@
-"""Failure handler: classify, retry, replan — and never end the session.
+"""Failure policy: data-driven decisions from the 33-log analysis.
 
-Merges the old "detection process" and "post-check" responsibilities.  Two loop
-detectors run here:
-
-- simple repetition (same action N times in a row);
-- periodic patterns (A B C A B C), detected by comparing the recent action
-  sequence against its own shifts.
+Numbers that shaped this file (3050 steps, 1758 failures):
+  * same action + same args retried 1336 times -> 0% success
+  * same action with different args       -> ~10% success
+  * a DIFFERENT action                    -> ~60% success
+  * step success after k consecutive failures: 93%(k=0) 33%(k=1) 18%(k=2) 9%(k=3)
+So: never repeat the same (action, args); after 2 failures blacklist and change
+the action type; after 3 ask the model; some codes are hopeless from the start.
 """
 from __future__ import annotations
 
-import time
+# kind: retry | change_args | retarget | replan | model | respawn
+# block: action categories whose (action, args) must be blacklisted
+# no_same_args: do not re-issue the exact same arguments
+POLICY = {
+    # ---- terrain refused: never same args, blacklist, change action ----------
+    "unsafe_floor":  {"kind": "retarget", "no_same_args": True,
+                      "block": ("dig", "tunnel", "descend")},
+    "lava_nearby":   {"kind": "retarget", "no_same_args": True,
+                      "block": ("dig", "tunnel", "descend")},
+    "hazard_ahead":  {"kind": "retarget", "no_same_args": True,
+                      "block": ("dig", "tunnel")},
+    "hazard_below":  {"kind": "retarget", "no_same_args": True,
+                      "block": ("dig", "tunnel", "descend")},
+    "cave_ahead":    {"kind": "retarget", "no_same_args": True,
+                      "block": ("tunnel", "descend", "dig")},
+    "void_below":    {"kind": "retarget", "no_same_args": True,
+                      "block": ("dig",)},
+    "drop_unreachable": {"kind": "model", "no_same_args": True,
+                         "block": ("dig",)},
+    # ---- path/target problems ----------------------------------------------
+    "nothing_to_dig": {"kind": "retarget", "no_same_args": True,
+                       "block": ("dig",)},
+    "not_diggable":   {"kind": "retarget", "no_same_args": True,
+                       "block": ("dig",)},
+    "not_loaded":     {"kind": "retry_pause", "pause_s": 2.0,
+                       "no_same_args": True, "block": ("dig",)},
+    "too_far":        {"kind": "retarget", "no_same_args": True,
+                       "block": ("dig", "move_to")},
+    "out_of_reach":   {"kind": "retarget", "no_same_args": True,
+                       "block": ("dig",)},
+    "invalid_target": {"kind": "retarget", "no_same_args": True,
+                       "block": ("dig",)},
+    "no_target":      {"kind": "retarget", "block": ("attack",)},
+    "stalled":        {"kind": "retry", "max_retry": 1, "pause_s": 0.5,
+                       "no_same_args": True, "block": ("dig", "move_to")},
+    "path_not_found": {"kind": "retarget", "no_same_args": True,
+                       "block": ("move_to",)},
+    "blocked":        {"kind": "model", "no_same_args": True,
+                       "block": ("tunnel", "descend", "dig")},
+    # ---- craft/smelt/support -----------------------------------------------
+    "wrong_tool":    {"kind": "replan", "block": ()},
+    "no_fuel":       {"kind": "replan", "block": ()},
+    "no_furnace":    {"kind": "replan", "block": ()},
+    "missing_ingredients": {"kind": "replan", "block": ()},
+    "need_move":     {"kind": "retarget", "block": ()},
+    "need_crafting_table": {"kind": "retarget", "block": ()},
+    "no_window":     {"kind": "retarget", "no_same_args": True, "block": ()},
+    "probe_unknown": {"kind": "retarget", "no_same_args": True,
+                      "block": ("dig",)},
+    # ---- transient / terminal ----------------------------------------------
+    "interrupted":   {"kind": "retry", "max_retry": 1, "pause_s": 1.0,
+                      "block": ()},
+    "temporarily_unavailable": {"kind": "retry", "max_retry": 1,
+                                "pause_s": 1.0, "block": ()},
+    "server_error":  {"kind": "retry", "max_retry": 1, "pause_s": 1.0,
+                      "block": ()},
+    "path_timeout":  {"kind": "retry", "max_retry": 1, "pause_s": 1.0,
+                      "block": ()},
+    "not_ready":     {"kind": "retry", "max_retry": 1, "pause_s": 1.0,
+                      "block": ()},
+    "dead":          {"kind": "respawn", "pause_s": 2.0, "block": ()},
+    "not_connected": {"kind": "respawn", "pause_s": 2.0, "block": ()},
+}
 
-from ..api import MinecraftError, TransportError
+# Codes whose "retry" has never worked in 33 logs: skip straight to model on
+# the second occurrence (blocked / drop_unreachable showed 0% for both retry
+# and changed actions, only a new plan can help).
+HOPELESS = {"blocked", "drop_unreachable"}
 
+# Escalation ladder (consecutive failures on the same code):
+#   1 -> never same args
+#   2 -> blacklist + change action type (rules)
+#   3 -> model
+ESCALATE_AFTER = (1, 2, 3)
 
-RETARGET_CODES = {
-    # Terrain hazards (water/lava under the target) are not "unknown": forget
-    # the coordinate and pick another, do not waste a model call on them.
-    "unsafe_floor", "hazard_below", "lava_nearby", "hazard_ahead",
-    "cave_ahead", "blocked",
-    # The table click was ignored because we stand too far from it; retrying
-    # the same craft just burns steps, so retarget and let the loop walk there.
-    "no_window", "need_move", "need_crafting_table",
-    # A chunk we are not standing in never loads by retrying: forget the
-    # coordinate and pick a target in reach.
-    "not_loaded", "too_far", "path_not_found",
-    # The pickaxe/axe snapped: the tool chain will simply craft a new one, so
-    # retarget instead of retrying the same dig with a missing tool.
-    "tool_broke", "tool_broken", "no_tool", "tool_required",
-    # The dig was refused because the pickaxe tier is too low: do not repeat
-    # the same dig, switch to crafting/another target instead.
-    "wrong_tool", "nothing_to_dig", "not_diggable", "invalid_target",
-}
-RETRYABLE = {
-    "busy", "timeout", "transport_error", "not_ready", "not_loaded",
-    "interrupted", "temporarily_unavailable", "server_error",
-}
-RETARGET = {
-    "path_not_found", "stalled", "nothing_to_dig", "out_of_reach",
-    "out_of_range", "no_station", "invalid_target", "postcondition_failed",
-    "dig_unconfirmed",
-}
-REPLAN = {
-    "missing_ingredients", "no_recipe", "need_crafting_table", "missing_item",
-    "inventory_full", "no_support", "occupied", "ungrounded_target",
-}
-FATAL_ENV = {"invalid_token", "http_401", "http_403", "wrong_server"}
+FATAL_ENV = {"minecraft_not_found", "java_not_found", "no_display",
+             "auth_failed", "invalid_session", "banned"}
+
+RETARGET_CODES = {code for code, rule in POLICY.items()
+                  if rule.get("kind") in ("retarget", "change_args")}
+RETRYABLE = {code for code, rule in POLICY.items()
+             if rule.get("kind") in ("retry", "retry_pause")}
+REPLAN = {code for code, rule in POLICY.items() if rule.get("kind") == "replan"}
+RETARGET = RETARGET_CODES
 
 
 class FailureHandler:
-    def __init__(self, *, sleep=time.sleep, clock=time.monotonic):
-        self.sleep = sleep
-        self.clock = clock
+    def __init__(self, *, max_retries: int = 3):
+        self.max_retries = max_retries
         self.retries = 0
-        self.max_retries = 2
-        self.last_retry_at = 0.0
+        self.consecutive_failures = 0
+        self.last_action = None
+        self.last_args_key = None
+        self.same_code_streak = 0
+        self.last_code = None
 
-    def handle(self, action: str, error: dict | None, board) -> dict:
-        """Return {kind, action, args, pause_s, reason}.
+    # ---- helpers ---------------------------------------------------------
 
-        Strategy is looked up in the POLICY table; the per-code if/elif chain
-        that used to live here was the same knowledge spread over branches.
-        """
-        code = (error or {}).get("code", "unknown")
-        # Simple top-level trigger: five failures in a row means whatever the
-        # rules are doing is not working - ask the model.
+    def note_success(self) -> None:
+        self.consecutive_failures = 0
+        self.same_code_streak = 0
+        self.last_code = None
+
+    def args_key(self, action: str, args: dict | None) -> str:
         try:
-            self.consecutive_failures = getattr(
-                self, "consecutive_failures", 0) + 1
+            return f"{action}|{sorted((args or {}).items())}"
         except Exception:  # noqa: BLE001
-            self.consecutive_failures = 1
-        if self.consecutive_failures >= 5:
-            self.consecutive_failures = 0
-            return {"kind": "model",
-                    "reason": f"{self.consecutive_failures or 5} consecutive failures"}
-        # Death / disconnect are not "loops": the only correct response is to
-        # wait for the respawn or re-login, and it must outrank the loop
-        # detector (which used to turn every death into a model call).
+            return f"{action}|?"
+
+    def handle(self, action: str, error: dict | None, board,
+               args: dict | None = None) -> dict:
+        """Return {kind, pause_s, block, reason} for one failure."""
+        code = (error or {}).get("code", "unknown")
+        self.consecutive_failures += 1
+
         if code in ("dead", "death_detected", "not_connected"):
             return {"kind": "respawn", "pause_s": 2.0,
                     "reason": f"{code}; wait for respawn"}
+
+        # same-code streak
+        if code == self.last_code:
+            self.same_code_streak += 1
+        else:
+            self.same_code_streak = 1
+            self.last_code = code
+
         board.remember_loop(action, code)
         if self.is_loop(board):
             board.cache["loop_history"].clear()
             return {"kind": "model", "reason": f"loop detected on {code}"}
-        if code in FATAL_ENV:
-            return {"kind": "relogin", "reason": code}
+
+        # escalation ladder: 3 same-code failures -> model
+        if self.same_code_streak >= 3 or self.consecutive_failures >= 5:
+            self.consecutive_failures = 0
+            self.same_code_streak = 0
+            return {"kind": "model",
+                    "reason": f"{code} failed {self.same_code_streak or 3}+ "
+                              f"times in a row"}
 
         rule = POLICY.get(code)
-        if rule is None:
-            # Legacy sets still cover codes the table does not name yet.
-            if code in RETARGET_CODES:
-                rule = {"kind": "retarget"}
-            elif code in RETRYABLE:
-                rule = {"kind": "retry", "pause_s": 1.0}
-            elif code in RETARGET:
-                rule = {"kind": "retarget"}
-            elif code in REPLAN:
-                rule = {"kind": "replan"}
         if rule is None:
             return {"kind": "model", "reason": f"unhandled error {code}"}
 
         kind = rule.get("kind", "retarget")
-        if kind == "retry":
+
+        # same (action,args) is a guaranteed no-op: 1336 attempts, 0 successes
+        if rule.get("no_same_args") and args is not None:
+            key = self.args_key(action, args)
+            if key == self.last_args_key and kind == "retry":
+                kind = "retarget"
+        self.last_action = action
+        self.last_args_key = self.args_key(action, args) if args else None
+
+        if code in HOPELESS and self.same_code_streak >= 2:
+            return {"kind": "model",
+                    "reason": f"{code} is hopeless after {self.same_code_streak} tries"}
+
+        if kind in ("retry", "retry_pause"):
             self.retries += 1
             if self.retries > self.max_retries:
                 self.retries = 0
@@ -115,80 +180,31 @@ class FailureHandler:
 
     # ---- loop detection --------------------------------------------------
 
-    def note_success(self) -> None:
-        self.consecutive_failures = 0
-
     def is_loop(self, board) -> bool:
-        history = [entry for entry in board.loop_history() if entry[1]]
-        if len(history) < 4:
+        """True when the recent history already looks like a dead loop."""
+        try:
+            history = [entry for entry in board.loop_history() if entry[1]]
+        except Exception:  # noqa: BLE001
+            return False
+        if len(history) < 3:
             return False
         actions = [entry[0] for entry in history]
-        # 1) same action repeating
-        if len(set(actions[-4:])) == 1:
+        # 1) same action repeating 3 times
+        if len(set(actions[-3:])) == 1:
             return True
-        # 2) periodic pattern: find the smallest period p that repeats twice
+        # 2) periodic pattern: smallest period repeating twice
         recent = actions[-8:]
         for period in range(2, len(recent) // 2 + 1):
             tail = recent[-period:]
             prev = recent[-2 * period:-period]
             if tail == prev:
                 return True
-        # 3) the same action failing 3 times in a row is already a loop: the
-        # rules have had their chance, ask the model.
-        if len(actions) >= 3 and len(set(actions[-3:])) == 1:
-            return True
         return False
-
-
-# ---------------------------------------------------------------------------
-# Failure policy: the single place that maps (action, error code) to a
-# strategy.  engine._handle_failure used to be an if/elif chain that grew a
-# new branch per bug; this table is the same knowledge in one readable place.
-# ---------------------------------------------------------------------------
-# kind: "retry" (same action again), "retarget" (different target),
-#       "replan" (rethink the task), "model" (ask the LLM), "respawn"
-# block: action categories whose failing target must be blacklisted
-POLICY = {
-    # terrain refused a dig: never that cell again
-    "unsafe_floor":  {"kind": "retarget", "block": ("dig", "tunnel")},
-    "lava_nearby":   {"kind": "retarget", "block": ("dig", "tunnel")},
-    "hazard_ahead":  {"kind": "retarget", "block": ("dig", "tunnel")},
-    "cave_ahead":    {"kind": "retarget", "block": ("tunnel", "descend",
-                                                    "dig")},
-    "blocked":       {"kind": "retarget", "block": ("tunnel", "descend",
-                                                    "dig")},
-    "nothing_to_dig": {"kind": "retarget", "block": ("dig",)},
-    "not_diggable":  {"kind": "retarget", "block": ("dig",)},
-    "not_loaded":    {"kind": "retarget", "block": ("dig", "move_to")},
-    "too_far":       {"kind": "retarget", "block": ("dig", "move_to")},
-    "out_of_reach":  {"kind": "retarget", "block": ("dig",)},
-    "invalid_target": {"kind": "retarget", "block": ("dig",)},
-    "no_target":     {"kind": "retarget", "block": ("attack",)},
-    "wrong_tool":    {"kind": "replan",   "block": ()},
-    "no_fuel":       {"kind": "replan",   "block": ()},
-    "no_furnace":    {"kind": "replan",   "block": ()},
-    "missing_ingredients": {"kind": "replan", "block": ()},
-    "need_move":     {"kind": "retarget", "block": ()},
-    "need_crafting_table": {"kind": "retarget", "block": ()},
-    "no_window":     {"kind": "retarget", "block": ()},
-    "probe_unknown": {"kind": "retarget", "block": ("dig",)},
-    "stalled":       {"kind": "retarget", "block": ("dig", "move_to")},
-    "path_not_found": {"kind": "retarget", "block": ("move_to",)},
-    "interrupted":   {"kind": "retry",    "pause_s": 1.0, "block": ()},
-    "temporarily_unavailable": {"kind": "retry", "pause_s": 1.0, "block": ()},
-    "server_error":  {"kind": "retry",    "pause_s": 1.0, "block": ()},
-    "path_timeout":  {"kind": "retry",    "pause_s": 1.0, "block": ()},
-    "dead":          {"kind": "respawn",  "pause_s": 2.0, "block": ()},
-    "not_connected": {"kind": "respawn",  "pause_s": 2.0, "block": ()},
-    "not_ready":     {"kind": "retry",    "pause_s": 1.0, "block": ()},
-}
-
-# codes that should wake the model only after the loop detector has spoken
-DEFAULT_POLICY = {"kind": "model"}
 
 
 def classify(exc: BaseException) -> dict:
     """Turn any exception into the error dict the handler expects."""
+    from ..api import MinecraftError, TransportError
     if isinstance(exc, (MinecraftError, TransportError)):
         return {"code": getattr(exc, "code", type(exc).__name__),
                 "message": str(exc)[:400],
