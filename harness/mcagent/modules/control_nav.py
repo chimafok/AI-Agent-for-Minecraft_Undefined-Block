@@ -1100,85 +1100,76 @@ class Controller:
         return "failed"
 
     def _carve_to_stand(self, cell):
-        """Two-stage approach to an underground target (planned up front).
+        """Make an underground target standable: walk above it, then dig down.
 
-        1. plan and walk to the standable cell straight above the target
-        2. dig a stair straight down to the target level
-        3. confirm standing_ok before reporting success
+        Two explicit stages (user design), no wandering tunnel:
+          1. find the standable cell straight above the target and walk there
+          2. dig down one step at a time (clear feet+head) until the target Y
         """
         x, y, z = (int(v) for v in cell)
         above = self._standable_above(cell)
         pos = self._pos()
         if above is not None and pos is not None:
-            need_walk = dist_h(pos, above) > 1.5 or abs(
-                int(pos[1]) - int(above[1])) > 1
-            if need_walk:
-                # horizontal A* to the top of the hole (no recursion into
-                # move_to: this runs inside it)
+            # stage 1: walk to the top of the shaft (A* once, then plain steps)
+            for _ in range(2):
+                pos = self._pos()
+                if pos is None:
+                    return
+                if (dist_h(pos, above) <= 1.2
+                        and abs(int(round(pos[1])) - int(above[1])) <= 1):
+                    break
                 walker = self._walker()
                 walker.invalidate()
                 path = walker.plan(pos, above)
-                if not path or len(path) < 2:
-                    # cannot walk there: dig a tunnel above the target
-                    got = self._tunnel_to(above, self.r.clock() + 40.0)
-                    if got.get("status") != "success":
-                        return
-                    path = [above]
                 if path:
                     for nxt in path[1:]:
+                        if self._stop_requested():
+                            return
+                        self._exec_step(nxt, aim=[above[0], above[1] + 1,
+                                                  above[2]])
+                else:
+                    # last resort: plain walk toward the shaft top
+                    for _ in range(30):
                         here = self._pos()
                         if here is None:
                             break
-                        if dist_h(here, nxt) <= ARRIVE_DIST and abs(
-                                int(here[1]) - int(nxt[1])) <= 1:
-                            continue
-                        need_jump = int(nxt[1]) - int(round(here[1])) >= 1
-                        self._walk([nxt[0], nxt[1] + 1, nxt[2]],
-                                   jump=need_jump)
-                        if self._stop_requested():
-                            return
-        # dig straight down: clear feet+head of the target column, one step at
-        # a time, walking down as we go.  A failed dig retries the neighbours
-        # instead of aborting the whole approach.
-        for _ in range(32):
+                        if dist_h(here, above) <= 1.2:
+                            break
+                        self._walk([above[0], int(round(here[1])) + 1,
+                                    above[2]])
+        # stage 2: dig straight down, clearing the next step each time
+        for _ in range(40):
+            if self._stop_requested():
+                return
             here = self._pos()
             if here is None:
                 break
             cur_y = int(round(here[1]))
             if cur_y <= y:
                 break
-            step_y = max(y, cur_y - 1)
+            step_y = cur_y - 1
             hx, hz = int(round(here[0])), int(round(here[2]))
-            cleared = False
-            for dx, dz in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)):
-                cx, cz = hx + dx, hz + dz
-                feet = [cx, step_y, cz]
-                head = [cx, step_y + 1, cz]
-                ok = True
-                for c in (feet, head):
-                    name = _name(self.api, c)
-                    if name in AIR:
-                        continue
-                    out = self.dig(c, max_s=min(DIG_TIMEOUT_S, 5.0))
-                    if out.get("status") != "success":
-                        ok = False
-                        break
-                if ok and _name(self.api, feet) in AIR and \
-                        _name(self.api, head) in AIR:
-                    cleared = True
+            cleared = True
+            for dy in (0, 1):
+                c = [hx, step_y + dy, hz]
+                name = _name(self.api, c)
+                if name in AIR:
+                    continue
+                if not can_drop(name, self._counts()):
+                    return
+                out = self.dig(c, max_s=min(DIG_TIMEOUT_S, 6.0))
+                if out.get("status") != "success":
+                    cleared = False
                     break
             if not cleared:
                 return
-            self._control(forward=True, jump=True, ms=STEP_MS, wait=True)
-            if self._stop_requested():
-                return
-        # final cell: dig its feet + head so standing_ok can hold
+            self._control(forward=True, jump=True, ms=520, wait=True)
+        # final: clear the target cell itself so standing_ok can hold
         for dy in (0, 1):
             c = [x, y + dy, z]
-            name = _name(self.api, c)
-            if name in AIR:
+            if _name(self.api, c) in AIR:
                 continue
-            if not can_drop(name, self._counts()):
+            if not can_drop(_name(self.api, c), self._counts()):
                 return
             self.dig(c, max_s=DIG_TIMEOUT_S)
         if _name(self.api, [x, y - 1, z]) in AIR:
@@ -1187,7 +1178,6 @@ class Controller:
             if material and resource.has_placement_support(
                     lambda c: _block(self.api, c), [x, y - 1, z]):
                 self._call("place", {"item": material, "pos": [x, y - 1, z]})
-
     def _stop_requested(self) -> bool:
         """True when the OPERATOR typed stop (exact chat line only).
 
