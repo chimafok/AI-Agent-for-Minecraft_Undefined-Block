@@ -667,13 +667,17 @@ def gather_candidates(snapshot) -> list[Candidate]:
                          and board.failure("dig", near["pos"])):
             out.append(Candidate("dig", {"pos": near["pos"], "collect": True},
                                  72.0, f"nearby {near['name']}", "gather"))
-        elif board is not None and board.failure("find_blocks", (48, 0, 0)) != "empty":
+        elif board is not None:
             stage = board.search_stage()
             radius = (16, 32)[min(stage, 1)]
-            out.append(Candidate("find_blocks",
-                                 {"types": list(GATHER_BLOCKS["log"]),
-                                  "radius": radius, "limit": 6},
-                                 60.0, f"nearby wood r={radius}", "gather"))
+            # Same key the engine records empties under: the radius actually
+            # queried.  A fixed (48,0,0) never matched the (32,0,0) record and
+            # the bot swept the same circle 194 times.
+            if board.failure("find_blocks", (radius, 0, 0)) != "empty":
+                out.append(Candidate("find_blocks",
+                                     {"types": list(GATHER_BLOCKS["log"]),
+                                      "radius": radius, "limit": 6},
+                                     60.0, f"nearby wood r={radius}", "gather"))
     return out
 
 
