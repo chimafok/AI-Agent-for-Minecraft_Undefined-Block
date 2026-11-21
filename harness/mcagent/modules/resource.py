@@ -479,13 +479,15 @@ def route_candidates(snapshot, task=None) -> list[Candidate]:
                 out.append(Candidate("dig",
                                      {"pos": block["pos"], "collect": True},
                                      86.0, f"route: dig {name}", "route"))
-        # Honour the empty-result backoff here too: with no exposed block the
-        # route would otherwise re-issue the same find_blocks forever.  After
-        # the backoff no candidate is left, so the engine digs down instead
-        # (the material is underground).
+        # Ore is NOT searched with find_blocks: the API only reports exposed
+        # blocks, so it would send the bot into caves.  The get_block scanner
+        # (radius 5) feeds board.drops instead; with nothing cached we tunnel
+        # forward and let the scanner watch the fresh walls.
+        surface_material = nxt in ("log", "stone", "cobblestone", "dirt",
+                                   "coal")
         empty = (board is not None
                  and board.failure("find_blocks", (0, 0, 0)) == "empty")
-        if not empty:
+        if surface_material and not empty:
             # Widen the net step by step: the nearest block first (16), then a
             # medium sweep (32), only then the far one (48).  Starting at 48
             # every time picked the same distant tree and the nearest hits were

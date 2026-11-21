@@ -86,7 +86,7 @@ class Engine:
                 pos = (self.board.read_latest().data.get("status") or {}).get("pos") \
                     if self.board.read_latest() else None
                 if isinstance(pos, list) and len(pos) == 3:
-                    self.world = probe.WorldModel(self.api, radius=8).start(pos)
+                    self.world = probe.WorldModel(self.api, radius=5).start(pos)
                     self.record({"type": "world_model", "why": "started",
                                  "center": pos})
             except Exception:  # noqa: BLE001
@@ -508,7 +508,7 @@ class Engine:
             self.ore_scanner = None
         # Start a fresh sweep from the new spot on the next tick.
         try:
-            self.world = probe.WorldModel(self.api, radius=8).start(pos)
+            self.world = probe.WorldModel(self.api, radius=5).start(pos)
         except Exception:  # noqa: BLE001
             self.world = None
         self.record({"type": "position_reset", "step": self.step,
@@ -544,7 +544,7 @@ class Engine:
         if self.ore_scanner is None:
             try:
                 self.ore_scanner = probe.OreScanner(
-                    self.api, pos, targets, radius=8, board=self.board,
+                    self.api, pos, targets, radius=5, board=self.board,
                     model=self.world).start()
             except Exception:  # noqa: BLE001 - scanner is an optimisation
                 self.ore_scanner = None
