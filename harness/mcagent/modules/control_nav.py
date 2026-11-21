@@ -705,9 +705,9 @@ class Controller:
                         if self._stop_requested():
                             return
         # dig straight down: clear feet+head of the target column, one step at
-        # a time, walking down as we go
-        for dy in range(0, max(1, int(round((self._pos() or [x, y, z])[1]))
-                               - y + 1)):
+        # a time, walking down as we go.  A failed dig retries the neighbours
+        # instead of aborting the whole approach.
+        for _ in range(32):
             here = self._pos()
             if here is None:
                 break
@@ -715,15 +715,27 @@ class Controller:
             if cur_y <= y:
                 break
             step_y = max(y, cur_y - 1)
-            below = [int(round(here[0])), step_y, int(round(here[2]))]
-            head = [int(round(here[0])), step_y + 1, int(round(here[2]))]
-            for c in (below, head):
-                name = _name(self.api, c)
-                if name in AIR:
-                    continue
-                out = self.dig(c, max_s=min(DIG_TIMEOUT_S, 6.0))
-                if out.get("status") != "success":
-                    return
+            hx, hz = int(round(here[0])), int(round(here[2]))
+            cleared = False
+            for dx, dz in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)):
+                cx, cz = hx + dx, hz + dz
+                feet = [cx, step_y, cz]
+                head = [cx, step_y + 1, cz]
+                ok = True
+                for c in (feet, head):
+                    name = _name(self.api, c)
+                    if name in AIR:
+                        continue
+                    out = self.dig(c, max_s=min(DIG_TIMEOUT_S, 5.0))
+                    if out.get("status") != "success":
+                        ok = False
+                        break
+                if ok and _name(self.api, feet) in AIR and \
+                        _name(self.api, head) in AIR:
+                    cleared = True
+                    break
+            if not cleared:
+                return
             self._control(forward=True, jump=True, ms=STEP_MS, wait=True)
             if self._stop_requested():
                 return
