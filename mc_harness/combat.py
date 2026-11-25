@@ -137,7 +137,8 @@ class Combat:
         return True
 
     def ranked(self, snap):
-        screened = {ident for ident, _, exposed in self.probe.archer_lanes(snap) if exposed is False}
+        screened = self.probe.isolated_mobs(snap)
+        screened.update(ident for ident, _, exposed in self.probe.archer_lanes(snap) if exposed is False)
         return nearby_threats(snap, screened=screened, pursuing=self.pursuing)
 
     def still_pursued(self, snap):

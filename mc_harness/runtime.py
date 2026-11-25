@@ -41,6 +41,7 @@ class Runtime:
         self.goal = goal
         self.advancement = advancement
         self.goal_mob = goal_mob
+        self.probe.mining_shelter_enabled = goal_mob is None
         self.from_empty = from_empty
         self.logger = logger
         self.strategy = Strategy(api, probe, allow_pickup=not from_empty, buried_routes=buried_routes,
@@ -159,8 +160,8 @@ class Runtime:
                 result = await executor.perform(action, snap, inventory, deadline)
         combat.bow_handled = shot
         held = executor.held_movement
-        if held and held[-1] is action:
-            combat.bow_moving_until = held[4]
+        if held and held.action is action:
+            combat.bow_moving_until = held.expires
         guarding = action.verify == "shield"
         after = self.observer.latest if guarding else executor.retreat_sample
         if not self.observer.usable(after) or after.scope != snap.scope:
@@ -264,6 +265,13 @@ class Runtime:
                                 await observer.refresh_hostiles(current)
                         except TimeoutError:
                             pass
+                        latest = observer.latest
+                        if (not observer.usable(latest) or latest.scope != current.scope
+                                or latest.status.get("busy") is not None):
+                            continue
+                        current = latest
+                    if observer.danger == self.last_danger or self.safety_scope != current.scope:
+                        await self.probe.refresh_mining_shelter(current)
                         latest = observer.latest
                         if (not observer.usable(latest) or latest.scope != current.scope
                                 or latest.status.get("busy") is not None):

@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from mc_harness.__main__ import options
 from mc_harness.combat import ATTACK_WINDOW_MS, Combat
-from mc_harness.execution import Executor, evade_progress, sprint_progress
+from mc_harness.execution import Executor, HeldMovement, evade_progress, sprint_progress
 from mc_harness.probe import ArrowThreat, Probe, ray_cells
 from mc_harness.safety import ARCHER_EXPOSURE, INCOMING_ARROW, crowded_mining_area, danger, unsafe_destination, urgent_hostile
 from mc_harness.strategy import Action, Strategy
@@ -105,6 +105,83 @@ class ThreatTests(unittest.TestCase):
         self.assertIsNone(urgent_hostile(snapshot(skeleton, is_day=True)))
 
 
+class MiningShelterTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.hall = {(0, y, z) for y in (64, 65) for z in range(-2, 4)}
+        self.chamber = {(x, y, z) for x in (2, 3) for y in (64, 65) for z in range(3)}
+        self.openings = self.hall | self.chamber
+        self.unknown = set()
+        self.creeper = {**mob(7, 2, "creeper"), "pos": [2.5, 64, 0.5]}
+        self.zombie = {**mob(8, 2.2), "pos": [2.5, 64, 1.5]}
+        self.snap = snapshot(self.creeper, self.zombie, pos=(0.5, 64, 0.5), on_ground=True)
+        self.probe = Probe(None)
+        self.probe.enter(self.snap)
+        self.probe.mining_shelter_enabled = True
+        self.probe.block = AsyncMock(side_effect=lambda snap, point, **_: (
+            {} if point in self.unknown else {"name": "air" if point in self.openings else "stone"}))
+
+    async def test_separate_chamber_keeps_current_route_and_ore_available(self):
+        strategy = Strategy(None, self.probe, enclosed_mining=True)
+        self.assertTrue(strategy.mining_crowded(self.snap, (-1, 64, 0)))
+        self.assertEqual(danger(self.snap, self.probe), "附近有敌对生物")
+        await self.probe.refresh_mining_shelter(self.snap)
+        self.assertIsNone(danger(self.snap, self.probe))
+        self.assertFalse(strategy.mining_crowded(self.snap, (-1, 64, 0)))
+        self.assertFalse(unsafe_destination(self.snap, (0, 64, 1), probe=self.probe))
+        self.assertTrue(unsafe_destination(self.snap, (2, 64, 1), probe=self.probe))
+        self.assertTrue(await strategy.safe_ore_face(self.snap, (-1, 64, 0)))
+        walked = replace(self.snap, status={**self.snap.status, "pos": (0.5, 64, 1.5)})
+        self.probe.block.reset_mock()
+        await self.probe.refresh_mining_shelter(walked)
+        self.probe.block.assert_not_awaited()
+        self.assertIsNone(danger(walked, self.probe))
+        # A move on the other side of the wall cannot reuse this proof.
+        moved = replace(self.snap, status={**self.snap.status, "pos": (2.5, 64, 0.5)})
+        self.assertEqual(danger(moved, self.probe), "附近有敌对生物")
+
+    async def test_side_passage_and_unknown_blocks_keep_threat_active(self):
+        self.openings.add((1, 64, 2))
+        await self.probe.refresh_mining_shelter(self.snap)
+        self.assertEqual(danger(self.snap, self.probe), "附近有敌对生物")
+        self.openings.remove((1, 64, 2))
+        self.unknown.add((1, 64, 2))
+        self.probe.invalidate()
+        await self.probe.refresh_mining_shelter(self.snap)
+        self.assertEqual(danger(self.snap, self.probe), "附近有敌对生物")
+
+    async def test_opening_a_wall_rechecks_the_resulting_space(self):
+        await self.probe.refresh_mining_shelter(self.snap)
+        shelter = self.probe.current_shelter(self.snap)
+        self.probe.block.reset_mock()
+        self.assertTrue(await self.probe.preserves_mining_shelter(self.snap, (-1, 64, 0)))
+        reads = {call.args[1] for call in self.probe.block.await_args_list}
+        self.assertTrue(reads)
+        self.assertTrue(reads.isdisjoint(shelter.walls | shelter.reached.keys()))
+        self.assertFalse(await self.probe.preserves_mining_shelter(self.snap, (1, 64, 0)))
+        self.openings.add((1, 64, 0))
+        key, _, shelter = self.probe.mining_shelter
+        self.probe.mining_shelter = key, time.monotonic() - 0.8, shelter
+        await self.probe.refresh_mining_shelter(self.snap)
+        self.assertEqual(danger(self.snap, self.probe), "附近有敌对生物")
+
+    async def test_reachable_distant_mob_does_not_hide_the_separation_proof(self):
+        self.openings.update((0, y, z) for y in (64, 65) for z in (4, 5))
+        distant = {**self.zombie, "pos": [0.5, 64, 5.5]}
+        snap = replace(self.snap, hostiles=(self.creeper, distant))
+        await self.probe.refresh_mining_shelter(snap)
+        self.assertEqual(self.probe.isolated_mobs(snap), {7})
+        self.assertIsNone(danger(snap, self.probe))
+        self.assertTrue(await self.probe.preserves_mining_shelter(snap, (-1, 64, 0)))
+
+    async def test_warden_and_recent_arrow_damage_keep_their_priority(self):
+        await self.probe.refresh_mining_shelter(self.snap)
+        warden = {**self.creeper, "id": 9, "name": "warden"}
+        self.assertEqual(danger(replace(self.snap, hostiles=(*self.snap.hostiles, warden)), self.probe),
+                         "附近有敌对生物")
+        self.assertEqual(danger(replace(self.snap, arrow_hit=(7, self.snap.pos)), self.probe),
+                         "正在遭受远程射击")
+
+
 class CombatTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.now = 0
@@ -179,13 +256,14 @@ class CombatTests(unittest.IsolatedAsyncioTestCase):
         args = {"forward": True, "sprint": True, "yaw": 0, "ms": 650, "wait": False}
         action = Action("control", args, "撤离", "sprint", emergency=True, evidence=(0, 64, -4))
         executor = Executor(self.api, self.observer, self.probe, Mock(), self.strategy, combat=self.combat)
-        executor.held_movement = ("sprint", start.scope, start.pos, action.evidence, self.now + 0.65, args, action)
+        executor.held_movement = HeldMovement(action, start.scope, start.pos, self.now + 0.65, start.danger)
         extended = replace(action, evidence=(0, 64, -6))
         self.now += 0.2
         held = {"keys": ["forward", "sprint"], "release_in_ms": 400}
         self.publish(pos=[0.5, 64, -0.1], velocity=[0, 0, -4], held_controls=held)
         self.assertTrue(executor.can_keep_moving(extended))
         self.assertFalse(executor.can_keep_moving(replace(extended, evidence=(1, 64, -6))))
+        self.assertFalse(executor.can_keep_moving(replace(extended, emergency=False)))
         self.publish(pos=[0.5, 64, -0.1], velocity=[0, 0, 0], held_controls=held)
         self.assertFalse(executor.can_keep_moving(extended))
         self.publish(pos=[0.5, 64, -0.1], velocity=[0, 0, -4], held_controls={**held, "release_in_ms": 40})
@@ -489,8 +567,8 @@ class CombatTests(unittest.IsolatedAsyncioTestCase):
                         emergency=True, evidence=(0, 64, 1))
         journal = SimpleNamespace(event=AsyncMock())
         executor = Executor(self.api, self.observer, self.probe, journal, self.strategy, combat=self.combat)
-        executor.held_movement = ("evade", self.initial.scope, self.initial.pos, action.evidence,
-                                  time.monotonic() + 1, action.args, action)
+        executor.held_movement = HeldMovement(action, self.initial.scope, self.initial.pos,
+                                              time.monotonic() + 1, self.initial.danger)
         worker = asyncio.create_task(executor.safety_loop())
         try:
             self.api.session += 1
@@ -498,6 +576,51 @@ class CombatTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0)
             self.api.stop.assert_awaited_once()
             self.assertIsNone(executor.held_movement)
+        finally:
+            worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker
+
+    async def test_ordinary_held_controls_stop_on_damage_and_retry_unconfirmed_release(self):
+        start = self.publish(pos=[0.5, 64, 0.5])
+        args = {"forward": True, "sprint": True, "yaw": 0, "ms": 1000, "wait": False}
+        action = Action("control", args, "走向矿道", "sprint", evidence=(0, 64, -3))
+        self.api.stop.side_effect = ({"released": False}, {"released": True})
+        executor = Executor(self.api, self.observer, self.probe, SimpleNamespace(event=AsyncMock()), self.strategy)
+        held = HeldMovement(action, start.scope, start.pos, time.monotonic() + 1, start.danger)
+        executor.held_movement = held
+        self.observer.danger += 1
+        self.publish(pos=[0.5, 64, 0.3], health=17)
+        worker = asyncio.create_task(executor.safety_loop())
+        try:
+            await asyncio.sleep(0)
+            self.api.stop.assert_awaited_once()
+            self.assertIs(executor.held_movement, held)
+            self.assertFalse(executor.can_keep_moving(action))
+            executor._next_stop = 0
+            self.publish(pos=[0.5, 64, 0.2], health=17)
+            await asyncio.sleep(0)
+            self.assertEqual(self.api.stop.await_count, 2)
+            self.assertIsNone(executor.held_movement)
+        finally:
+            worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker
+
+    async def test_emergency_control_replaces_ordinary_press_without_stopping_new_action(self):
+        start = self.publish(pos=[0.5, 64, 0.5])
+        args = {"forward": True, "yaw": 0, "ms": 1000, "wait": False}
+        approach = Action("control", args, "走向矿道", "evade", evidence=(0, 64, -3))
+        retreat = replace(approach, emergency=True, evidence=(0, 64, 3))
+        executor = Executor(self.api, self.observer, self.probe, SimpleNamespace(event=AsyncMock()), self.strategy)
+        executor.held_movement = HeldMovement(approach, start.scope, start.pos, time.monotonic() + 1, start.danger)
+        self.observer.danger += 1
+        self.publish(pos=[0.5, 64, 0.3], health=17)
+        executor.active = retreat, start.scope, self.observer.danger
+        worker = asyncio.create_task(executor.safety_loop())
+        try:
+            await asyncio.sleep(0)
+            self.api.stop.assert_not_awaited()
         finally:
             worker.cancel()
             with suppress(asyncio.CancelledError):

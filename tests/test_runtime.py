@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 import httpx
 
-from mc_harness.__main__ import main, options, run_recorded_test
+from mc_harness.__main__ import main, options
 from mc_harness.api import GameClient, GameError
 from mc_harness.demo import DemoWorld, run_demo
 from mc_harness.execution import Executor
@@ -1489,6 +1489,25 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(await executor.verify(action, before, receipt, snap), expected)
         self.assertFalse(await executor.verify(action, {**before, "server": "other"}, receipt, snap))
 
+    async def test_pending_dig_is_discarded_after_switching_servers(self):
+        api = SimpleNamespace(session=2)
+        observer = Observer(api)
+        observer.publish({"server": "new", "dimension": "overworld", "ready": True, "busy": "move_to",
+                          "alive": True, "pos": [0.5, 64, 0.5]})
+        executor = Executor(api, observer, Probe(api), None, None)
+        snap = observer.latest
+        action = Action("dig", {}, "采铁", "break_ore", "raw_iron", block="iron_ore", evidence=(1, 64, 0))
+        executor.pending[1] = {"action": action.serialize(), "before": {
+            "server": "old", "dimension": snap.scope[2], "death": snap.scope[3],
+        }}
+        with (patch.object(executor, "finish") as finish,
+              patch.object(executor, "verify", return_value=True) as verify,
+              patch.object(executor, "interrupt", return_value=True) as interrupt):
+            await executor.reconcile(snap)
+        finish.assert_awaited_once_with(1, action, "世界变化后重新规划")
+        verify.assert_not_awaited()
+        interrupt.assert_not_awaited()
+
     async def test_move_failure_invalidates_stale_terrain_and_defers_by_cause(self):
         cases = (
             ("path_not_found", {}, False, 30),
@@ -2030,6 +2049,18 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(placement["pos"], [1, 64, 1])
         self.assertEqual(world.bag["raw_iron"], 1)
 
+    def test_empty_mining_uses_the_run_entry_and_preserves_legacy_defaults(self):
+        run = options(["run"])
+        recorded = options(["run", "--from-empty"])
+        legacy = options(["mine-iron"])
+        self.assertEqual((run.from_empty, run.mode, run.duration), (False, "rules", 8 * 3600))
+        self.assertEqual((recorded.from_empty, recorded.practice, recorded.goal_item, recorded.duration),
+                         (True, True, "raw_iron", 1200))
+        self.assertEqual((legacy.from_empty, legacy.goal_item, legacy.mode, legacy.duration),
+                         (True, "raw_iron", "hybrid", 1200))
+        with patch("sys.stderr", new=io.StringIO()), self.assertRaises(SystemExit):
+            options(["run", "--from-empty", "--goal-item", "diamond"])
+
     async def test_mining_test_records_and_displays_actions_in_real_time(self):
         world = DemoWorld()
         captured = io.StringIO()
@@ -2051,14 +2082,12 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             state_dir = Path(directory)
-            args = SimpleNamespace(command="mine-iron", state_dir=state_dir, run_id=None, mode="rules",
-                                   duration=22, lan_port=51234, lan_host="127.0.0.1", lan_bot_name="HarnessBot",
-                                   lan_auth="offline", env_file=None, goal_item="raw_iron", goal_advancement=None,
-                                   conditional=(), boundary=(), start_at=None, practice=True)
+            args = options(["--state-dir", directory, "--lan-port", "51234", "--lan-auth", "offline",
+                            "run", "--from-empty", "--duration", "22"])
             with (patch("mc_harness.__main__.game_connection", connect),
                   patch("mc_harness.__main__.Observer", side_effect=lambda api: Observer(api, interval=0.025)),
                   redirect_stdout(captured)):
-                self.assertEqual(await run_recorded_test(args), "目标完成")
+                self.assertEqual(await main(args), 0)
             trace = next((state_dir / "test-logs").glob("*.jsonl"))
             rows = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
             self.assertEqual(rows[0]["类型"], "测试开始")

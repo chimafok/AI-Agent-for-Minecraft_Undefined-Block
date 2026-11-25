@@ -45,7 +45,7 @@ def options(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run", help="连接获授权的 Minecraft API")
     run.add_argument("--mode", choices=["rules", "hybrid"], default="rules", help="规划模式")
-    run.add_argument("--duration", type=int, default=8 * 3600, help="场次时长，单位为秒")
+    run.add_argument("--duration", type=int, help="场次时长，单位为秒。默认 8 小时，空背包验收默认 20 分钟")
     run.add_argument("--start-at", help="裁判公布的起点，ISO 8601 格式，包含时区")
     run.add_argument("--boundary", action="append", type=boundary, default=[], help="维度,中心X,中心Z,半径")
     run.add_argument("--conditional", action="append", default=[], help="本场适用的条件计分进度 ID")
@@ -54,18 +54,26 @@ def options(argv=None):
     goals.add_argument("--goal-item", help="按背包实物确认的调试目标")
     goals.add_argument("--goal-advancement", choices=ROUTES, help="已实现路线的调试进度")
     goals.add_argument("--goal-mob", choices=MOB_DROPS, help="接战并核对一只指定种类的怪物")
+    goals.add_argument("--from-empty", action="store_true", help="从空背包自主开采第一块粗铁并记录测试日志")
     sub.add_parser("demo", help="在离线模拟世界完成铁镐")
-    mining = sub.add_parser("mine-iron", help="在测试服从空背包自行采集第一块粗铁")
+    mining = sub.add_parser("mine-iron", help="兼容旧脚本的空背包挖铁入口")
     mining.add_argument("--duration", type=int, default=1200, help="测试时限，单位为秒")
     mining.add_argument("--mode", choices=["rules", "hybrid"], default="hybrid", help="规划模式，默认启用模型")
-    mining.set_defaults(practice=True, goal_item="raw_iron", goal_advancement=None,
+    mining.set_defaults(from_empty=True, practice=True, goal_item="raw_iron", goal_advancement=None, goal_mob=None,
                         start_at=None, boundary=(), conditional=())
     check = sub.add_parser("check-connection", help="确认 Bot 能进世界，只读取状态")
     check.add_argument("--timeout", type=int, default=120, help="等待 Bot 就绪的秒数")
     sub.add_parser("report", help="读取场次报告")
     export = sub.add_parser("export", help="导出 JSONL 日志")
     export.add_argument("output", type=Path, help="输出文件路径")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.command == "run":
+        if args.from_empty:
+            args.goal_item = "raw_iron"
+            args.practice = True
+        if args.duration is None:
+            args.duration = 1200 if args.from_empty else 8 * 3600
+    return args
 
 
 @asynccontextmanager
@@ -112,8 +120,8 @@ async def check_connection(args):
 
 
 async def run_live(args, journal):
-    goal_mob = getattr(args, "goal_mob", None)
-    from_empty = args.command == "mine-iron"
+    goal_mob = args.goal_mob
+    from_empty = args.from_empty
     lan = args.lan_port is not None
     practice = args.practice or lan
     hybrid = args.mode == "hybrid" and goal_mob is None
@@ -160,7 +168,7 @@ async def run_live(args, journal):
             result = await Runtime(api, Observer(api), Probe(api, bounds, cube_batch=16 if lan else 4), journal, advisor=advisor,
                                    goal=args.goal_item, advancement=args.goal_advancement, goal_mob=goal_mob,
                                    conditional=args.conditional, from_empty=from_empty, buried_routes=lan,
-                                   continuous_approach=args.command == "run",
+                                   continuous_approach=not from_empty,
                                    logger=None if journal.live_log is not None else print).run(start, finish)
             print(f"{result}（场次 {journal.run_id}）" if journal.live_log is not None else result)
             return result
@@ -197,24 +205,25 @@ async def main(args):
             await check_connection(args)
         return 0
 
-    if args.command == "mine-iron":
-        with lease(args.state_dir / "session.lock"):
-            result = await run_recorded_test(args)
-        return 0 if result == "目标完成" else 1
-
-    journal = Journal(args.state_dir / "runtime.sqlite3", args.run_id or "competition",
-                      live_log=print_live_event if args.command == "run" else None)
-    await journal.initialize()
-    if args.command == "run":
-        with lease(args.state_dir / "session.lock"):
-            await run_live(args, journal)
-    elif args.command == "demo":
+    if args.command == "demo":
         from .demo import run_demo
         outcome = await run_demo()
         print(json.dumps(outcome, ensure_ascii=False, indent=2))
-        if outcome["结果"] != "目标完成":
-            return 1
-    elif args.command == "report":
+        return 0 if outcome["结果"] == "目标完成" else 1
+
+    if args.command in {"run", "mine-iron"}:
+        with lease(args.state_dir / "session.lock"):
+            if args.from_empty:
+                result = await run_recorded_test(args)
+                return 0 if result == "目标完成" else 1
+            journal = Journal(args.state_dir / "runtime.sqlite3", args.run_id or "competition", live_log=print_live_event)
+            await journal.initialize()
+            await run_live(args, journal)
+        return 0
+
+    journal = Journal(args.state_dir / "runtime.sqlite3", args.run_id or "competition")
+    await journal.initialize()
+    if args.command == "report":
         print(json.dumps(await journal.report(), ensure_ascii=False, indent=2))
     else:
         with args.output.open("x", encoding="utf-8") as file:

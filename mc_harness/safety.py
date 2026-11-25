@@ -79,13 +79,13 @@ def nearby_archers(snap):
     return tuple(sorted(archers, key=lambda archer: (archer[0] != attacker, math.dist(snap.pos, archer[1]))))
 
 
-def crowded_mining_area(snap, point, *, ignore=None):
+def crowded_mining_area(snap, point, *, ignore=None, screened=()):
     seen = set()
     for mob in getattr(snap, "hostiles", ()):
         name = mob.get("name")
         coord = position(mob.get("pos"))
         ident = mob.get("id")
-        if name in NEUTRAL or name == "ender_dragon" or not coord or ident is None or ident == ignore:
+        if name in NEUTRAL or name == "ender_dragon" or not coord or ident is None or ident == ignore or ident in screened:
             continue
         distance = math.dist(point, coord)
         if name in URGENT_DISTANCE and distance <= URGENT_DISTANCE[name]:
@@ -97,16 +97,19 @@ def crowded_mining_area(snap, point, *, ignore=None):
     return False
 
 
-def unsafe_destination(snap, point, *, ignore=None):
+def unsafe_destination(snap, point, *, ignore=None, probe=None):
     target = stand_position(point)
-    return crowded_mining_area(snap, target, ignore=ignore) or approaching_hostile(snap, target, ignore=ignore)
+    screened = probe.isolated_mobs(snap, point) if probe is not None else ()
+    return (crowded_mining_area(snap, target, ignore=ignore, screened=screened)
+            or approaching_hostile(snap, target, ignore=ignore, screened=screened))
 
 
-def approaching_hostile(snap, target, *, ignore_archers=False, ignore=None):
+def approaching_hostile(snap, target, *, ignore_archers=False, ignore=None, screened=()):
     if not snap.pos:
         return True
     for mob in snap.hostiles:
-        if ignore is not None and mob.get("id") == ignore:
+        ident = mob.get("id")
+        if ident in screened or (ignore is not None and ident == ignore):
             continue
         name = mob.get("name")
         coord = position(mob.get("pos"))
@@ -128,7 +131,7 @@ def danger(snap, probe, *, ignore=None, protected_burn=False):
         return "接近活动边界"
     if snap.arrows and probe.incoming_arrow(snap):
         return INCOMING_ARROW
-    lanes = [lane for lane in probe.archer_lanes(snap) if ignore is None or lane[0] != ignore]
+    lanes = [lane for lane in probe.archer_lanes(snap) if lane[0] != ignore]
     screened = {ident for ident, _, exposed in lanes if exposed is False}
     if ignore is not None:
         screened.add(ignore)
@@ -136,6 +139,7 @@ def danger(snap, probe, *, ignore=None, protected_burn=False):
         return RANGED_DANGER
     if snap.scope[2] == "overworld" and any(exposed is True for _, _, exposed in lanes):
         return ARCHER_EXPOSURE
+    screened.update(probe.isolated_mobs(snap))
     if urgent_hostile(snap, screened=screened):
         return "附近有敌对生物"
     return None

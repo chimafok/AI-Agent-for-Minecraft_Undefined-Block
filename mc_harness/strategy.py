@@ -485,7 +485,8 @@ class Strategy:
                           "尝试上浮", "control", emergency=True)
         if reason in HOSTILE_REASONS:
             ranked = (combat.ranked(snap) if combat else nearby_threats(
-                snap, screened={ident for ident, _, exposed in self.probe.archer_lanes(snap) if exposed is False}))
+                snap, screened=self.probe.isolated_mobs(snap) |
+                {ident for ident, _, exposed in self.probe.archer_lanes(snap) if exposed is False}))
             blocked = combat.blocked_edges if combat else ()
             close_creeper = next((mob for _, dist, _, mob in ranked if mob.get("name") == "creeper"
                                   and -dist <= 3.3 and (pos := position(mob.get("pos")))
@@ -604,11 +605,9 @@ class Strategy:
             return Action("control", args, summary, "evade", emergency=True, evidence=point)
         return None
 
-    def urgent_escape(self, snap, ranked=None, *, blocked=(), keep_margin=False):
+    def urgent_escape(self, snap, ranked, *, blocked=(), keep_margin=False):
         if not self.uses_control_for_escape(snap):
             return None
-        if ranked is None:
-            ranked = nearby_threats(snap)
         if not any((-distance <= 3.5 and snap.status.get("health", 20) <= 6)
                    or (-distance <= 3.3 and mob.get("name") == "creeper")
                    for _, distance, _, mob in ranked):
@@ -635,7 +634,7 @@ class Strategy:
                     continue
                 if args := self.probe.burst_args(snap, point):
                     target = stand_position(point)
-                    away = not approaching_hostile(snap, target)
+                    away = not approaching_hostile(snap, target, screened=self.probe.isolated_mobs(snap, point))
                     known = self.probe.escape_floor_hint(snap, point) is True
                     screened = self.probe.archer_lanes(snap, target, shooters=shooters) if known else ()
                     covered = bool(screened) and all(exposed is False for _, _, exposed in screened)
@@ -714,7 +713,8 @@ class Strategy:
             detour = bool(blocked) and len(path) == 1 and gain >= -0.15
             if covered or detour or (gain >= 0.15 and all(escape_gain(stand_position(step)) >= 0.15 for step in path)):
                 fresh = not any(self.probe.deferred("avoid_return", step) for step in path)
-                away = not any(approaching_hostile(snap, stand_position(step), ignore_archers=covered) for step in path)
+                away = not any(approaching_hostile(snap, stand_position(step), ignore_archers=covered,
+                                                   screened=self.probe.isolated_mobs(snap, step)) for step in path)
                 if detour and not away:
                     continue
                 if covered and (not away or math.dist(target, archer) < min(3.0, math.dist(snap.pos, archer))):
@@ -933,7 +933,7 @@ class Strategy:
                     origin = stand_position(stand)
                     eye = origin[0], origin[1] + 1.62, origin[2]
                     if (math.dist(origin, snap.pos) > 3.5 or not self.probe.waypoint_available(snap, stand)
-                            or math.dist(eye, center) > 4 or unsafe_destination(snap, stand)):
+                            or math.dist(eye, center) > 4 or unsafe_destination(snap, stand, probe=self.probe)):
                         continue
                     if await self.safe_ore_face(snap, point, origin=origin):
                         return move(stand, "回到已走过的工作方块回收站位")
@@ -974,7 +974,7 @@ class Strategy:
                             ((x + dx, y + dy, z + dz) for dx, dz in CARDINAL for dy in (0, -1, 1)))
             for landing in sorted(destinations, key=lambda p: (min(lower_bound(p, goal) for goal in stands), p)):
                 if (max(abs(landing[0] - home[0]), abs(landing[2] - home[2])) > radius
-                        or abs(landing[1] - home[1]) > 8 or unsafe_destination(snap, landing)
+                        or abs(landing[1] - home[1]) > 8 or unsafe_destination(snap, landing, probe=self.probe)
                         or not self.probe.inside(snap, landing, 1)
                         or (origin == home and (landing in avoid or not self.probe.waypoint_available(snap, landing)
                                                 or (pickup and self.probe.deferred("log_pickup_stand", landing))))):
@@ -1080,7 +1080,8 @@ class Strategy:
         height = y if surface_level is None else surface_level
         candidates = [(x + dx, height + dy, z + dz) for dy in (0, -1, 1) for dx, dz in PLACEMENT_OFFSETS]
         candidates.sort(key=lambda stand: math.dist(snap.pos, stand_position(stand)))
-        safe_candidates = (stand for stand in candidates if stand not in avoid and not unsafe_destination(snap, stand))
+        safe_candidates = (stand for stand in candidates
+                           if stand not in avoid and not unsafe_destination(snap, stand, probe=self.probe))
         while stand := await self.probe.dry_destination(snap, safe_candidates):
             if not clear_face or await self.probe.clear_mining_face(snap, point, origin=stand_position(stand)):
                 return stand
@@ -1093,7 +1094,7 @@ class Strategy:
         if route[1] != y or not steps or (dx and dz):
             return move(route, label)
         direction_x, direction_z = dx // steps, dz // steps
-        if any(unsafe_destination(snap, (x + step * direction_x, y, z + step * direction_z))
+        if any(unsafe_destination(snap, (x + step * direction_x, y, z + step * direction_z), probe=self.probe)
                for step in range(1, steps + 1)):
             return move(route, label)
         furthest = steps
@@ -1101,7 +1102,7 @@ class Strategy:
         for step in range(steps + 1, 8):
             point = (x + step * direction_x, y, z + step * direction_z)
             closer = math.dist(point, target)
-            if (closer >= distance or point in avoid or unsafe_destination(snap, point)
+            if (closer >= distance or point in avoid or unsafe_destination(snap, point, probe=self.probe)
                     or not (await self.probe.floor_check(snap, point)).safe):
                 break
             furthest, distance = step, closer
@@ -1183,7 +1184,7 @@ class Strategy:
         elif seek_coal:
             hits.sort(key=lambda hit: hit[0] not in types)
         if self.enclosed_mining and (mineral or item == "@stone"):
-            hits = [(name, point) for name, point in hits if not crowded_mining_area(snap, point)]
+            hits = [(name, point) for name, point in hits if not self.mining_crowded(snap, point)]
         distant = []
         for name, point in hits:
             if self.probe.deferred("dig", point) or self.probe.deferred("approach", point):
@@ -1295,7 +1296,7 @@ class Strategy:
             faces.extend((x + dx, y, z + dz) for dx, dz in CARDINAL)
             for point in sorted(faces, key=lambda face: eye_distance(snap, face)):
                 if (point == (home[0], home[1] - 1, home[2]) or eye_distance(snap, point) > 4.1
-                        or unsafe_destination(snap, point)):
+                        or unsafe_destination(snap, point, probe=self.probe)):
                     continue
                 block = (await self.probe.block(snap, point)).get("name")
                 if block in STAIR_EARTH and await self.probe.clear_mining_face(snap, point):
@@ -1312,7 +1313,7 @@ class Strategy:
         stands.sort(key=lambda stand: math.dist(snap.pos, stand_position(stand)))
         eligible = [stand for stand in stands
                     if stand not in avoid and self.probe.waypoint_available(snap, stand)
-                    and not unsafe_destination(snap, stand)]
+                    and not unsafe_destination(snap, stand, probe=self.probe)]
         safe_faces = await asyncio.gather(*(self.safe_ore_face(snap, point, origin=stand_position(stand))
                                             for stand in eligible))
         goals = [stand for stand, safe in zip(eligible, safe_faces) if safe]
@@ -1323,12 +1324,15 @@ class Strategy:
         action = await self.direct_ore_approach(snap, point, avoid=avoid)
         return tuple(action.evidence) if action else None
 
+    def mining_crowded(self, snap, point):
+        return crowded_mining_area(snap, point, screened=self.probe.isolated_mobs(snap, point, work=True))
+
     async def safe_ore_face(self, snap, point, *, exposed=True, renewed=False, origin=None):
         x, y, z = point
         home = cell(snap.pos if origin is None else origin)
         if (point == (home[0], home[1] - 1, home[2]) or not snap.status.get("on_ground")
                 or snap.status.get("in_water") or snap.status.get("submerged")
-                or (self.enclosed_mining and crowded_mining_area(snap, point))
+                or (self.enclosed_mining and self.mining_crowded(snap, point))
                 or not self.probe.inside(snap, point, 1)
                 or not (await self.probe.floor_check(snap, home, renewed=renewed)).safe):
             return False
@@ -1631,7 +1635,7 @@ class Strategy:
         for dx, dz in directions:
             support = (home[0] + dx, home[1] - 1, home[2] + dz)
             here = (support[0], home[1], support[2])
-            if self.enclosed_mining and (here in recent or crowded_mining_area(snap, here)
+            if self.enclosed_mining and (here in recent or self.mining_crowded(snap, here)
                                          or not await self.probe.enclosed_mining_step(snap, here)):
                 continue
             floor = await self.probe.block(snap, support)
@@ -1687,7 +1691,7 @@ class Strategy:
         home, stand = step.origin, step.landing
         x, y, z = stand
         dx, dz = x - home[0], z - home[2]
-        if (abs(dx) + abs(dz) != 1 or abs(y - home[1]) > 1 or unsafe_destination(snap, stand)
+        if (abs(dx) + abs(dz) != 1 or abs(y - home[1]) > 1 or unsafe_destination(snap, stand, probe=self.probe)
                 or not snap.status.get("on_ground") or snap.status.get("in_water") or snap.status.get("submerged")):
             return None
         edits = dict(state.edits) if state else {}
@@ -1959,7 +1963,7 @@ class Strategy:
             for landing in sorted(possible, key=lambda p: (p not in linked,
                                                             min(math.dist(p, goal) for goal in targets), p)):
                 if (max(abs(landing[0] - home[0]), abs(landing[2] - home[2])) > HORIZONTAL_RANGE
-                        or abs(landing[1] - home[1]) > 8 or unsafe_destination(snap, landing)
+                        or abs(landing[1] - home[1]) > 8 or unsafe_destination(snap, landing, probe=self.probe)
                         or not self.probe.inside(snap, landing, 1)):
                     continue
                 cost = WALK_COST if landing[1] == y else STEP_COST
@@ -2100,7 +2104,7 @@ class Strategy:
             if (not self.probe.inside(snap, point, 1) or not self.probe.waypoint_available(snap, point)
                     or self.probe.deferred("blocked_mining_pocket", point)):
                 continue
-            if self.enclosed_mining and crowded_mining_area(snap, point):
+            if self.enclosed_mining and self.mining_crowded(snap, point):
                 continue
             site = await self.probe.floor_check(snap, point)
             below_support = await self.probe.block(snap, (point[0], point[1] - 2, point[2]))
@@ -2109,7 +2113,7 @@ class Strategy:
             entry = (point[0], y + 1, point[2])
             ceiling = (await self.probe.block(snap, entry)).get("name")
             if (site.safe and ceiling in PASSABLE and (not self.enclosed_mining
-                    or (toward and not unsafe_destination(snap, point))
+                    or (toward and not unsafe_destination(snap, point, probe=self.probe))
                     or await self.probe.covered_mining_stand(snap, point)
                     or await self.probe.surface_mining_step(snap, point))):
                 stairs.append((1, point, point, None))
@@ -2160,7 +2164,7 @@ class Strategy:
                 if (not self.probe.inside(snap, point, 1) or not self.probe.waypoint_available(snap, point)
                         or self.probe.deferred("mining_detour", point)):
                     continue
-                if self.enclosed_mining and crowded_mining_area(snap, point):
+                if self.enclosed_mining and self.mining_crowded(snap, point):
                     continue
                 site = await self.probe.floor_check(snap, point)
                 support, feet, head = site.cells
@@ -2190,7 +2194,7 @@ class Strategy:
             previous = [point for point in reversed(self.probe.walked)
                         if abs(point[1] - y) <= 1 and 0 < math.dist((x, y, z), point) <= 4
                         and not self.probe.deferred("blocked_mining_pocket", point)
-                        and not unsafe_destination(snap, point)]
+                        and not unsafe_destination(snap, point, probe=self.probe)]
             if stand := await self.probe.dry_destination(snap, previous, returning=True):
                 return move(stand, "沿走过的路退出不明洞穴边缘")
             ground, overhead = await asyncio.gather(

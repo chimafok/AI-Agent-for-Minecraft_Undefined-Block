@@ -1,6 +1,6 @@
 # Minecraft 竞赛 Harness 优化设计
 
-本文记录体系设计与验收计划。已实现的行为、复测命令与实测结果见 [开发与测试指南](DEVELOPMENT.md)。
+本文记录体系设计与验收计划。已实现的行为、复测命令与实测结果见 [开发与测试指南](development.md)。
 
 **用一个 Bot 在 Minecraft Java Edition 1.21.11 自主跑完整场，优先活下来，再把可取得的计分进度做完。** 新版采用 `ds/new-model` 的共享快照、十三项模块职责、唯一仲裁器和三类动作互斥。程序根据赛服观察决定大部分工作，Qwen 在规则遇到分岔或卡关时帮忙选一个下一步。
 
@@ -13,7 +13,7 @@
 | 模型 | AIA 的 `qwen3.6-35b-a3b` 非思考模式。目标 **1 秒**，决策最多等 **3 秒**，全程同时最多 **1 个在途请求**，总 Token 无限额。 |
 | 工程 | Python 单程序，四条通道在内部协作。一人维护。参考分支的架构、策略和测试经验，在 `codex/harness-from-scratch` 独立实现。 |
 
-架构依据固定在 `ds/new-model` 提交 `bcd0c95`，并对照模块及真机错误清单。另核对最新提交 `8bc4da8` 的扫描成本修订。上一版仍可作为四条通道和恢复设计的对照。[分支架构文档](https://github.com/chimafok/AI-Agent-for-Minecraft_Undefined-Block/blob/bcd0c95b598446dc00e3a9d24d9c8ebc4c4feba2/docs/MODULE_ARCHITECTURE.md) · [最新扫描修订](https://github.com/chimafok/AI-Agent-for-Minecraft_Undefined-Block/commit/8bc4da8e6801ce58951f296ab243e60921034dc3) · [真机错误清单](https://github.com/chimafok/AI-Agent-for-Minecraft_Undefined-Block/blob/bcd0c95b598446dc00e3a9d24d9c8ebc4c4feba2/docs/ERRORS_2026-11-19.md) · [草案 v2](https://github.com/Zyzzyva0381/mc-agent-api/blob/1ba4c9efd9401c79a76d9a8e15920d2fb4b31780/docs/RULES.md) · [上一版设计](HARNESS_DESIGN.md)
+架构依据固定在 `ds/new-model` 提交 `bcd0c95`，并对照模块及真机错误清单。另核对最新提交 `8bc4da8` 的扫描成本修订。上一版仍可作为四条通道和恢复设计的对照。[分支架构文档](https://github.com/chimafok/AI-Agent-for-Minecraft_Undefined-Block/blob/bcd0c95b598446dc00e3a9d24d9c8ebc4c4feba2/docs/MODULE_ARCHITECTURE.md) · [最新扫描修订](https://github.com/chimafok/AI-Agent-for-Minecraft_Undefined-Block/commit/8bc4da8e6801ce58951f296ab243e60921034dc3) · [真机错误清单](https://github.com/chimafok/AI-Agent-for-Minecraft_Undefined-Block/blob/bcd0c95b598446dc00e3a9d24d9c8ebc4c4feba2/docs/ERRORS_2026-11-19.md) · [草案 v2](https://github.com/Zyzzyva0381/mc-agent-api/blob/1ba4c9efd9401c79a76d9a8e15920d2fb4b31780/docs/RULES.md) · [上一版设计](archive/initial-design.md)
 
 ## 1 整体架构与四条通道
 
