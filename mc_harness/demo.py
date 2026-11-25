@@ -133,6 +133,8 @@ class DemoWorld:
                 self.complete("upgrade_tools")
             if item == "iron_pickaxe":
                 self.complete("iron_tools")
+            if item in {"diamond_boots", "diamond_chestplate"}:
+                self.complete("shiny_gear")
             if self.lose_craft_reply and item == "crafting_table":
                 self.lose_craft_reply = False
                 raise httpx.ReadTimeout("模拟回执丢失", request=request)

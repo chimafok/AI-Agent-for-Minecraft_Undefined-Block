@@ -3,13 +3,50 @@ import json
 import os
 import sqlite3
 import time
+from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
+from .world import cell
+
 
 def encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def format_decision(data):
+    target = data["目标"]
+    if achievement := data.get("成就名称"):
+        goal = f"当前成就 {achievement} ({target})"
+    else:
+        goal = f"当前目标 {data.get('目标名称', target)}"
+    decision = f"[{data['来源']}] {goal} · 决策 {data['说明']} ({data['动作']})"
+    if route := data.get("路线"):
+        decision += f" · 下一站 {tuple(route['landing'])} · 目标站位 {tuple(route['goal'])} · {route['reason']}"
+    return decision
+
+
+def print_live_event(at, kind, data):
+    if kind == "动作准备":
+        return
+    if kind == "动作执行":
+        action = data["动作"]
+        detail = f"#{data['编号']} {action['summary']} ({action['name']}) {encode(action['args'])}"
+    elif kind == "动作结果":
+        detail = f"#{data['编号']} {data['状态']}"
+        if data.get("原因"):
+            detail += f" · {data['原因']}"
+        if data.get("耗时") is not None:
+            detail += f" · {data['耗时']:.2f} 秒"
+    elif kind == "选定任务":
+        detail = format_decision(data)
+    elif kind == "矿物扫描":
+        detail = encode({key: value for key, value in data.items() if key != "接口"})
+    else:
+        detail = encode(data) if data else ""
+    clock = datetime.fromtimestamp(at).strftime("%H:%M:%S")
+    print(f"[{clock}] [{kind}] {detail}".rstrip(), flush=True)
 
 
 class LiveTestLog:
@@ -20,23 +57,7 @@ class LiveTestLog:
     def __call__(self, at, kind, data):
         self.stream.write(encode({"时间": at, "场次": self.run_id, "类型": kind, "数据": data}) + "\n")
         self.stream.flush()
-        if kind == "动作准备":
-            return
-        if kind == "动作执行":
-            action = data["动作"]
-            detail = f"#{data['编号']} {action['summary']} ({action['name']}) {encode(action['args'])}"
-        elif kind == "动作结果":
-            detail = f"#{data['编号']} {data['状态']}"
-            if data.get("原因"):
-                detail += f" · {data['原因']}"
-            if data.get("耗时") is not None:
-                detail += f" · {data['耗时']:.2f} 秒"
-        elif kind == "选定任务":
-            detail = f"[{data['来源']}] {data['说明']}"
-        else:
-            detail = encode(data) if data else ""
-        clock = datetime.fromtimestamp(at).strftime("%H:%M:%S")
-        print(f"[{clock}] [{kind}] {detail}".rstrip(), flush=True)
+        print_live_event(at, kind, data)
 
 
 @contextmanager
@@ -126,10 +147,6 @@ class Journal:
             (self.run_id, time.time(), kind, encode(data))))
         self.trace(kind, **data)
 
-    async def has_event(self, kind):
-        return await self._run(lambda db: db.execute(
-            "SELECT 1 FROM events WHERE run=? AND kind=? LIMIT 1", (self.run_id, kind)).fetchone() is not None)
-
     def trace(self, kind, **data):
         if self.live_log is not None:
             self.live_log(time.time(), kind, data)
@@ -178,6 +195,25 @@ class Journal:
             return [json.loads(row["action"]) for row in rows][::-1]
         return await self._run(work)
 
+    async def confirmed_mining_actions(self, passage_summary):
+        def work(db):
+            rows = db.execute("""
+                SELECT action,result FROM actions WHERE run=? AND json_extract(result, '$.状态')='已确认'
+                AND (
+                    json_extract(action, '$.action.summary')=?
+                    OR json_extract(action, '$.action.verify') IN ('mining_passage', 'break_ore')
+                    OR json_extract(action, '$.action.summary')='清理误填的已通矿道'
+                ) ORDER BY id
+            """, (self.run_id, passage_summary))
+            records = []
+            for row in rows:
+                entry = json.loads(row["action"])
+                if vein := json.loads(row["result"]).get("矿脉"):
+                    entry["vein"] = vein
+                records.append(entry)
+            return records
+        return await self._run(work)
+
     async def reserve_model(self, slot, expires_at):
         return await self._run(lambda db: db.execute("""
             INSERT INTO model_requests(slot, run, expires_at) VALUES (?, ?, ?)
@@ -190,9 +226,24 @@ class Journal:
             "DELETE FROM model_requests WHERE slot=? AND expires_at=?", (slot, expires_at)))
 
     async def score(self, rows):
-        await self._run(lambda db: db.executemany(
-            "INSERT OR IGNORE INTO scores VALUES (?,?,?,?)",
-            [(self.run_id, name, stamp, points) for name, stamp, points in rows]))
+        observed_at = time.time()
+
+        def work(db):
+            added = []
+            for name, stamp, points in rows:
+                recorded = db.execute("INSERT OR IGNORE INTO scores VALUES (?,?,?,?)",
+                                      (self.run_id, name, stamp, points))
+                if recorded.rowcount:
+                    data = {"进度": name, "点数": points}
+                    db.execute("INSERT INTO events(run,at,kind,data) VALUES (?,?,?,?)",
+                               (self.run_id, observed_at, "成就完成", encode(data)))
+                    added.append(data)
+            return added
+
+        added = await self._run(work)
+        for data in added:
+            self.trace("成就完成", **data)
+        return added
 
     async def report(self):
         def work(db):
@@ -203,9 +254,28 @@ class Journal:
                                      (self.run_id,)))
             elapsed = max(0, min(time.time(), run["finish"]) - run["start"]) if run else 0
             total = sum(score["points"] for score in scores)
+            visits = Counter()
+            actions = Counter()
+            travel = 0.0
+            for row in db.execute("""
+                SELECT action,result FROM actions WHERE run=? AND json_extract(result, '$.状态')='已确认'
+            """, (self.run_id,)):
+                entry = json.loads(row["action"])
+                action = entry["action"]
+                name = action["name"]
+                actions[name] += 1
+                if name == "move_to":
+                    travel += json.loads(row["result"]).get("耗时") or 0
+                    origin = entry.get("before", {}).get("pos")
+                    if origin and action.get("evidence"):
+                        key = tuple(sorted((cell(origin), tuple(action["evidence"]))))
+                        visits[key] += 1
+            navigation = {"到站次数": actions["move_to"], "移动耗时秒": round(travel, 2),
+                          "挖掘次数": actions["dig"], "放置次数": actions["place"],
+                          "重复移动段": sum(n - 1 for n in visits.values())}
             return {"场次": self.run_id, "运行秒数": round(elapsed, 1), "草案原始分": total,
                     "每小时原始分": round(total * 3600 / elapsed, 2) if elapsed > 0 else 0,
-                    "进度": scores, "事件统计": events}
+                    "进度": scores, "事件统计": events, "移动与施工": navigation}
         return await self._run(work)
 
     async def export(self):

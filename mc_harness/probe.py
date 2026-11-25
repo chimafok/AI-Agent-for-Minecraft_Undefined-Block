@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from itertools import chain, islice, product
 
 from .api import GameError
+from .minerals import MINE_ORES
 from .safety import nearby_archers
 from .world import cell, position, stand_position
 
@@ -17,9 +18,9 @@ HAZARDS = {"lava", "fire", "soul_fire", "powder_snow", "magma_block", "campfire"
 FLOORS = {"stone", "cobblestone", "cobbled_deepslate", "deepslate", "grass_block", "dirt",
           "coarse_dirt", "rooted_dirt", "podzol", "sand", "red_sand", "gravel", "andesite",
           "diorite", "granite", "tuff", "calcite", "obsidian", "netherrack", "bedrock",
-          "terracotta", "snow_block", "end_stone", "dripstone_block", "clay", "sandstone"}
-FLOORS.update({prefix + ore for prefix in ("", "deepslate_")
-               for ore in ("iron_ore", "copper_ore", "coal_ore", "diamond_ore")})
+          "terracotta", "snow_block", "end_stone", "dripstone_block", "clay", "sandstone",
+          "blackstone", "basalt", "smooth_basalt"}
+FLOORS.update(MINE_ORES)
 PASSABLE = AIR | {"short_grass", "tall_grass", "short_dry_grass", "tall_dry_grass", "fern", "large_fern",
                   "leaf_litter", "wildflowers", "bush", "firefly_bush", "pink_petals", "torch", "wall_torch"}
 TORCHES = {"torch", "wall_torch"}
@@ -28,6 +29,7 @@ WATER = {"water", "seagrass", "tall_seagrass", "kelp", "kelp_plant", "bubble_col
 SHOT_CLEAR_BLOCKS = PASSABLE | WATER
 STONE = {"stone", "cobblestone", "deepslate", "cobbled_deepslate", "blackstone"}
 SCAN_REACH = 12
+TYPED_SCAN_MAX_RADIUS = 128
 STONE_REACH = 5
 SCAN_OFFSETS = sorted(product(range(-SCAN_REACH, SCAN_REACH + 1), repeat=3),
                       key=lambda offset: sum(axis * axis for axis in offset))
@@ -259,7 +261,7 @@ class Probe:
                     self.torches.pop(point, None)
                 if self.cube_batch and isinstance(name, str):
                     self.cube_seen[point] = now
-                    if name.endswith("_ore"):
+                    if name in MINE_ORES or name.endswith("_ore"):
                         self.cube_ores[point] = name
                     else:
                         self.cube_ores.pop(point, None)
@@ -335,15 +337,24 @@ class Probe:
                 and self.inside(snap, point, 1)]
         return sorted(hits, key=lambda hit: math.dist(hit[1], snap.pos))
 
-    async def ore_candidates(self, snap, types):
+    async def ore_candidates(self, snap, types, *, scout_types=()):
         try:
             exposed = await self.visible(snap, types)
         except GameError:
             exposed = []
         names = {point: name for name, point in self.mineral_hits(snap, types)}
+        if scout_types and not any(name in scout_types and not self.deferred("mining_target", point)
+                                   for name, point in exposed):
+            exposed = [*exposed, *await self.scout(snap, scout_types)]
         names.update((point, name) for name, point in exposed)
         hits = [(name, point) for point, name in names.items()]
-        return sorted(hits, key=lambda hit: (math.dist(hit[1], snap.pos), hit[1]))
+        return sorted(hits, key=lambda hit: (math.dist(hit[1], snap.pos), hit[1])), {point for _, point in exposed}
+
+    async def scout(self, snap, types):
+        try:
+            return await self.visible(snap, types, radius=TYPED_SCAN_MAX_RADIUS, extra={"limit": 16})
+        except GameError:
+            return []
 
     async def clear_mining_face(self, snap, target, *, origin=None):
         x, y, z = snap.pos if origin is None else origin
@@ -371,7 +382,7 @@ class Probe:
         return max(0, self.failed.get((name, target), 0) - time.monotonic())
 
     async def visible(self, snap, types, *, extra=None, radius=None):
-        if snap.scope != self.scope:
+        if not types or snap.scope != self.scope or self.api.session != snap.scope[0]:
             return []
         origin = cell(snap.pos)
         args = {"types": sorted(types), "radius": 23 if radius is None else radius, "limit": 48, **(extra or {})}
@@ -385,8 +396,13 @@ class Probe:
         result = await self.api.observe("find_blocks", args)
         if snap.scope != self.scope or self.api.session != snap.scope[0] or revision != self.block_revision:
             return []
+        blocks = result.get("blocks")
+        if not isinstance(blocks, list):
+            return []
         hits = []
-        for block in result.get("blocks", ()):
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
             pos = position(block.get("pos"))
             if pos is not None and block.get("name") in types:
                 point = cell(pos)
@@ -394,7 +410,7 @@ class Probe:
                 if offset <= reach and self.inside(snap, point, 1):
                     name = block["name"]
                     hits.append((name, point))
-                    if (self.cube_batch and offset <= SCAN_REACH and name.endswith("_ore")
+                    if (self.cube_batch and offset <= SCAN_REACH and (name in MINE_ORES or name.endswith("_ore"))
                             and point not in self.cube_seen):
                         # 搜索已确认的暴露矿会加入观察索引，采掘前仍核对安全条件。
                         self.cube_seen[point] = now
@@ -408,8 +424,9 @@ class Probe:
         origin = cell(snap.pos)
         now = time.monotonic()
         hits = {hit for (center, _), (stamp, entries) in self.visible_cache.items()
-                if center == origin and now - stamp < 1.5 for hit in entries if hit[0] == name}
-        if self.cube_batch and (name.endswith("_ore") or name in STONE):
+                if center == origin and now - stamp < 1.5 for hit in entries if hit[0] == name
+                and max(abs(a - b) for a, b in zip(hit[1], origin)) <= SCAN_REACH}
+        if self.cube_batch and (name in MINE_ORES or name.endswith("_ore") or name in STONE):
             hits.update(self.mineral_hits(snap, {name}))
         return sorted(hits, key=lambda hit: math.dist(hit[1], snap.pos))
 
@@ -533,8 +550,7 @@ class Probe:
                 "ms": 165 if steps == 1 else steps * 120, "wait": False}
 
     def waypoint_available(self, snap, point, *, retreat=False):
-        # API 在距离不超过 range + 0.5 时会直接返回。
-        return (math.dist(snap.pos, stand_position(point)) > WAYPOINT_RANGE + 0.5
+        return (cell(snap.pos) != point
                 and (retreat or not (self.deferred("move_to", point) or self.deferred("avoid_return", point)
                                      or (self.stalled_at(snap) and point in self.stalled_waypoints))))
 
@@ -565,7 +581,13 @@ class Probe:
         roof = await self.block(snap, (x, max(y, cell(snap.pos)[1]) + 2, z))
         return solid_ground(roof.get("name")) and not wet_block(roof)
 
-    async def enclosed_mining_step(self, snap, point):
+    async def placement_anchor(self, snap, point, *, renewed=False):
+        x, y, z = point
+        neighbors = [(x + dx, y, z + dz) for dx, dz in CARDINAL] + [(x, y - 1, z), (x, y + 1, z)]
+        blocks = await asyncio.gather(*(self.block(snap, node, renewed=renewed) for node in neighbors))
+        return any(solid_ground(block.get("name")) and not wet_block(block) for block in blocks)
+
+    async def enclosed_mining_step(self, snap, point, *, renewed=False):
         home = cell(snap.pos)
         x, y, z = point
         dx, dz = x - home[0], z - home[2]
@@ -575,8 +597,8 @@ class Probe:
         walls = [(x + sx, height, z + sz)
                  for sx, sz in ((dx, dz), (dz, -dx), (-dz, dx))
                  for height in range(y, top + 1)]
-        shell = await asyncio.gather(*(self.block(snap, block) for block in
-                                       [*walls, (x, top + 1, z), (x, y - 1, z)]))
+        walls.extend(((x, top + 1, z), (x, y - 1, z)))
+        shell = await asyncio.gather(*(self.block(snap, block, renewed=renewed) for block in walls))
         return all(solid_ground(block.get("name")) and not wet_block(block) for block in shell)
 
     async def surface_mining_step(self, snap, point):

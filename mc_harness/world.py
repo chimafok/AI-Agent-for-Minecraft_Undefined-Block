@@ -120,6 +120,7 @@ class Observer:
                         return {}
                     if self.usable(snap) and snap.at >= observed_after:
                         return snap.status
+                    self.wake_status.set()
                     await self._published.wait()
         except TimeoutError:
             return {}

@@ -6,8 +6,9 @@ from pathlib import Path
 
 from .api import GameError
 from .execution import Executor
+from .journal import format_decision
 from .safety import HOSTILE_REASONS, RANGED_REASONS, danger
-from .strategy import DIAMOND_GOALS, RECIPES, Strategy, action_key, stock
+from .strategy import DIAMOND_GOALS, LABELS, RECIPES, ROUTES, Strategy, action_key, stock
 from .world import cell, count_items
 
 SCORE_TABLE = json.loads(Path(__file__).with_name("score_v2.json").read_text(encoding="utf-8"))
@@ -29,7 +30,7 @@ def timestamp(value):
 
 class Runtime:
     def __init__(self, api, observer, probe, journal, *, advisor=None, goal=None, advancement=None,
-                 conditional=(), logger=print, from_empty=False, require_empty=False,
+                 conditional=(), logger=print, from_empty=False,
                  buried_routes=False, continuous_approach=False):
         self.api = api
         self.observer = observer
@@ -39,7 +40,6 @@ class Runtime:
         self.goal = goal
         self.advancement = advancement
         self.from_empty = from_empty
-        self.require_empty = require_empty
         self.logger = logger
         self.strategy = Strategy(api, probe, allow_pickup=not from_empty, buried_routes=buried_routes,
                                  enclosed_mining=True, continuous_approach=continuous_approach)
@@ -55,6 +55,19 @@ class Runtime:
         self.resume_after = 0
         self.wait_reason = None
         self.wait_logged_at = 0
+
+    async def report_decision(self, objective, action, source):
+        data = {"目标": objective, "来源": source, "动作": action.name, "说明": action.summary}
+        if action.route:
+            data["路线"] = action.route
+        if route := ROUTES.get(objective):
+            item = route[0]
+            data["成就名称"] = LABELS.get(item, item)
+        else:
+            data["目标名称"] = LABELS.get(objective, objective)
+        await self.journal.event("选定任务", **data)
+        if self.logger is not None:
+            self.logger(format_decision(data))
 
     async def report_wait(self, reason, snap=None, **details):
         now = time.monotonic()
@@ -82,7 +95,14 @@ class Runtime:
             stamp = timestamp(adv.get("completed_at"))
             if stamp is not None and start <= stamp <= finish and name in self.points:
                 rows.append((name, stamp, self.points[name]))
-        await self.journal.score(rows)
+        if rows:
+            awarded = await self.journal.score(rows)
+            if self.logger is not None:
+                for entry in awarded:
+                    name = entry["进度"]
+                    route = ROUTES.get(name)
+                    label = LABELS.get(route[0], name) if route else name
+                    self.logger(f"成就完成 {label}（{name}，{entry['点数']} 分）")
 
     async def run(self, start, finish):
         observer = self.observer
@@ -101,8 +121,7 @@ class Runtime:
         if self.probe.cube_batch:
             tasks.append(asyncio.create_task(self.probe.scan_cube(observer)))
         outcome = "时间到"
-        checked_inventory = not self.from_empty and (
-            not self.require_empty or await self.journal.has_event("空背包开局"))
+        checked_inventory = not self.from_empty
         noticed_diamonds = set()
         boots_diamonds_needed = RECIPES["diamond_boots"][1]["diamond"] if self.goal == "diamond_boots" else 0
         last_diamond_count = None
@@ -159,16 +178,12 @@ class Runtime:
                     if not checked_inventory:
                         if (bag or inventory.get("held") or inventory.get("offhand")
                                 or any((inventory.get("armor") or {}).values())):
-                            if self.require_empty:
-                                await self.report_wait("等待清空背包和装备后开始", current)
-                                await asyncio.sleep(0.5)
-                                continue
                             outcome = "起始背包非空，请清空背包和装备后再测试"
                             break
                         checked_inventory = True
                         await self.journal.event("空背包开局")
                         await executor.reconcile(current)
-                    if self.goal and (quantity := stock(bag, self.goal)) > 0:
+                    if self.goal and not self.strategy.vein_frontier and (quantity := stock(bag, self.goal)) > 0:
                         if self.from_empty and not executor.confirmed_iron:
                             outcome = "粗铁来源未确认"
                         else:
@@ -200,6 +215,7 @@ class Runtime:
                                                      血量=current.status.get("health"),
                                                      敌情=[{"名称": entity.get("name"), "坐标": entity.get("pos")}
                                                            for entity in current.hostiles[:5]])
+                            await self.report_decision(f"生存（{emergency}）", action, "规则")
                             if await executor.perform(action, current, inventory, deadline) != "success":
                                 await asyncio.sleep(0.15)
                         else:
@@ -240,7 +256,7 @@ class Runtime:
                         if new:
                             noticed_diamonds.update((current.scope, point) for _, point in new)
                             await self.journal.event("发现钻石矿", 数量=len(new), 最近坐标=new[0][1])
-                    if self.advancement and self.advancement in self.completed:
+                    if self.advancement and self.advancement in self.completed and not self.strategy.vein_frontier:
                         outcome = "目标完成"
                         break
                     remaining = deadline - time.monotonic()
@@ -272,14 +288,16 @@ class Runtime:
                         await asyncio.sleep(0.07)
                         continue
                     source = "规则" if choice is None else "模型"
-                    await self.journal.event("选定任务", 目标=selected.objective, 来源=source,
-                                             动作=selected.action.name, 说明=selected.action.summary)
-                    if self.logger is not None:
-                        self.logger(f"[{source}] {selected.objective} · {selected.action.summary}")
+                    await self.report_decision(selected.objective, selected.action, source)
                     result = await executor.perform(selected.action, current, inventory, deadline,
                                                     expected_danger=serial)
                     if result == "success":
                         self.wait_reason = None
+                        item = selected.action.item
+                        if (item and selected.action.verify in {"gain", "dig", "move"}
+                                and any(aid not in self.completed and (item == target or stock({item: 1}, target))
+                                        for aid, (target, _, _) in ROUTES.items())):
+                            self.last_progress = 0
                     if (selected.objective == "探路" and result == "success"):
                         self.probe.defer("explore", selected.action.evidence, 120)
                     if result != "success":
@@ -327,7 +345,13 @@ class Runtime:
             return False
         self.next_reconnect = now + 30
         if not self.api.token or self.observer.error in TOKEN_ERRORS:
-            await self.api.login()
+            try:
+                await self.api.login()
+            except GameError as error:
+                retry_after = error.details.get("retry_after_s")
+                if error.code == "rate_limited" and type(retry_after) is int and retry_after > 0:
+                    self.next_reconnect = max(self.next_reconnect, time.monotonic() + retry_after)
+                raise
         else:
             await self.api.connect()
         return False

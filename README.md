@@ -22,7 +22,7 @@ uv run --no-sync python -m unittest discover -s tests -v
 
 ```powershell
 git clone https://github.com/Zyzzyva0381/mc-agent-api.git ..\mc-agent-api
-npm.cmd --prefix ..\mc-agent-api ci
+npm.cmd --prefix ..\mc-agent-api install
 $apiDir = (Resolve-Path ..\mc-agent-api).Path
 $lanPort = 51234
 $lanArgs = @('--mc-api-dir', $apiDir, '--lan-port', $lanPort)
@@ -37,12 +37,12 @@ uv run --no-sync python -m mc_harness @lanArgs check-connection
 uv run --no-sync python -m mc_harness @lanArgs --env-file .\harness\.env mine-iron
 ```
 
-普通定向练习可以使用现有背包。以下命令把钻石入包作为目标，时限为 30 分钟。每次独立测试请使用新的 `--run-id`。
+以下命令从当前背包开始自主推进成就，时限为 30 分钟。每次独立测试请使用新的 `--run-id`。
 
 ```powershell
-uv run --no-sync python -m mc_harness @lanArgs --env-file .\harness\.env --run-id lan-diamond-01 run --mode hybrid --duration 1800 --goal-item diamond
-uv run --no-sync python -m mc_harness --run-id lan-diamond-01 report
-uv run --no-sync python -m mc_harness --run-id lan-diamond-01 export .\lan-diamond-01.jsonl
+uv run --no-sync python -m mc_harness @lanArgs --env-file .\harness\.env --run-id lan-advancements-01 run --mode hybrid --duration 1800
+uv run --no-sync python -m mc_harness --run-id lan-advancements-01 report
+uv run --no-sync python -m mc_harness --run-id lan-advancements-01 export .\lan-advancements-01.jsonl
 ```
 
 ## 连接官方测试服与正式服
@@ -54,26 +54,15 @@ uv run --no-sync python -m mc_harness --env-file .\harness\.env check-connection
 uv run --no-sync python -m mc_harness --env-file .\harness\.env mine-iron
 ```
 
-在官方测试服从空背包持续测试挖钻石时，使用下面的命令。Bot 会等背包和装备清空后开始，同一场次续跑时沿用这次验证。测试没有总时限，确认至少一颗钻石入包后正常结束。每次实测请保持终端可见，以便查看实时动作。独立 JSONL 日志保存在 `.harness/test-logs/`。需要手动结束时按 `Ctrl+C`。
+用 `run` 进行连续成就测试时，Bot 会根据背包、已完成进度和剩余时间选择目标，直到场次时限或手动停止。
 
-```powershell
-uv run --no-sync python -m mc_harness --env-file .\harness\.env --run-id official-diamond-01 mine-diamond --from-empty
-```
-
-从角色当前状态测试制作钻石靴时，在可见的 PowerShell 窗口运行以下命令。Bot 自行采集材料、制作工具，并用 4 颗钻石合成钻石靴。默认启用混合模式，持续运行到钻石靴入包或按 `Ctrl+C` 停止。终端实时打印行动，并在开始时显示本次启动的 JSONL 日志路径。
-
-```powershell
-$env:PYTHONIOENCODING = 'utf-8'
-uv run --no-sync python -u -m mc_harness --env-file .\harness\.env --run-id official-boots-01 mine-diamond-boots
-```
-
-开场背包已有钻石靴时，目标会直接完成。同一角色、同一世界续跑时，沿用 `--run-id` 和 `--state-dir`。新一轮独立测试换一个 `--run-id`。`mine-diamond-boots` 省略 `--run-id` 时，每次启动自动建立新场次。带上对应的场次编号和状态目录可运行 `report` 或 `export`。探路记录的保存和恢复范围见[探路与续跑](DEVELOPMENT.md#探路与续跑)。
-
-在获授权的私人测试服上运行其他物品目标时，使用 `run --practice --duration 1800 --goal-item iron_pickaxe`。正式计分使用裁判公布的起始时间和活动边界。`$matchStart` 采用带时区的 ISO 8601 时间。`$overworldBoundary` 格式为 `维度,中心X,中心Z,半径`。其他维度边界和适用的条件计分项分别追加 `--boundary` 和 `--conditional 进度ID`。[计分草案 v2](https://github.com/Zyzzyva0381/mc-agent-api/blob/1ba4c9efd9401c79a76d9a8e15920d2fb4b31780/docs/RULES.md)
+正式计分使用裁判公布的起始时间和活动边界。`$matchStart` 采用带时区的 ISO 8601 时间。`$overworldBoundary` 格式为 `维度,中心X,中心Z,半径`。其他维度边界和适用的条件计分项分别追加 `--boundary` 和 `--conditional 进度ID`。[计分草案 v2](https://github.com/Zyzzyva0381/mc-agent-api/blob/1ba4c9efd9401c79a76d9a8e15920d2fb4b31780/docs/RULES.md)
 
 ```powershell
 uv run --no-sync python -m mc_harness --env-file .\harness\.env --run-id round-1 run --start-at $matchStart --boundary $overworldBoundary
 uv run --no-sync python -m mc_harness --run-id round-1 report
 ```
 
-正式计分默认使用规则模式及时限 8 小时。加 `--mode hybrid` 启用模型。用相同的场次编号和状态目录继续时，沿用原时间窗。`report` 和 `export` 也使用同一组参数。SQLite、认证缓存和本地测试日志默认保存在 `.harness/`。
+每次启动 Bot 的 run 或 mine-iron 命令，当前目标、决策、实际动作、结果和等待原因都会自动显示在同一个终端。
+
+正式计分默认使用规则模式及时限 8 小时。调试单项物品或成就时，可用通用命令的 `--goal-item` 或 `--goal-advancement`。加 `--mode hybrid` 启用模型。用相同的场次编号和状态目录继续时，沿用原时间窗。`report` 和 `export` 也使用同一组参数。SQLite、认证缓存和本地测试日志默认保存在 `.harness/`。
