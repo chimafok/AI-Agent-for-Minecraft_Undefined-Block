@@ -47,12 +47,13 @@ def evade_progress(start, point, status):
 
 
 class Executor:
-    def __init__(self, api, observer, probe, journal, strategy):
+    def __init__(self, api, observer, probe, journal, strategy, *, combat=None):
         self.api = api
         self.observer = observer
         self.probe = probe
         self.journal = journal
         self.strategy = strategy
+        self.combat = combat
         self.active = None
         self._interrupted = False
         self._stop_lock = asyncio.Lock()
@@ -61,6 +62,8 @@ class Executor:
         self.recovery_started = {}
         self.confirmed_iron = False
         self.held_movement = None
+        self.shield_scope = None
+        self.retreat_sample = None
 
     async def load(self):
         self.pending = dict(await self.journal.pending_actions())
@@ -113,6 +116,7 @@ class Executor:
         async with self._stop_lock:
             self._interrupted = True
             self.held_movement = None
+            result = {}
             try:
                 result = await self.api.stop()
                 released = result.get("released") is True or (
@@ -120,7 +124,10 @@ class Executor:
             except GameError:
                 released = False
             self._next_stop = time.monotonic() + 0.5
-            await self.journal.event("中断", 已释放=released)
+            if released:
+                self.observer.wake_status.set()
+            await self.journal.event("中断", 已释放=released, 等待毫秒=result.get("wait_ms"),
+                                     动作=result.get("action"))
             return released
 
     async def safety_loop(self):
@@ -129,11 +136,16 @@ class Executor:
             self.observer.changed.clear()
             snap, active = self.observer.latest, self.active
             if self.held_movement and snap:
-                kind, scope, origin, limit, expires, _ = self.held_movement
+                kind, scope, origin, limit, expires, _, held_action = self.held_movement
                 progress = sprint_progress if kind == "sprint" else evade_progress
+                if (snap.scope != scope or not self.observer.usable(snap)
+                        or (self.intentional(held_action)
+                            and not self.combat.can_continue(snap, held_action, in_flight=True))):
+                    await self.interrupt()
+                    continue
                 if time.monotonic() >= expires:
                     self.held_movement = None
-                elif snap.scope != scope or progress(origin, limit, snap.status) is None:
+                elif progress(origin, limit, snap.status) is None:
                     await self.interrupt()
                     continue
             if not active or not snap:
@@ -143,9 +155,7 @@ class Executor:
                 await self.interrupt()
             elif action.route and self.left_planned_movement(action, snap):
                 await self.interrupt()
-            elif not action.emergency and (self.observer.danger != serial or danger(snap, self.probe)
-                                           or (action.verify in HELD_MOVEMENT | {"move"} and action.evidence
-                                               and unsafe_destination(snap, action.evidence))):
+            elif self.threatened(action, snap, serial, in_flight=True):
                 await self.interrupt()
 
     def left_planned_movement(self, action, snap):
@@ -171,16 +181,55 @@ class Executor:
         if self.strategy.mining_passage and self.strategy.mining_passage.origin == origin:
             self.strategy.mining_passage = None
         await self.journal.event("重新规划", 目标=route["target"], 起点=origin, 下一站=landing, 原因=reason)
+    def intentional(self, action):
+        return self.combat is not None and not action.emergency and action.target_entity is not None
+
+    def threatened(self, action, snap, serial, *, in_flight=False):
+        if action.emergency:
+            return False
+        if self.intentional(action):
+            return not self.combat.can_continue(snap, action, in_flight=in_flight)
+        return (self.observer.danger != serial or danger(snap, self.probe)
+                or ((action.name == "move_to" or action.verify in HELD_MOVEMENT | {"move"}) and action.evidence
+                    and unsafe_destination(snap, action.evidence)))
 
     def can_keep_moving(self, action):
         if action.verify not in HELD_MOVEMENT or not self.held_movement:
             return False
-        kind, _, _, _, expires, args = self.held_movement
-        if kind != action.verify or expires - time.monotonic() < 0.28:
+        kind, scope, origin, limit, expires, args, held_action = self.held_movement
+        remaining = expires - time.monotonic()
+        if kind != action.verify or remaining < 0.08:
             return False
         turn = abs(math.remainder(args["yaw"] - action.args["yaw"], math.tau))
-        return (turn <= 0.12 and args.get("jump") == action.args.get("jump")
-                and args.get("sprint") == action.args.get("sprint"))
+        if turn > 0.12 or args.get("jump") != action.args.get("jump") or args.get("sprint") != action.args.get("sprint"):
+            return False
+        if action.emergency or self.intentional(action):
+            snap = self.observer.latest
+            if (not self.observer.usable(snap) or snap.scope != scope or action.emergency != held_action.emergency
+                    or held_action.target_entity != action.target_entity):
+                return False
+            # Ignore snapshots sampled before the current press was sent.
+            if snap.at < expires - args["ms"] / 1000:
+                return limit == action.evidence and remaining >= 0.28
+            held = snap.status.get("held_controls")
+            if held is None:
+                return "held_controls" not in snap.status and limit == action.evidence and remaining >= 0.28
+            remaining = min(remaining, held.get("release_in_ms", 0) / 1000 - (self.observer.clock() - snap.at))
+            if remaining < 0.08 or "forward" not in held.get("keys", ()):
+                return False
+            home = cell(origin)
+            end = action.evidence
+            axis = 0 if home[0] != limit[0] else 2
+            direction = (limit[axis] > home[axis]) - (limit[axis] < home[axis])
+            if limit != end and (not action.emergency or kind != "sprint" or args.get("jump")
+                                 or home[1] != limit[1] or end[1] != limit[1]
+                                 or end[2 - axis] != limit[2 - axis]
+                                 or (end[axis] - limit[axis]) * direction < 0):
+                return False
+            velocity = position(snap.status.get("velocity"))
+            return (velocity is None and limit == end
+                    or velocity is not None and velocity[axis] * direction > 0.5)
+        return remaining >= 0.28
 
     def can_send(self, action, snap, serial):
         latest = self.observer.latest
@@ -191,10 +240,41 @@ class Executor:
                 and latest.status.get("busy") is None and not self._stop_lock.locked()
                 and cell(latest.pos) == cell(snap.pos)
                 and (not stationary or wood_dig_in_reach(latest.pos, action.evidence))
-                and (action.emergency or (self.observer.danger == serial and not danger(latest, self.probe)
-                                         and not ((action.name == "move_to" or action.verify in HELD_MOVEMENT | {"move"})
-                                                  and action.evidence
-                                                  and unsafe_destination(latest, action.evidence)))))
+                and not self.threatened(action, latest, serial))
+
+    async def lower_shield(self):
+        if self.shield_scope is None:
+            return
+        if self.shield_scope[0] == self.api.session:
+            try:
+                await asyncio.wait_for(self.api.act("posture", {}), 1.5)
+            except TimeoutError as error:
+                raise GameError("shield_release_timeout", unknown=True) from error
+        self.shield_scope = None
+
+    async def raise_shield(self, action, snap):
+        aim = action.args.get("aim") or {"entity_id": action.target_entity}
+        await self.api.act("look", aim)
+        if self._interrupted or not self.observer.usable(self.observer.latest) or self.observer.latest.scope != snap.scope:
+            return {}
+        self.shield_scope = snap.scope
+        started = self.observer.clock()
+        try:
+            response = await self.api.act("posture", {"shield": True})
+            if response.get("blocking") is not True:
+                return {}
+            while not self._interrupted and self.observer.clock() - started < action.args["ms"] / 1000:
+                latest = self.observer.latest
+                if not self.observer.usable(latest) or latest.scope != snap.scope:
+                    break
+                if (self.combat and self.combat.goal == "blaze" and action.target_entity == self.combat.target
+                        and self.combat.interrupted_by(latest, waiting_for_damage=True)):
+                    break
+                await asyncio.sleep(0.05)
+            held = min(action.args["ms"], round((self.observer.clock() - started) * 1000))
+            return {"blocked_ms": held}
+        finally:
+            await self.lower_shield()
 
     async def precheck(self, action, snap):
         point = tuple(action.evidence)
@@ -203,7 +283,8 @@ class Executor:
         if (point and not action.emergency
                 and (action.name == "move_to" or action.verify in HELD_MOVEMENT | {"move"})
                 and snap.scope[2] == "overworld"
-                and any(exposed is True for _, _, exposed in self.probe.archer_lanes(snap, stand_position(point)))):
+                and any(exposed is True and (not self.intentional(action) or ident != action.target_entity)
+                        for ident, _, exposed in self.probe.archer_lanes(snap, stand_position(point)))):
             return False
         passage = getattr(self.strategy, "mining_passage", None)
         home = cell(snap.pos)
@@ -283,8 +364,10 @@ class Executor:
         return True
 
     async def perform(self, action, snap, inventory, deadline, *, expected_danger=None):
+        self.retreat_sample = None
+        retreat_hold = action.emergency and action.verify in HELD_MOVEMENT
         serial = self.observer.danger if expected_danger is None else expected_danger
-        independent_defense = action.emergency and action.name in {"move_to", "control"}
+        independent_defense = action.emergency
         if (self.active or (self.pending and not independent_defense)
                 or not self.can_send(action, snap, serial)):
             return "skipped"
@@ -296,7 +379,7 @@ class Executor:
             "server": snap.scope[1], "dimension": snap.scope[2], "death": snap.scope[3],
         }
         if not await self.precheck(action, snap):
-            if action.verify == "sprint":
+            if action.verify == "sprint" and not retreat_hold:
                 self.probe.defer("sprint", (), 1)
             if action.route:
                 await self.reject_route(action, "动作前复核发现站位或方块变化", 5)
@@ -320,8 +403,10 @@ class Executor:
         try:
             self.journal.trace("动作执行", 编号=ident, 动作=entry["action"])
             try:
-                response = await asyncio.wait_for(
-                    self.api.act(action.name, action.args), min(20, max(0.01, deadline - time.monotonic())))
+                if self.shield_scope is not None:
+                    await self.lower_shield()
+                request = self.raise_shield(action, snap) if action.verify == "shield" else self.api.act(action.name, action.args)
+                response = await asyncio.wait_for(request, min(20, max(0.01, deadline - time.monotonic())))
             except TimeoutError:
                 error = GameError("action_timeout", unknown=True)
             except GameError as exc:
@@ -335,10 +420,22 @@ class Executor:
                     self.journal.trace("移动回执", 编号=ident, **diagnostics)
             if action.verify == "break_log" and response and "dig_ms" in response:
                 self.journal.trace("采木回执", 编号=ident, 工具=response.get("tool"), 挖掘毫秒=response["dig_ms"])
-            if action.name == "attack" and response is not None:
+            if action.name == "attack" and action.verify != "target_attack" and response is not None:
                 await self.journal.event("攻击回执", 编号=ident, 实体=action.target_entity,
                                          挥击次数=response.get("hits", 0), 已击杀=response.get("killed") is True,
                                          停止原因=response.get("stop_reason"), 挥击记录=response.get("hit_log", []))
+            if action.verify == "target_attack" and self.combat is not None and response:
+                self.combat.attack_receipt(action, snap, response)
+                await self.journal.event("指定攻击回执", 编号=ident, 目标=action.target_entity,
+                                         挥击=response.get("hit_log"), 击杀=response.get("killed"),
+                                         停止原因=response.get("stop_reason"))
+            if action.verify == "ghast_deflect" and self.combat is not None and response is not None:
+                matched = self.combat.reflection_receipt(action, snap, response)
+                await self.journal.event("恶魂火球挥击回执", 编号=ident, 恶魂=action.target_entity,
+                                         火球=action.projectile, 匹配=matched, 挥击=response.get("hits", []))
+                response = {**response, "matched_projectile": matched}
+            if action.verify == "shield" and response:
+                await self.journal.event("举盾回执", 编号=ident, 目标=action.target_entity, 持续毫秒=response["blocked_ms"])
             if action.verify == "defensive_hit":
                 interval = (response or {}).get("hit_interval_ms", action.args.get("hit_interval_ms", 625))
                 delay = interval if "hit_interval_ms" in action.args else max(interval, URGENT_HIT_INTERVAL_MS)
@@ -353,9 +450,14 @@ class Executor:
             if action.verify in HELD_MOVEMENT and response and not self._interrupted:
                 if not self.held_movement:
                     self.observer.wake_status.set()
-                expires = time.monotonic() + action.args["ms"] / 1000
-                self.held_movement = action.verify, snap.scope, before["pos"], action.evidence, expires, action.args
-            self.observer.invalidate_inventory()
+                release_ms = response.get("release_in_ms", action.args["ms"])
+                expires = time.monotonic() + min(release_ms, action.args["ms"]) / 1000
+                self.held_movement = action.verify, snap.scope, before["pos"], action.evidence, expires, action.args, action
+                if retreat_hold:
+                    # Sample during the press so verification doesn't create an idle gap.
+                    observed_after += min(0.25, max(0.08, action.args["ms"] * 0.00055))
+            if not retreat_hold:
+                self.observer.invalidate_inventory()
             if action.name in {"dig", "place"}:
                 self.probe.invalidate(tuple(action.evidence))
             if action.name == "window/act" and action.evidence:
@@ -365,6 +467,15 @@ class Executor:
                     self.strategy.furnaces[point] = time.monotonic(), view
                 else:
                     self.strategy.furnaces.pop(point, None)
+            if action.verify == "target_attack" and (
+                    (error and error.code == "interrupted" and not error.unknown)
+                    or (response is not None and (response.get("interrupted_by") or self._interrupted))):
+                await self.finish(ident, action, "已中断")
+                return "interrupted"
+            if error and (error.unknown or error.code in {"interrupted", "dead", "not_connected",
+                                                         "inventory_full"} or error.details.get("done")):
+                await self.journal.event("待核对动作", id=ident, 原因=error.code)
+                return "pending"
             if error:
                 retry_after = None
                 target_unavailable = False
@@ -384,7 +495,7 @@ class Executor:
             if response.get("interrupted_by") or self._interrupted:
                 self.journal.trace("待核对动作", 编号=ident, 原因="动作中断")
                 return "pending"
-            attempts = 1 if action.verify in {"combat", "defensive_hit"} else 2
+            attempts = 1 if retreat_hold or action.verify in {"combat", "defensive_hit", "ghast_deflect"} else 2
             for attempt in range(attempts):
                 if time.monotonic() >= deadline:
                     return "pending"
@@ -473,6 +584,15 @@ class Executor:
                 return block.get("name") == action.item if block else None
             if kind == "combat":
                 return receipt.get("killed") is True
+            if kind == "target_attack":
+                return bool(receipt.get("hits")) or receipt.get("killed") is True
+            if kind == "ghast_deflect":
+                return receipt.get("matched_projectile") is True
+            if kind == "ghast_aim":
+                if target := self.combat.targets(snap).get(action.target_entity):
+                    self.combat.ghast_aim = snap.pos, target
+                    return True
+                return False
             if kind == "defensive_hit":
                 return any((swing.get("entity") or {}).get("id") == action.target_entity
                            for swing in receipt.get("hits", ()))
@@ -484,6 +604,10 @@ class Executor:
                 status = await self.observer.status_after(snap.scope, observed_after)
                 if not status:
                     return None
+                if action.emergency and kind in HELD_MOVEMENT | {"move"}:
+                    latest = self.observer.latest
+                    if latest and latest.scope == snap.scope and latest.status is status:
+                        self.retreat_sample = latest
                 if kind in HELD_MOVEMENT:
                     progress = sprint_progress if kind == "sprint" else evade_progress
                     advance = progress(before["pos"], action.evidence, status)
@@ -533,8 +657,9 @@ class Executor:
             self.confirmed_iron = True
         self.pending.pop(ident, None)
         self.recovery_started.pop(ident, None)
-        if status != "已确认":
-            if action.verify == "sprint":
+        if (status != "已确认" and action.verify not in {"target_attack", "ghast_deflect"}
+                and not (action.emergency and action.verify in HELD_MOVEMENT and status == "未确认效果")):
+            if action.verify == "sprint" and not action.emergency:
                 self.probe.defer("sprint", (), 1)
             if action.verify != "defensive_hit":
                 cooldown = (1 if action.emergency else 30) if retry_after is None else retry_after

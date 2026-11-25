@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from .api import GameClient, GameError
+from .combat import MOB_DROPS
 from .config import game_credentials, load_settings
 from .journal import Journal, LiveTestLog, lease, print_live_event
 from .lan import lan_bot_name, lan_bridge
@@ -52,6 +53,7 @@ def options(argv=None):
     goals = run.add_mutually_exclusive_group()
     goals.add_argument("--goal-item", help="按背包实物确认的调试目标")
     goals.add_argument("--goal-advancement", choices=ROUTES, help="已实现路线的调试进度")
+    goals.add_argument("--goal-mob", choices=MOB_DROPS, help="接战并核对一只指定种类的怪物")
     sub.add_parser("demo", help="在离线模拟世界完成铁镐")
     mining = sub.add_parser("mine-iron", help="在测试服从空背包自行采集第一块粗铁")
     mining.add_argument("--duration", type=int, default=1200, help="测试时限，单位为秒")
@@ -110,10 +112,12 @@ async def check_connection(args):
 
 
 async def run_live(args, journal):
+    goal_mob = getattr(args, "goal_mob", None)
     from_empty = args.command == "mine-iron"
     lan = args.lan_port is not None
     practice = args.practice or lan
-    settings = load_settings(args.env_file, hybrid=args.mode == "hybrid", lan=lan)
+    hybrid = args.mode == "hybrid" and goal_mob is None
+    settings = load_settings(args.env_file, hybrid=hybrid, lan=lan)
     if args.duration <= 0:
         raise ValueError("场次时长须大于零")
     bounds = dict(args.boundary)
@@ -127,7 +131,7 @@ async def run_live(args, journal):
     if any(name not in SCORE_TABLE or not SCORE_TABLE[name]["条件"] for name in args.conditional):
         raise ValueError("条件进度须来自草案 v2 的条件计分表")
     advisor = None
-    if args.mode == "hybrid":
+    if hybrid:
         token = settings["LLM_API_KEY"]
         if not token:
             raise ValueError("混合模式需要 LLM_API_KEY")
@@ -145,6 +149,8 @@ async def run_live(args, journal):
             "边界": sorted((k, b.x, b.z, b.radius) for k, b in bounds.items()),
             "条件": sorted(args.conditional), "练习": practice,
         }
+        if goal_mob:
+            profile["击杀目标"] = goal_mob
         if lan:
             profile["认证"] = args.lan_auth
         if from_empty:
@@ -152,7 +158,7 @@ async def run_live(args, journal):
         start, finish = await journal.open_run(start, args.duration, profile)
         async with game_connection(args, settings) as api:
             result = await Runtime(api, Observer(api), Probe(api, bounds, cube_batch=16 if lan else 4), journal, advisor=advisor,
-                                   goal=args.goal_item, advancement=args.goal_advancement,
+                                   goal=args.goal_item, advancement=args.goal_advancement, goal_mob=goal_mob,
                                    conditional=args.conditional, from_empty=from_empty, buried_routes=lan,
                                    continuous_approach=args.command == "run",
                                    logger=None if journal.live_log is not None else print).run(start, finish)

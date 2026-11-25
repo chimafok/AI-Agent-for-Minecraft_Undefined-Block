@@ -45,6 +45,10 @@ uv run --no-sync python -m mc_harness --run-id lan-advancements-01 report
 uv run --no-sync python -m mc_harness --run-id lan-advancements-01 export .\lan-advancements-01.jsonl
 ```
 
+在已获授权的测试世界，可以把上例中的 `--goal-item diamond` 换成 `--goal-mob zombie` 来测试指定击杀。`--goal-mob` 支持 `zombie`、`spider`、`skeleton`、`blaze`、`wither_skeleton` 和 `ghast`。LAN 模式下，恶魂目标通过回击它的火球处理。Bot 读取指定实体的挥击和死亡证据，并观察附近的新掉落。证据不足时，场次结果为「击杀待确认」。
+
+近战会在已核对的地面上保持出手间距。预计远程攻击即将发射时，有盾便提前举盾，无盾则尝试横移到掩体。撤退时会观察按键剩余时间、实际速度和威胁距离，确认安全后继续任务。
+
 ## 连接官方测试服与正式服
 
 官方连接读取 `MC_AGENT_API_URL`、`MC_AGENT_USERNAME` 和 `MC_AGENT_PASSWORD`。API 地址包含 `/api/v1`。混合模式另外读取 `LLM_API_KEY`，默认模型为 `qwen3.6-35b-a3b`。进程环境变量优先，`--env-file` 也支持 `main` 分支使用的 Windows DPAPI 格式。配置样例和模式差异见[开发与测试指南](DEVELOPMENT.md#连接与配置)。

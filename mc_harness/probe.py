@@ -9,7 +9,7 @@ from itertools import chain, islice, product
 from .api import GameError
 from .minerals import MINE_ORES
 from .safety import nearby_archers
-from .world import cell, position, stand_position
+from .world import ARROW_FLIGHT_MAX_AGE, cell, position, stand_position
 
 AIR = {"air", "cave_air", "void_air"}
 HAZARDS = {"lava", "fire", "soul_fire", "powder_snow", "magma_block", "campfire",
@@ -103,6 +103,14 @@ class Hazard:
     cells: tuple
     safe: bool
     unknown: bool
+
+
+@dataclass(frozen=True)
+class ArrowThreat:
+    ident: int
+    point: tuple
+    direction: tuple
+    seconds: float
 
 
 class Probe:
@@ -206,6 +214,41 @@ class Probe:
             lanes.append((ident, shooter, exposed))
         return lanes
 
+    def incoming_arrow(self, snap, target=None):
+        if not snap.arrows or snap.pos is None:
+            return None
+        now = time.monotonic()
+        x, y, z = snap.pos if target is None else target
+        held = snap.status.get("held_controls") or {}
+        motion = position(snap.status.get("velocity")) if target is None and "forward" in held.get("keys", ()) else None
+        press_left = max(0, held.get("release_in_ms", 0) / 1000 - (now - snap.at)) if motion else 0
+        threats = []
+        for ident, at, (px, py, pz), (vx, vy, vz) in snap.arrows:
+            age = now - at
+            speed = math.hypot(vx, vz)
+            if speed < 4 or not 0 <= age <= ARROW_FLIGHT_MAX_AGE:
+                continue
+            t = ((x - px) * vx + (z - pz) * vz) / speed ** 2
+            if not age <= t <= age + 0.40:
+                continue
+            # Arrows lose about 0.05 blocks/tick of vertical velocity every tick.
+            impact = px + vx * t, py + vy * t - 10 * t ** 2, pz + vz * t
+            if math.hypot(x - impact[0], z - impact[2]) > 0.75 or not y - 0.25 <= impact[1] <= y + 2.05:
+                continue
+            if press_left:
+                side = ((x - impact[0]) * vz - (z - impact[2]) * vx) / speed
+                lateral_speed = (motion[0] * vz - motion[2] * vx) / speed
+                # A verified movement already taking us clear can finish its press.
+                if side * lateral_speed >= 0 and abs(side + min(t - age, press_left) * lateral_speed) > 0.85:
+                    continue
+            for point in ray_cells((px, py, pz), impact):
+                name = self.cached_block(snap.scope, point, now).get("name")
+                if solid_ground(name) or name in COVER_BLOCKS:
+                    break
+            else:
+                threats.append(ArrowThreat(ident, impact, (vx / speed, vz / speed), t - age))
+        return min(threats, key=lambda arrow: arrow.seconds, default=None)
+
     async def scan_cover(self, observer):
         while True:
             snap = observer.latest
@@ -300,7 +343,7 @@ class Probe:
         interval = 0.04 if self.cube_batch >= 16 else 0.1
         while True:
             snap = observer.latest
-            if not observer.usable(snap) or snap.scope != self.scope:
+            if observer.combat_polling or not observer.usable(snap) or snap.scope != self.scope:
                 await asyncio.sleep(0.1)
                 continue
             origin = cell(snap.pos)
@@ -430,10 +473,11 @@ class Probe:
             hits.update(self.mineral_hits(snap, {name}))
         return sorted(hits, key=lambda hit: math.dist(hit[1], snap.pos))
 
-    async def dropped_items(self, snap):
-        if self.drop_observation[0] is not snap:
-            result = await self.api.observe("get_entities", {"types": ["item"], "radius": 6})
-            self.drop_observation = snap, result.get("entities", ())
+    async def dropped_items(self, snap, *, radius=6):
+        previous = self.drop_observation[0]
+        if previous is None or previous[0] is not snap or previous[1] != radius:
+            result = await self.api.observe("get_entities", {"types": ["item"], "radius": radius})
+            self.drop_observation = (snap, radius), result.get("entities", ())
         return self.drop_observation[1]
 
     async def floor_check(self, snap, point, *, renewed=False):
@@ -444,6 +488,18 @@ class Probe:
         safe = (standing_support(values[0]) and feet in PASSABLE and head in PASSABLE
                 and not any(wet_block(block) for block in values[1:]) and self.inside(snap, point, 1))
         return Hazard(tuple(point), names, safe, None in names)
+
+    async def retreat_margin(self, snap, point):
+        x, _, z = cell(snap.pos)
+        a, b, c = point
+        dx, dz = (a > x) - (a < x), (c > z) - (c < z)
+        if not self.inside(snap, (a + dx, b, c + dz), 1):
+            return False
+        below, ahead = await asyncio.gather(
+            self.block(snap, (a + dx, b - 1, c + dz)),
+            self.block(snap, (a + dx, b, c + dz)),
+        )
+        return standing_support(below) or solid_ground(ahead.get("name"))
 
     async def place_check(self, snap, point, *, renewed=False):
         x, y, z = point
@@ -515,6 +571,10 @@ class Probe:
         yaw = math.atan2(-dx, -dz)
         distance = math.hypot(dx, dz)
         duration = max(110, min(650, round(1000 * (distance + 0.1) / 4.8)))
+        # Momentum can carry a running bot beyond the last checked block after releasing forward.
+        beyond = a + (a - x) // steps, b, c + (c - z) // steps
+        if not (await self.floor_check(snap, beyond)).safe:
+            duration = min(duration, max(110, round(1000 * (distance - 0.35) / 6.5)))
         args = {"forward": True, "yaw": yaw, "ms": duration, "wait": False}
         if b > y:
             args["jump"] = True

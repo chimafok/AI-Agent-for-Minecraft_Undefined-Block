@@ -16,7 +16,7 @@ READS = {
 }
 ACTIONS = {
     "move_to", "dig", "place", "craft", "equip", "use_item", "interact",
-    "attack", "drop", "window/view", "window/act", "control", "posture",
+    "attack", "drop", "window/view", "window/act", "control", "look", "posture",
 }
 
 

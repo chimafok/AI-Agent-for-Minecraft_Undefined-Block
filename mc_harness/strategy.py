@@ -52,7 +52,6 @@ DEFENSE_WEAPONS = tuple(f"{material}_{tool}" for tool in ("sword", "axe")
 NO_DEFENSIVE_HIT = {"creeper", "warden", "ender_dragon", "wither"}
 HIT_AIM_HEIGHT = {"spider": 0.45, "cave_spider": 0.25, "silverfish": 0.15, "endermite": 0.15}
 URGENT_HIT_INTERVAL_MS = 500
-MIN_CONTROL_HIT_INTERVAL_MS = 50
 SMELTS = {"iron_ingot": "raw_iron", "charcoal": "@log", "cooked_beef": "beef",
           "cooked_porkchop": "porkchop", "cooked_mutton": "mutton"}
 PICK_GROUPS = (("wooden_pickaxe", "golden_pickaxe"), ("stone_pickaxe", "copper_pickaxe"),
@@ -122,6 +121,7 @@ class Action:
     evidence: tuple = field(default_factory=tuple)
     target_entity: int | None = None
     route: dict | None = None
+    projectile: int | None = None
 
     def serialize(self):
         return asdict(self)
@@ -187,6 +187,19 @@ def move(point, description, *, emergency=False):
     if emergency:
         args["stop_on"] = []
     return Action("move_to", args, description, "move", emergency=emergency, evidence=tuple(point))
+
+
+def retreat_edge(pos, point):
+    origin = cell(pos)
+    return origin, tuple((end > start) - (end < start) for start, end in zip(origin, point))
+
+
+def shield_action(inventory, hostile, *, ms=1600):
+    if (not count_items(inventory)["shield"]
+            and not any((inventory.get(slot) or {}).get("name") == "shield" for slot in ("held", "offhand"))):
+        return None
+    return Action("posture", {"shield": True, "ms": ms},
+                  "无安全退路，举盾防御", "shield", "shield", emergency=True, target_entity=hostile["id"])
 
 
 class Strategy:
@@ -464,40 +477,54 @@ class Strategy:
             return await self.hunt(snap)
         return None
 
-    async def recover(self, snap, inventory, reason):
+    async def recover(self, snap, inventory, reason, *, combat=None):
         bag = count_items(inventory)
         status = snap.status
         if status.get("submerged"):
             return Action("control", {"jump": True, "ms": 450, "stop_on": []},
                           "尝试上浮", "control", emergency=True)
         if reason in HOSTILE_REASONS:
-            ranked = nearby_threats(snap, screened={ident for ident, _, exposed in self.probe.archer_lanes(snap)
-                                                   if exposed is False})
-            if burst := self.urgent_escape(snap, ranked):
-                return burst
+            ranked = (combat.ranked(snap) if combat else nearby_threats(
+                snap, screened={ident for ident, _, exposed in self.probe.archer_lanes(snap) if exposed is False}))
+            blocked = combat.blocked_edges if combat else ()
+            close_creeper = next((mob for _, dist, _, mob in ranked if mob.get("name") == "creeper"
+                                  and -dist <= 3.3 and (pos := position(mob.get("pos")))
+                                  and self.probe.inside(snap, pos, 1)), None)
+            shield = shield_action(inventory, close_creeper) if close_creeper else None
+            if shield and combat and combat.stalled:
+                return shield
+            if not shield and not combat:
+                if burst := self.urgent_escape(snap, ranked, blocked=blocked):
+                    return burst
             threats = [(coord, threat_reach(snap, mob.get("name"), coord)) for _, _, _, mob in ranked
                        if (coord := position(mob.get("pos"))) is not None]
-            escape = await self.retreat_from_hostiles(snap, threats) if threats or reason in RANGED_REASONS else None
-            if (escape and reason == "附近有敌对生物" and len(ranked) == 1 and status.get("health", 0) >= 6
-                    and status.get("is_day") is False):
+            escape = None
+            if threats or reason in RANGED_REASONS:
+                if combat:
+                    try:
+                        async with asyncio.timeout(0.35 if shield else 0.6):
+                            escape = await self.retreat_from_hostiles(snap, threats, blocked=blocked,
+                                                                     preferred=combat.direction, control_only=True)
+                    except TimeoutError:
+                        pass
+                else:
+                    escape = await self.retreat_from_hostiles(snap, threats)
+            if (escape and reason == "附近有敌对生物" and len(ranked) == 1 and status.get("health", 0) >= 14
+                    and (not combat or not combat.countered)):
                 _, distance, _, hostile = ranked[0]
-                foe = position(hostile.get("pos"))
-                if (hostile.get("name") in {"spider", "zombie"} and foe and -distance <= 2.4
-                        and status.get("on_ground") and not status.get("in_water")):
-                    fight = status["health"] / 10 + 2 * (2.4 + distance)
-                    if (inventory.get("held") or {}).get("name") in DEFENSE_WEAPONS:
-                        fight += 2
-                    target = stand_position(escape.evidence)
-                    gain = math.dist(target, foe) - math.dist(snap.pos, foe)
-                    run = 1.5 + max(0, min(gain, 3)) + max(0, 12 - status["health"]) / 4
-                    if escape.verify == "sprint":
-                        run += 1
-                    if fight > run:
-                        hit = self.defensive_hit(snap, hostile, f"反击贴身敌人一次（反击 {fight:.1f}，撤离 {run:.1f}）")
-                        if hit and self.can_defensively_hit(hit):
-                            return hit
+                if (hostile.get("name") in {"spider", "zombie"} and -distance <= 2.4
+                        and status.get("on_ground") and not status.get("in_water")
+                        and (inventory.get("held") or status.get("held") or {}).get("name") in DEFENSE_WEAPONS):
+                    hit = self.defensive_hit(snap, hostile, "反击贴身敌人一次后重新判断退路")
+                    if hit and self.can_defensively_hit(hit):
+                        return hit
             if escape:
                 return escape
+            if shield:
+                return shield
+            if combat and not combat.tried_unchecked:
+                if burst := self.urgent_escape(snap, ranked, blocked=blocked, keep_margin=True):
+                    return burst
             if ranked and (action := self.trapped_defense(snap, inventory, bag, ranked)):
                 return action
         if reason in RANGED_REASONS or reason == "附近有敌对生物":
@@ -550,11 +577,7 @@ class Strategy:
         shield_target = next((mob for _, dist, _, mob in threats
                               if mob.get("name") == "creeper" and -dist <= 5), threats[0][-1])
         foe = position(shield_target.get("pos"))
-        shield = None
-        if bag["shield"] and foe and self.probe.inside(snap, foe, 2):
-            shield = Action("use_item", {"item": "shield", "target": {"entity_id": shield_target["id"]},
-                                         "ms": 500, "stop_on": []},
-                            "无安全退路，短时举盾防御", "shield", "shield", emergency=True)
+        shield = shield_action(inventory, shield_target) if foe and self.probe.inside(snap, foe, 2) else None
         if shield and shield_target.get("name") == "creeper":
             return shield
         hits = [hit for _, _, _, hostile in threats
@@ -568,8 +591,7 @@ class Strategy:
                 and not (snap.status.get("health", 20) <= 6 and held in (*DEFENSE_WEAPONS, *PICKS))):
             return Action("equip", {"item": weapon, "slot": "hand"}, "无安全退路，装备近身武器",
                           "held", weapon, emergency=True)
-        interval = max(MIN_CONTROL_HIT_INTERVAL_MS, math.ceil(URGENT_HIT_INTERVAL_MS / len(hits)))
-        return replace(hit, args={**hit.args, "hit_interval_ms": interval})
+        return hit
 
     def uses_control_for_escape(self, snap):
         return (snap.scope[2] == "overworld"
@@ -582,7 +604,7 @@ class Strategy:
             return Action("control", args, summary, "evade", emergency=True, evidence=point)
         return None
 
-    def urgent_escape(self, snap, ranked=None):
+    def urgent_escape(self, snap, ranked=None, *, blocked=(), keep_margin=False):
         if not self.uses_control_for_escape(snap):
             return None
         if ranked is None:
@@ -593,9 +615,9 @@ class Strategy:
             return None
         threats = [(coord, threat_reach(snap, mob.get("name"), coord)) for _, _, _, mob in ranked
                    if (coord := position(mob.get("pos"))) is not None]
-        return self.immediate_escape(snap, threats) if threats else None
+        return self.immediate_escape(snap, threats, blocked=blocked, keep_margin=keep_margin) if threats else None
 
-    def immediate_escape(self, snap, threats):
+    def immediate_escape(self, snap, threats, *, blocked=(), keep_margin=False):
         def clearance(pos):
             return min(math.dist(pos, foe) - reach for foe, reach in threats)
 
@@ -607,7 +629,9 @@ class Strategy:
             for distance in range(1, EVADE_MAX_STEPS + 1):
                 point = (x + dx * distance, y, z + dz * distance)
                 gain = clearance(stand_position(point)) - current
-                if gain <= 0.15 or self.probe.deferred("control", point):
+                if gain <= 0.15 or retreat_edge(snap.pos, point) in blocked or self.probe.deferred("control", point):
+                    continue
+                if keep_margin and self.probe.escape_floor_hint(snap, (point[0] + dx, y, point[2] + dz)) is not True:
                     continue
                 if args := self.probe.burst_args(snap, point):
                     target = stand_position(point)
@@ -621,9 +645,11 @@ class Strategy:
             return Action("control", args, "危急短冲，使用已有观察", "burst", emergency=True, evidence=point)
         return None
 
-    async def retreat_from_hostiles(self, snap, threats):
+    async def retreat_from_hostiles(self, snap, threats, *, blocked=(), preferred=None, control_only=None):
         home = cell(snap.pos)
-        control_only = self.uses_control_for_escape(snap)
+        keep_margin = control_only is True
+        if control_only is None:
+            control_only = self.uses_control_for_escape(snap)
         walked = set(self.probe.walked)
         nearby = {(home[0] + dx, home[1] + dy, home[2] + dz)
                   for dx, dz in CARDINAL for dy in (0, 1, -1)}
@@ -631,7 +657,7 @@ class Strategy:
         straight = {}
         move_steps = 6 if snap.status.get("is_day") is False else 4
         allow_sprint = self.probe.can_sprint(snap)
-        if ((snap.status.get("health", 20) <= 16 or snap.status.get("is_day") is False)
+        if ((keep_margin or snap.status.get("health", 20) <= 16 or snap.status.get("is_day") is False)
                 and snap.status.get("on_ground")):
             max_steps = SPRINT_MAX_STEPS if allow_sprint else move_steps
             for dx, dz in CARDINAL:
@@ -641,8 +667,9 @@ class Strategy:
             nearby.update(straight)
 
         lanes = self.probe.archer_lanes(snap)
-        archer = next((point for _, point, exposed in lanes
-                       if exposed is True or (snap.arrow_hit and exposed is not False)), None)
+        archer = next((point for _, point, exposed in lanes if exposed is True), None)
+        if archer is None and (control_only or snap.arrow_hit):
+            archer = next((point for _, point, exposed in lanes if exposed is None), None)
         shooters = tuple((ident, point) for ident, point, _ in lanes) if archer else ()
         if archer:
             threats = [(foe, reach) for foe, reach in threats if foe != archer] + [(archer, ARCHER_RANGE)]
@@ -671,6 +698,9 @@ class Strategy:
 
         candidates = []
         for point in nearby:
+            edge = retreat_edge(snap.pos, point)
+            if edge in blocked:
+                continue
             if (point[1] < home[1] and point not in walked
                     and not (snap.status.get("is_day") is False and snap.status.get("on_ground"))):
                 continue
@@ -681,9 +711,12 @@ class Strategy:
             screening = self.probe.archer_lanes(snap, target, shooters=shooters) if len(path) <= COVER_REACH else ()
             covered = bool(screening) and all(exposed is False for _, _, exposed in screening)
             gain = escape_gain(target)
-            if covered or (gain >= 0.15 and all(escape_gain(stand_position(step)) >= 0.15 for step in path)):
+            detour = bool(blocked) and len(path) == 1 and gain >= -0.15
+            if covered or detour or (gain >= 0.15 and all(escape_gain(stand_position(step)) >= 0.15 for step in path)):
                 fresh = not any(self.probe.deferred("avoid_return", step) for step in path)
                 away = not any(approaching_hostile(snap, stand_position(step), ignore_archers=covered) for step in path)
+                if detour and not away:
+                    continue
                 if covered and (not away or math.dist(target, archer) < min(3.0, math.dist(snap.pos, archer))):
                     continue
                 score = -math.dist(snap.pos, target) if covered else gain + (0.75 if point in walked else 0)
@@ -695,10 +728,18 @@ class Strategy:
                         next_yaw = math.atan2(snap.pos[0] - x, snap.pos[2] - z)
                         score -= 0.6 * abs(math.remainder(next_yaw - yaw, math.tau)) / math.pi
                     score -= 0.25 * abs(point[1] - home[1])
+                    if edge[1] == preferred:
+                        score += 0.5
                 candidates.append((away, covered, fresh, score, point))
-        for _, covered, _, _, point in sorted(candidates, reverse=True):
-            path = straight.get(point, (point,))
-            if allow_sprint and len(path) >= SPRINT_MIN_STEPS and not self.probe.deferred("control", point):
+        async def control_route(point, covered):
+            path_size = len(straight.get(point, (point,)))
+            sprint = allow_sprint and path_size >= SPRINT_MIN_STEPS
+            evade = control_only and path_size <= EVADE_MAX_STEPS
+            if not (sprint or evade) or self.probe.deferred("control", point):
+                return None
+            if keep_margin and not await self.probe.retreat_margin(snap, point):
+                return None
+            if sprint:
                 if args := await self.probe.sprint_args(snap, point):
                     summary = "沿逐格核对的平地短时疾跑"
                     if covered:
@@ -707,13 +748,28 @@ class Strategy:
                         summary = "沿已核对路段疾跑，避开射线"
                     return Action("control", args, summary, "sprint",
                                   emergency=True, evidence=point)
-            if control_only:
-                if len(path) <= EVADE_MAX_STEPS and (action := await self.control_evade(snap, point)):
-                    if covered:
-                        return replace(action, summary="向近处掩体撤离")
-                    if archer and not snap.arrow_hit:
-                        return replace(action, summary="沿短路段提前离开射线")
+            if evade and (action := await self.control_evade(snap, point)):
+                if covered:
+                    return replace(action, summary="向近处掩体撤离")
+                if archer and not snap.arrow_hit:
+                    return replace(action, summary="沿短路段提前离开射线")
+                return action
+            return None
+
+        ordered = sorted(candidates, reverse=True)
+        if keep_margin:
+            for offset in range(0, len(ordered), 6):
+                routes = await asyncio.gather(*(control_route(point, covered)
+                    for _, covered, _, _, point in ordered[offset:offset + 6]))
+                if action := next((route for route in routes if route), None):
                     return action
+            return None
+
+        for _, covered, _, _, point in ordered:
+            if action := await control_route(point, covered):
+                return action
+            path = straight.get(point, (point,))
+            if control_only:
                 continue
             if len(path) > move_steps:
                 continue

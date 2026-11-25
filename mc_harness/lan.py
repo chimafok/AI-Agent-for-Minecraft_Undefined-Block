@@ -20,7 +20,8 @@ def bridge_config(api_dir, host, port, http_port, auth, username, password, prof
         "http": {"host": "127.0.0.1", "port": http_port},
         "minecraft": {"host": host, "port": port, "version": "1.21.11"},
         "auth": provider,
-        "readiness": {"type": "direct"},
+        "readiness": {"type": "direct", "module": str(Path(__file__).with_name("lan_arrows.cjs").resolve()),
+                      "apiDir": str(api_dir.resolve())},
     }
 
 
