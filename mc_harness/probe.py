@@ -30,9 +30,16 @@ SHOT_CLEAR_BLOCKS = PASSABLE | WATER
 STONE = {"stone", "cobblestone", "deepslate", "cobbled_deepslate", "blackstone"}
 SCAN_REACH = 12
 TYPED_SCAN_MAX_RADIUS = 128
+CUBE_REQUESTS_PER_SECOND = 32
 STONE_REACH = 5
 SCAN_OFFSETS = sorted(product(range(-SCAN_REACH, SCAN_REACH + 1), repeat=3),
                       key=lambda offset: sum(axis * axis for axis in offset))
+
+
+def cube_scan_interval(batch):
+    return max(0.04, batch / CUBE_REQUESTS_PER_SECOND)
+
+
 SCAN_REFRESH = 120
 WAYPOINT_RANGE = 0.3
 SPRINT_MIN_STEPS = 3
@@ -161,10 +168,12 @@ class Probe:
         self.stalled_origin = None
         self.stalled_waypoints = set()
         self.walked = deque(maxlen=24)
+        self.visited_stands = set()
         self.torches = {}
         self.mining_shelter_enabled = False
         self.mining_shelter = None
         self.mining_shelter_lock = asyncio.Lock()
+        self.cube_requested = asyncio.Event()
 
     def enter(self, snap):
         if self.scope != snap.scope:
@@ -174,11 +183,12 @@ class Probe:
             self.cube_ores.clear()
             self.cube_stones.clear()
             self.visible_cache.clear()
-            self.drop_observation = (None, ())
+            self.invalidate_drops()
             self.failed.clear()
             self.clear_stalled_moves()
             self.remembered.clear()
             self.walked.clear()
+            self.visited_stands.clear()
             self.torches.clear()
             self.mining_shelter = None
 
@@ -186,6 +196,7 @@ class Probe:
         if (snap.status.get("on_ground") and not snap.status.get("in_water")
                 and not snap.status.get("submerged")):
             point = cell(snap.pos)
+            self.visited_stands.add(point)
             if not self.walked or self.walked[-1] != point:
                 self.walked.append(point)
 
@@ -490,6 +501,7 @@ class Probe:
         # 方块变化可能同时改变邻格支撑和可见性。
         self.cache.clear()
         self.visible_cache.clear()
+        self.invalidate_drops()
         self.block_revision += 1
         self.mining_shelter = None
         if point is not None:
@@ -508,8 +520,9 @@ class Probe:
         center_scope = None
         remaining = iter(())
         retry_at = 0
-        interval = 0.04 if self.cube_batch >= 16 else 0.1
+        interval = cube_scan_interval(self.cube_batch)
         while True:
+            await self.cube_requested.wait()
             snap = observer.latest
             if observer.combat_polling or not observer.usable(snap) or snap.scope != self.scope:
                 await asyncio.sleep(0.1)
@@ -549,6 +562,8 @@ class Probe:
         return sorted(hits, key=lambda hit: math.dist(hit[1], snap.pos))
 
     async def ore_candidates(self, snap, types, *, scout_types=()):
+        if self.cube_batch:
+            self.cube_requested.set()
         try:
             exposed = await self.visible(snap, types)
         except GameError:
@@ -561,9 +576,9 @@ class Probe:
         hits = [(name, point) for point, name in names.items()]
         return sorted(hits, key=lambda hit: (math.dist(hit[1], snap.pos), hit[1])), {point for _, point in exposed}
 
-    async def scout(self, snap, types):
+    async def scout(self, snap, types, *, limit=16):
         try:
-            return await self.visible(snap, types, radius=TYPED_SCAN_MAX_RADIUS, extra={"limit": 16})
+            return await self.visible(snap, types, radius=TYPED_SCAN_MAX_RADIUS, extra={"limit": limit})
         except GameError:
             return []
 
@@ -591,6 +606,12 @@ class Probe:
 
     def defer_remaining(self, name, target):
         return max(0, self.failed.get((name, target), 0) - time.monotonic())
+
+    def defer_edge(self, origin, landing, kind, seconds):
+        self.defer("route_edge", (origin, landing, kind), seconds)
+
+    def edge_deferred(self, origin, landing, kind="walk"):
+        return self.deferred("route_edge", (origin, landing, kind))
 
     async def visible(self, snap, types, *, extra=None, radius=None):
         if not types or snap.scope != self.scope or self.api.session != snap.scope[0]:
@@ -648,6 +669,9 @@ class Probe:
             self.drop_observation = (snap, radius), result.get("entities", ())
         return self.drop_observation[1]
 
+    def invalidate_drops(self):
+        self.drop_observation = (None, ())
+
     async def floor_check(self, snap, point, *, renewed=False):
         x, y, z = point
         values = await asyncio.gather(*(self.block(snap, (x, y + dy, z), renewed=renewed) for dy in (-1, 0, 1)))
@@ -669,15 +693,21 @@ class Probe:
         )
         return standing_support(below) or solid_ground(ahead.get("name"))
 
-    async def place_check(self, snap, point, *, renewed=False):
+    async def place_check(self, snap, point, *, renewed=False, any_support=False):
         x, y, z = point
         home = cell(snap.pos)
         if (x, z) == (home[0], home[2]) or not self.inside(snap, point, 1):
             return False
-        support, target = await asyncio.gather(
-            self.block(snap, (x, y - 1, z), renewed=renewed), self.block(snap, point, renewed=renewed),
+        neighbors = [(x, y - 1, z), (x, y + 1, z), *((x + dx, y, z + dz) for dx, dz in CARDINAL)]
+        target, *supports = await asyncio.gather(
+            self.block(snap, point, renewed=renewed),
+            *(self.block(snap, neighbor, renewed=renewed) for neighbor in neighbors),
         )
-        return solid_ground(support.get("name")) and target.get("name") in AIR
+        if target.get("name") not in PASSABLE:
+            return False
+        if any_support:
+            return any(solid_ground(block.get("name")) for block in supports)
+        return solid_ground(supports[0].get("name"))
 
     async def pit_check(self, snap, delta):
         home = cell(snap.pos)
@@ -830,7 +860,7 @@ class Probe:
         return all(solid_ground(block.get("name")) and not wet_block(block) for block in shell)
 
     async def surface_mining_step(self, snap, point):
-        if snap.scope[2] != "overworld" or snap.status.get("is_day") is not True:
+        if snap.scope[2] != "overworld":
             return False
         home_x, home_y, home_z = cell(snap.pos)
         x, y, z = point
@@ -891,68 +921,51 @@ class Probe:
             return min(blocked)[1:] if blocked and not candidates else None
         return min(candidates)[2] if candidates else None
 
-    async def approach(self, snap, target, *, retreat=False, avoid=(), detour=False):
+    async def escape_step(self, snap, target):
         home = cell(snap.pos)
         if not self.inside(snap, target, 1):
             return None
-        if not retreat and target[1] <= home[1] - 2:
-            lower = await self.canopy_descent(snap)
-            if lower is not None and lower not in avoid:
-                return lower
         dx, dz = target[0] - home[0], target[2] - home[2]
-        steps = []
-        for axis in sorted(((dx, 0), (0, dz)), key=lambda d: -max(map(abs, d))):
-            step = tuple((v > 0) - (v < 0) for v in axis)
-            if step != (0, 0):
-                steps.append(step)
-        if retreat or detour:
-            steps.extend(CARDINAL)
-        directions = tuple(dict.fromkeys(steps))
-        if detour and target[1] >= home[1] + 3:
-            for dx, dz in directions:
-                step_up = (home[0] + dx, home[1] + 1, home[2] + dz)
-                if (step_up not in avoid and self.waypoint_available(snap, step_up)
-                        and (await self.floor_check(snap, step_up)).safe
-                        and await self.step_up_clearance(snap, step_up)):
-                    return step_up
-        for dx, dz in directions:
+        direct = [tuple((v > 0) - (v < 0) for v in axis)
+                  for axis in sorted(((dx, 0), (0, dz)), key=lambda d: -max(map(abs, d))) if any(axis)]
+        for dx, dz in dict.fromkeys((*direct, *CARDINAL)):
             near, far = await self.pit_check(snap, (dx, dz))
             if near.safe:
-                if (far.safe and far.target not in avoid and self.waypoint_available(snap, far.target, retreat=retreat)
-                        and math.dist(far.target, target) < math.dist(near.target, target)):
+                if far.safe and math.dist(far.target, target) < math.dist(near.target, target):
                     return far.target
-                if near.target not in avoid and self.waypoint_available(snap, near.target, retreat=retreat):
-                    return near.target
+                return near.target
             for dy in (-1, 1):
-                point = (home[0] + dx, home[1] + dy, home[2] + dz)
-                if (point not in avoid and self.waypoint_available(snap, point, retreat=retreat)
-                        and (await self.floor_check(snap, point)).safe):
+                point = home[0] + dx, home[1] + dy, home[2] + dz
+                if (await self.floor_check(snap, point)).safe:
                     return point
         return None
 
-    async def explore(self, snap):
+    async def explore(self, snap, *, avoid=()):
+        home = cell(snap.pos)
         lower = await self.canopy_descent(snap)
-        if lower is not None:
+        if lower is not None and lower not in avoid and not self.edge_deferred(home, lower):
             return lower
-        x, y, z = cell(snap.pos)
+        x, y, z = home
         for dx, dz in CARDINAL:
             point = (x + dx, y - 1, z + dz)
-            if (not self.waypoint_available(snap, point) or self.deferred("explore", point)
-                    or not (await self.floor_check(snap, point)).safe):
+            if (point in avoid or not self.waypoint_available(snap, point) or self.deferred("explore", point)
+                    or self.edge_deferred(home, point) or not (await self.floor_check(snap, point)).safe):
                 continue
             clearance = await self.block(snap, (point[0], y + 1, point[2]))
             if clearance.get("name") in PASSABLE and not wet_block(clearance):
                 return point
         for dx, dz in CARDINAL:
             near, far = await self.pit_check(snap, (dx, dz))
-            if not near.safe:
+            if not near.safe or near.target in avoid or self.edge_deferred(home, near.target):
                 continue
             for hit in (far, near):
-                if hit.safe and self.waypoint_available(snap, hit.target) and not self.deferred("explore", hit.target):
+                if (hit.safe and hit.target not in avoid and self.waypoint_available(snap, hit.target)
+                        and not self.deferred("explore", hit.target)
+                        and (hit is near or not self.edge_deferred(near.target, hit.target))):
                     return hit.target
         for dx, dz in CARDINAL:
             point = (x + dx, y + 1, z + dz)
-            if (self.waypoint_available(snap, point) and not self.deferred("explore", point)
-                    and (await self.floor_check(snap, point)).safe):
+            if (point not in avoid and self.waypoint_available(snap, point) and not self.deferred("explore", point)
+                    and not self.edge_deferred(home, point) and (await self.floor_check(snap, point)).safe):
                 return point
         return None

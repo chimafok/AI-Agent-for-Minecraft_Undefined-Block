@@ -18,3 +18,21 @@ MINERAL_TARGETS.update({
 })
 MINE_ORES = {block: (item, tier) for item, (blocks, tier) in MINERAL_TARGETS.items() for block in blocks}
 MINERAL_DROPS = set(MINERAL_TARGETS)
+# Strategy uses one mining and collection pipeline; these tables hold the
+# unavoidable per-mineral differences in reach, depth and companion pickups.
+MINERAL_FUEL_RESERVE = {"raw_iron", "diamond"}
+MINERAL_COMPANION_ITEMS = {"diamond": {"raw_iron", "coal"}}
+MINERAL_FACE_REACH = dict.fromkeys(MINERAL_TARGETS, 4.1)
+MINERAL_FACE_REACH["diamond"] = 3.3
+MINERAL_SEARCH_LEVEL = dict.fromkeys(MINERAL_TARGETS, 14)
+MINERAL_SEARCH_LEVEL.update({"diamond": -54, "redstone": -54})
+
+VEIN_FOLLOW_LIMIT = 32
+VEIN_ALWAYS = {"diamond"}
+VEIN_NEVER = {"raw_copper"}
+
+
+def follows_vein(item, quantity):
+    if item in VEIN_NEVER:
+        return False
+    return item in VEIN_ALWAYS or quantity < VEIN_FOLLOW_LIMIT

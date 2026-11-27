@@ -3,16 +3,19 @@ import math
 import time
 from dataclasses import dataclass
 
-from .api import GameError
-from .navigation import Terrain, dry_air, edge_key
-from .probe import AIR, HAZARDS, WATER, wet_block
-from .safety import danger, unsafe_destination
+from .api import GameError, action_wait_seconds
+from .navigation import Terrain, dry_air, follows_surface, follows_walk
+from .probe import AIR, HAZARDS, PASSABLE, WATER, wet_block
+from .safety import danger, low_oxygen, unsafe_destination
 from .strategy import (
-    LOGS, MINE_ORES, PASSAGE_ENTRY, URGENT_HIT_INTERVAL_MS, Action, action_key, eye_distance, stock, wood_dig_in_reach, worn_pick,
+    BLOCK_BREAKS, FALLING_BLOCKS, LOGS, MINERAL_DIG_FOOT_RANGE, MINE_ORES, PLANKS, URGENT_HIT_INTERVAL_MS,
+    WORKSTATIONS, Action, action_key, eye_distance, log_in_reach, solid_ground, stock, wood_dig_in_reach,
+    worn_pick,
 )
 from .world import cell, count_items, position, stand_position
 
-HELD_MOVEMENT = {"sprint", "evade", "burst"}
+LEGACY_PASSAGE_SUMMARY = "进入已确认干燥的贯通矿道"
+HELD_MOVEMENT = {"sprint", "evade", "burst", "surface_hold"}
 UNCERTAIN_ERRORS = {"interrupted", "dead", "not_connected", "inventory_full"}
 
 
@@ -28,6 +31,13 @@ class HeldMovement:
 def same_world(before, scope):
     return all(before.get(field, value) == value
                for field, value in zip(("server", "dimension", "death"), scope[1:]))
+
+
+def recorded_action(entry):
+    fields = entry["action"]
+    if fields["name"] == "move_to" and not fields.get("purpose") and fields.get("summary") == LEGACY_PASSAGE_SUMMARY:
+        fields = {**fields, "purpose": "passage_entry"}
+    return Action(**fields)
 
 
 def sprint_progress(start, limit, status):
@@ -72,11 +82,12 @@ class Executor:
         self.combat = combat
         self.active = None
         self._interrupted = False
+        self._off_route = False
         self._stop_lock = asyncio.Lock()
         self._next_stop = 0
         self.pending = {}
         self.recovery_started = {}
-        self.confirmed_iron = False
+        self.confirmed_ore_breaks = set()
         self.held_movement = None
         self.shield_scope = None
         self.retreat_sample = None
@@ -88,14 +99,15 @@ class Executor:
         if self.strategy.scope == snap.scope:
             return
         self.strategy.enter(snap)
+        self.confirmed_ore_breaks.clear()
 
         workstations, walks, mining = await asyncio.gather(
-            self.journal.confirmed_station_actions(), self.journal.recent_confirmed_walks(),
-            self.journal.confirmed_mining_actions(PASSAGE_ENTRY),
+            self.journal.confirmed_station_actions(WORKSTATIONS), self.journal.recent_confirmed_walks(),
+            self.journal.confirmed_mining_actions(LEGACY_PASSAGE_SUMMARY),
         )
         for entry in workstations:
             if same_world(entry["before"], snap.scope):
-                self.strategy.record_station_action(Action(**entry["action"]))
+                self.strategy.record_station_action(recorded_action(entry), entry["before"].get("count", 0))
         for entry in walks:
             if same_world(entry["before"], snap.scope) and (point := tuple(entry["action"]["evidence"])):
                 if not self.probe.walked or self.probe.walked[-1] != point:
@@ -105,12 +117,13 @@ class Executor:
         for entry in mining:
             if not same_world(entry["before"], snap.scope):
                 continue
-            action = Action(**entry["action"])
+            action = recorded_action(entry)
             self.strategy.record_passage_action(action, entry["before"].get("pos"))
             if entry.get("vein"):
                 restored_vein = entry["vein"]
-            if action.verify == "break_ore" and (ore := MINE_ORES.get(action.block)):
-                if last_ore is None or ore[1] >= last_ore[0]:
+            if action.name == "dig" and (ore := MINE_ORES.get(action.block)) and action.item == ore[0]:
+                self.confirmed_ore_breaks.add(action.item)
+                if action.verify in BLOCK_BREAKS and (last_ore is None or ore[1] >= last_ore[0]):
                     last_ore = ore[1], entry, action
         if restored_vein:
             self.strategy.vein_item = restored_vein["item"]
@@ -119,6 +132,7 @@ class Executor:
             _, entry, action = last_ore
             self.strategy.record_mined_drop(action, entry["before"]["count"])
             self.strategy.mined_drop = None
+            self.strategy.mined_drops.clear()
 
     async def interrupt(self):
         if self._stop_lock.locked() or time.monotonic() < self._next_stop:
@@ -154,9 +168,12 @@ class Executor:
                 if time.monotonic() >= held.expires:
                     self.held_movement = None
                 else:
-                    progress = sprint_progress if held.action.verify == "sprint" else evade_progress
-                    if (self.threatened(held.action, snap, held.danger, in_flight=True)
-                            or progress(held.origin, held.action.evidence, snap.status) is None):
+                    if held.action.verify == "surface_hold":
+                        moving_safely = self.on_surface_path(held.action, snap)
+                    else:
+                        progress = sprint_progress if held.action.verify == "sprint" else evade_progress
+                        moving_safely = progress(held.origin, held.action.evidence, snap.status) is not None
+                    if not moving_safely or self.threatened(held.action, snap, held.danger, in_flight=True):
                         await self.interrupt()
                         continue
             if not active or not snap:
@@ -171,6 +188,7 @@ class Executor:
             if snap.scope != scope or not self.observer.usable(snap):
                 await self.interrupt()
             elif action.route and self.left_planned_movement(action, snap):
+                self._off_route = True
                 await self.interrupt()
             elif self.threatened(action, snap, serial, in_flight=True):
                 await self.interrupt()
@@ -180,23 +198,25 @@ class Executor:
                     await self.interrupt()
 
     def left_planned_movement(self, action, snap):
-        if action.name != "move_to" or not action.route.get("waypoints"):
-            return False
-        start = tuple(action.route["origin"])
-        if start not in self.strategy.passage_rooms:
+        if action.name != "move_to" and action.verify != "sprint":
             return False
         if snap.status.get("in_water") or snap.status.get("submerged"):
             return True
-        point = cell(snap.pos)
-        return not any(point[::2] == tuple(stand)[::2] and abs(point[1] - stand[1]) <= 1
-                       for stand in (start, *action.route["waypoints"]))
+        if action.route["kind"] == "pathfinder" or not action.route.get("waypoints"):
+            return False
+        return not follows_walk(action.route["origin"], action.route["waypoints"], cell(snap.pos),
+                                airborne=snap.status.get("on_ground") is not True)
 
     async def reject_route(self, action, reason, cooldown):
         if not action.route:
             return
         route = action.route
         origin, landing = tuple(route["origin"]), tuple(route["landing"])
-        self.probe.defer("route_edge", edge_key(origin, landing, route["kind"]), cooldown)
+        if route["kind"] == "pathfinder":
+            self.probe.defer("pathfinder_goal", tuple(route["target"][::2]), cooldown)
+            self.probe.defer("move_to", landing, cooldown)
+        else:
+            self.probe.defer_edge(origin, landing, route["kind"], cooldown)
         self.probe.invalidate()
         self.strategy.mining_route = None
         if self.strategy.mining_passage and self.strategy.mining_passage.origin == origin:
@@ -212,8 +232,15 @@ class Executor:
         if self.intentional(action):
             return not self.combat.can_continue(snap, action, in_flight=in_flight)
         return (self.observer.danger != serial or danger(snap, self.probe)
-                or ((action.name == "move_to" or action.verify in HELD_MOVEMENT | {"move"}) and action.evidence
+                or (action.verify == "surface_hold" and low_oxygen(snap.status, 12))
+                or ((action.name == "move_to" or action.verify in HELD_MOVEMENT | {"move", "surface_move"}) and action.evidence
                     and unsafe_destination(snap, action.evidence, probe=self.probe)))
+
+    def on_surface_path(self, action, snap):
+        crossing = self.strategy.surface_crossing
+        return (crossing is not None and crossing.continuous_from is not None
+                and crossing.landing == action.evidence
+                and follows_surface(crossing.continuous_from, stand_position(crossing.landing), snap.pos))
 
     def can_keep_moving(self, action):
         held = self.held_movement
@@ -226,9 +253,14 @@ class Executor:
         if (kind != action.verify or remaining < 0.08 or action.emergency != held_action.emergency
                 or action.target_entity != held_action.target_entity):
             return False
+        if held_action.route or action.route:
+            if not (held_action.route and action.route and limit in map(tuple, action.route["waypoints"])):
+                return False
         turn = abs(math.remainder(args["yaw"] - action.args["yaw"], math.tau))
         if turn > 0.12 or args.get("jump") != action.args.get("jump") or args.get("sprint") != action.args.get("sprint"):
             return False
+        if kind == "surface_hold":
+            return limit == action.evidence and remaining >= 0.8
         if action.emergency or self.intentional(action):
             # Ignore snapshots sampled before the current press was sent.
             if snap.at < held.expires - args["ms"] / 1000:
@@ -260,7 +292,9 @@ class Executor:
                       or action.verify in {"mining_passage", "mining_seal"})
         return (self.observer.usable(latest) and latest.scope == snap.scope
                 and latest.status.get("busy") is None and not self._stop_lock.locked()
-                and cell(latest.pos) == cell(snap.pos)
+                and ((latest.status.get("in_water") and self.on_surface_path(action, latest))
+                     if action.verify == "surface_hold" else cell(latest.pos) == cell(snap.pos))
+                and not (action.route and self.left_planned_movement(action, latest))
                 and (not stationary or wood_dig_in_reach(latest.pos, action.evidence))
                 and not self.threatened(action, latest, serial))
 
@@ -298,42 +332,86 @@ class Executor:
         finally:
             await self.lower_shield()
 
+    async def perform_pillar(self, action, snap):
+        base = tuple(action.evidence)
+        try:
+            await self.api.act("posture", {"jump": True})
+            deadline = time.monotonic() + 0.65
+            while time.monotonic() < deadline and not self._interrupted:
+                latest = self.observer.latest
+                if (self.observer.usable(latest) and latest.scope == snap.scope
+                        and latest.pos[1] >= base[1] + 1.01):
+                    break
+                self.observer.wake_status.set()
+                await asyncio.sleep(0.02)
+            if self._interrupted:
+                return {}
+            return await self.api.act("place", {"item": action.item, "pos": list(base)})
+        finally:
+            try:
+                await self.api.act("posture", {})
+            except GameError:
+                pass
+
+    async def precheck_walk(self, action, snap, origin):
+        terrain = Terrain(self.probe, snap, renewed=True)
+        for landing in map(tuple, action.route["waypoints"]):
+            if (unsafe_destination(snap, landing, probe=self.probe)
+                    or not await terrain.dry_step(origin, landing)):
+                return False
+            origin = landing
+        return origin == tuple(action.evidence)
+
     async def precheck(self, action, snap):
         point = tuple(action.evidence)
         if point and not self.probe.inside(snap, point):
             return False
         if (point and not action.emergency
-                and (action.name == "move_to" or action.verify in HELD_MOVEMENT | {"move"})
+                and (action.name == "move_to" or action.verify in HELD_MOVEMENT | {"move", "surface_move"})
                 and snap.scope[2] == "overworld"
                 and any(exposed is True and (not self.intentional(action) or ident != action.target_entity)
                         for ident, _, exposed in self.probe.archer_lanes(snap, stand_position(point)))):
             return False
-        passage = getattr(self.strategy, "mining_passage", None)
         home = cell(snap.pos)
-        in_passage = home in getattr(self.strategy, "passage_rooms", ())
+        passage = getattr(self.strategy, "mining_passage", None)
+        if passage and passage.origin != home:
+            passage = None
+        in_passage = bool(passage) or home in getattr(self.strategy, "passage_rooms", ())
         if in_passage and action.name == "control" and not action.emergency and action.verify in HELD_MOVEMENT | {"move"}:
             return False
         if action.route and tuple(action.route["origin"]) != home:
             return False
         if action.name == "move_to":
-            if passage and passage.origin == home and point == passage.landing:
+            if passage and point == passage.landing:
                 if not await self.strategy.passage_precheck(snap, action.name, point):
                     return False
-            elif in_passage and not action.emergency and not self.strategy.passage_walk_allowed(home, point):
+            elif (in_passage and not action.emergency
+                  and not self.strategy.passage_walk_allowed(home, point, building=bool(passage))):
+                # 只允许单步进入有掉落物的安全侧格，仍须通过下方的逐格复核。
+                if not (action.verify == "gain" and action.route and action.route["kind"] == "pickup"
+                        and tuple(map(tuple, action.route["waypoints"])) == (point,)):
+                    return False
+            if action.route and action.route["kind"] != "pathfinder":
+                return await self.precheck_walk(action, snap, home)
+            if action.route and action.route.get("waypoints") and not await self.precheck_walk(action, snap, home):
                 return False
-            if action.route:
-                terrain = Terrain(self.probe, snap, renewed=True)
-                origin = home
-                for landing in map(tuple, action.route["waypoints"]):
-                    body = await terrain.step(origin, landing, {})
-                    if body is None or not all(map(dry_air, body)) or unsafe_destination(snap, landing, probe=self.probe):
-                        return False
-                    origin = landing
-                return origin == point
+            if (in_passage and not action.emergency and point not in self.strategy.passage_links.get(home, ())
+                    and point != home and (not passage or point != passage.landing)):
+                body = await Terrain(self.probe, snap, renewed=True).step(home, point, {})
+                if body is None or not all(map(dry_air, body)):
+                    return False
+            renewed = ((action.route and action.route["kind"] == "pathfinder")
+                       or (action.verify == "gain" and point == home))
             return (bool(point) and (action.emergency or not unsafe_destination(snap, point, probe=self.probe))
-                    and (await self.probe.floor_check(snap, point)).safe)
+                    and (await self.probe.floor_check(snap, point, renewed=renewed)).safe)
+        if action.name == "control" and action.verify in {"surface_move", "surface_hold"}:
+            return await self.strategy.surface_precheck(snap, action, renewed=True)
+        if action.name == "control" and action.verify == "surface_air":
+            return (bool(snap.status.get("in_water") or snap.status.get("submerged"))
+                    and (action.emergency or self.strategy.surface_crossing is not None))
         if action.name == "control" and action.verify == "sprint":
-            return bool(point and await self.probe.sprint_args(snap, point) == action.args)
+            return (bool(point) and (not action.route or await self.precheck_walk(action, snap, home))
+                    and await self.probe.sprint_args(snap, point) == action.args)
         if action.name == "control" and action.verify == "evade":
             return bool(point and await self.probe.evade_args(snap, point) == action.args)
         if action.name == "control" and action.verify == "burst":
@@ -345,12 +423,29 @@ class Executor:
             return (bool(point) and (await self.probe.floor_check(snap, point)).safe
                     and await self.probe.step_up_clearance(snap, point))
         if action.name == "place":
+            if action.verify == "pillar":
+                x, y, z = point
+                floor, feet, head = await asyncio.gather(
+                    self.probe.block(snap, (x, y - 1, z), renewed=True),
+                    self.probe.block(snap, point, renewed=True),
+                    self.probe.block(snap, (x, y + 1, z), renewed=True),
+                )
+                return (snap.status.get("on_ground") is True
+                        and solid_ground(floor.get("name")) and floor.get("name") not in FALLING_BLOCKS
+                        and not wet_block(floor) and feet.get("name") in PASSABLE
+                        and head.get("name") in PASSABLE and not wet_block(feet) and not wet_block(head))
+            if action.verify == "scaffold":
+                return (bool(point) and eye_distance(snap, point) <= 4.1
+                        and await self.probe.place_check(snap, point, renewed=True, any_support=True))
             if action.verify == "mining_passage":
                 return (bool(point) and eye_distance(snap, point) <= 4.1
                         and wood_dig_in_reach(snap.pos, point)
                         and await self.strategy.passage_precheck(snap, action.name, point))
             if action.verify == "mining_seal":
                 return bool(point) and await self.strategy.mining_seal_allowed(snap, point, renewed=True)
+            if action.item in WORKSTATIONS:
+                return (bool(point) and eye_distance(snap, point) <= 4.1
+                        and await self.strategy.workstation_site_allowed(snap, point, renewed=True))
             return (bool(point) and eye_distance(snap, point) <= 4.1
                     and await self.probe.place_check(snap, point, renewed=True))
         if action.name == "dig":
@@ -362,22 +457,29 @@ class Executor:
                 await self.probe.refresh_mining_shelter(snap)
                 if not await self.probe.preserves_mining_shelter(snap, point):
                     return False
-            if (action.block in LOGS or action.block.endswith("_leaves")) and not wood_dig_in_reach(snap.pos, point):
+            if action.block in LOGS and not log_in_reach(snap.pos, point):
                 return False
-            if in_passage:
-                if not wood_dig_in_reach(snap.pos, point):
+            if action.block.endswith("_leaves") and not wood_dig_in_reach(snap.pos, point):
+                return False
+            if action.purpose == "passage_clearance":
+                if not await self.strategy.passage_precheck(snap, action.name, point):
                     return False
-                if (self.strategy.placed_stations.get(point) != action.block
-                        and not await self.strategy.passage_ore_face(snap, point, renewed=True)):
-                    return False
-            if action.verify == "break_ore" and math.dist(snap.pos, point) > 4:
+            elif in_passage and not await self.strategy.passage_cut_allowed(
+                    snap, point, action.block, renewed=True, step=passage):
+                return False
+            if (math.dist(snap.pos, point) > MINERAL_DIG_FOOT_RANGE
+                    and (action.block in MINE_ORES or (action.verify in BLOCK_BREAKS and action.item in PLANKS))):
                 return False
             block = await self.probe.block(snap, point, renewed=True)
+            tool_fallback = action.purpose == "tool_fallback"
             if (block.get("name") != action.block or block.get("diggable") is False
-                    or block.get("harvest_tool_ok") is False
+                    or (block.get("harvest_tool_ok") is False and not tool_fallback)
                     or (action.block.endswith("_leaves") and wet_block(block))):
                 return False
-            if (action.verify == "break_ore" or action.block in MINE_ORES
+            if action.block in WORKSTATIONS:
+                return await self.strategy.work_block_reachable(snap, point, renewed=True)
+            if (action.block in MINE_ORES
+                    or (action.verify in BLOCK_BREAKS and action.item in PLANKS)
                     or (self.probe.cube_batch and action.item == "@stone")):
                 return await self.strategy.safe_ore_face(snap, point)
             above = await self.probe.block(snap, (point[0], point[1] + 1, point[2]))
@@ -401,7 +503,7 @@ class Executor:
             return "skipped"
         before = {
             "count": stock(count_items(inventory), action.item), "food": snap.status.get("food"),
-            "pos": snap.pos, "submerged": snap.status.get("submerged"),
+            "pos": snap.pos, "submerged": snap.status.get("submerged"), "oxygen": snap.status.get("oxygen", 20),
             "server": snap.scope[1], "dimension": snap.scope[2], "death": snap.scope[3],
         }
         if not await self.precheck(action, snap):
@@ -410,7 +512,8 @@ class Executor:
             if action.route:
                 await self.reject_route(action, "动作前复核发现站位或方块变化", 5)
             else:
-                self.probe.defer(action.name, action_key(action), 1 if action.emergency else 25)
+                self.probe.defer("surface_hold" if action.verify == "surface_hold" else action.name,
+                             action_key(action), 1 if action.emergency else 25)
             await self.journal.event("前置检查未通过", 动作=action.name, 说明=action.summary, 坐标=action.evidence)
             return "blocked"
         entry = {"action": action.serialize(), "before": before}
@@ -421,6 +524,7 @@ class Executor:
         self.pending[ident] = entry
         self.active = action, snap.scope, serial
         self._interrupted = False
+        self._off_route = False
         response = None
         error = None
         start = time.monotonic()
@@ -431,8 +535,13 @@ class Executor:
             try:
                 if self.shield_scope is not None:
                     await self.lower_shield()
-                request = self.raise_shield(action, snap) if action.verify == "shield" else self.api.act(action.name, action.args)
-                response = await asyncio.wait_for(request, min(20, max(0.01, deadline - time.monotonic())))
+                if action.verify == "pillar":
+                    request = self.perform_pillar(action, snap)
+                else:
+                    request = (self.raise_shield(action, snap) if action.verify == "shield"
+                               else self.api.act(action.name, action.args))
+                wait = action_wait_seconds(action.name, action.args)
+                response = await asyncio.wait_for(request, min(wait, max(0.01, deadline - time.monotonic())))
             except TimeoutError:
                 error = GameError("action_timeout", unknown=True)
             except GameError as exc:
@@ -444,7 +553,7 @@ class Executor:
                                if key in receipt}
                 if diagnostics:
                     self.journal.trace("移动回执", 编号=ident, **diagnostics)
-            if action.verify == "break_log" and response and "dig_ms" in response:
+            if action.verify in BLOCK_BREAKS and action.item in LOGS and response and "dig_ms" in response:
                 self.journal.trace("采木回执", 编号=ident, 工具=response.get("tool"), 挖掘毫秒=response["dig_ms"])
             if action.name == "attack" and action.verify != "target_attack" and response is not None:
                 await self.journal.event("攻击回执", 编号=ident, 实体=action.target_entity,
@@ -498,6 +607,9 @@ class Executor:
                     or (response is not None and (response.get("interrupted_by") or self._interrupted))):
                 await self.finish(ident, action, "已中断")
                 return "interrupted"
+            if self._off_route:
+                entry["off_route"] = True
+                return "pending"
             if error:
                 move_failure = action.name == "move_to" and error.code in {"path_not_found", "stalled", "timeout"}
                 unloaded = move_failure and error.details.get("target_unloaded") is True
@@ -518,6 +630,9 @@ class Executor:
                 if time.monotonic() >= deadline:
                     return "pending"
                 verdict = await self.verify(action, before, response, snap, observed_after)
+                if self._off_route:
+                    entry["off_route"] = True
+                    return "pending"
                 if verdict is True:
                     await self.finish(ident, action, "已确认", elapsed=time.monotonic() - start)
                     return "success"
@@ -530,8 +645,8 @@ class Executor:
                     self.observer.invalidate_inventory()
             reason = "未确认在目标格落地" if action.verify == "move" else None
             retry_after = None
-            if action.name == "move_to" and action.verify == "gain" and action.item in LOGS:
-                reason, retry_after = "原木未入包", 1
+            if action.name == "move_to" and action.verify == "gain":
+                reason = "掉落物未入包"
             if action.name == "attack":
                 reason = response.get("stop_reason")
                 if action.verify == "combat" and reason in {"max_hits", "out_of_reach"}:
@@ -539,8 +654,11 @@ class Executor:
             latest = self.observer.latest
             if (action.name == "move_to" and not action.emergency and latest and latest.scope == snap.scope
                     and latest.pos and cell(latest.pos) == cell(before["pos"])
+                    and action.evidence != cell(before["pos"])
                     and math.dist(latest.pos, before["pos"]) < 0.12):
                 self.probe.record_stalled_move(before["pos"], action.evidence)
+            if action.verify == "surface_hold":
+                await self.interrupt()
             await self.finish(ident, action, "未确认效果", reason=reason, retry_after=retry_after)
             return "failed"
         finally:
@@ -564,10 +682,15 @@ class Executor:
                     self.strategy.furnaces[tuple(action.evidence)] = time.monotonic(), receipt
                     return True
                 return False
-            if kind in {"break_ore", "break_log"} or (kind == "dig" and not action.item):
+            if kind in BLOCK_BREAKS | {"dig"}:
+                if kind == "dig" and action.item:
+                    inventory = await self.observer.inventory(snap)
+                    if stock(count_items(inventory), action.item) - before["count"] < action.amount:
+                        return False
                 block = await self.probe.block(snap, tuple(action.evidence), renewed=True)
-                return block.get("name") in AIR if block else None
-            if kind in {"gain", "spend", "held", "dig", "armor", "park_pick", "fresh_pick", "offhand", "stash_spare_pick"}:
+                name = block.get("name")
+                return bool(name in AIR or (action.block and name != action.block)) if name else None
+            if kind in {"gain", "spend", "held", "armor", "park_pick", "fresh_pick", "offhand", "stash_spare_pick"}:
                 inventory = await self.observer.inventory(snap)
                 after = stock(count_items(inventory), action.item)
                 if kind == "held":
@@ -587,19 +710,8 @@ class Executor:
                     return (inventory.get("armor", {}).get("feet") or {}).get("name") == action.item
                 if kind == "spend":
                     return before["count"] - after >= action.amount
-                if kind == "dig" and action.item == "raw_iron":
-                    if after - before["count"] < action.amount:
-                        return False
-                    block = await self.probe.block(snap, tuple(action.evidence), renewed=True)
-                    return block.get("name") != action.block if block.get("name") else None
-                if after - before["count"] >= action.amount:
-                    return True
-                if kind != "dig":
-                    return False
-                block = await self.probe.block(snap, tuple(action.evidence), renewed=True)
-                # 方块已消失但物品未入包，交回规划器查询掉落物。
-                return False if block else None
-            if kind in {"place", "mining_passage", "mining_seal"}:
+                return after - before["count"] >= action.amount
+            if kind in {"place", "pillar", "scaffold", "mining_passage", "mining_seal"}:
                 block = await self.probe.block(snap, tuple(action.evidence), renewed=True)
                 return block.get("name") == action.item if block else None
             if kind == "combat":
@@ -618,7 +730,7 @@ class Executor:
                            for swing in receipt.get("hits", ()))
             if kind == "shield":
                 return receipt.get("blocked_ms", 0) > 0
-            if kind in {"move", "food", "control"} | HELD_MOVEMENT:
+            if kind in {"move", "food", "control", "surface_move", "surface_air"} | HELD_MOVEMENT:
                 if observed_after is None:
                     observed_after = self.observer.clock()
                 status = await self.observer.status_after(snap.scope, observed_after)
@@ -628,7 +740,7 @@ class Executor:
                     latest = self.observer.latest
                     if latest and latest.scope == snap.scope and latest.status is status:
                         self.retreat_sample = latest
-                if kind in HELD_MOVEMENT:
+                if kind in HELD_MOVEMENT - {"surface_hold"}:
                     progress = sprint_progress if kind == "sprint" else evade_progress
                     advance = progress(before["pos"], action.evidence, status)
                     if advance is not None and advance >= (0.45 if kind == "sprint" else 0.22):
@@ -639,6 +751,24 @@ class Executor:
                                            续接="forward" in held.get("keys", ()))
                         return True
                     return False
+                if kind == "surface_air":
+                    return (status.get("oxygen", 20) > before.get("oxygen", 20)
+                            or (before["submerged"] and status.get("submerged") is False)
+                            or (not status.get("in_water") and not status.get("submerged")))
+                if kind in {"surface_move", "surface_hold"}:
+                    pos = position(status.get("pos"))
+                    if not pos or not before["pos"]:
+                        return False
+                    target = stand_position(action.evidence)[::2]
+                    advance = math.dist(before["pos"][::2], target) - math.dist(pos[::2], target)
+                    held = snap.status.get("held_controls") or {}
+                    self.journal.trace("水面通行进度", 坐标=pos, 位移=round(advance, 2), 水中=status.get("in_water"),
+                                       血量=status.get("health"), 氧气=status.get("oxygen"),
+                                       续接=kind == "surface_hold" and "forward" in held.get("keys", ()))
+                    arrived = (cell(pos)[::2] == tuple(action.evidence)[::2]
+                               and pos[1] >= action.evidence[1] - 0.06
+                               and not status.get("in_water") and not status.get("submerged"))
+                    return advance >= 0.12 or arrived
                 if kind == "move":
                     pos = position(status.get("pos"))
                     passage = getattr(self.strategy, "mining_passage", None)
@@ -658,38 +788,60 @@ class Executor:
     async def finish(self, ident, action, status, *, reason=None, elapsed=None, retry_after=None):
         outcome = {"状态": status, "原因": reason, "耗时": elapsed}
         entry = self.pending.get(ident)
-        if status == "已确认" and entry and action.verify in {"break_ore", "break_log"}:
+        if (status != "已确认" and entry and self.strategy
+                and action.name == "move_to" and reason in {"path_not_found", "stalled", "timeout"}):
+            self.strategy.note_navigation_failure(action, entry["before"].get("pos"), reason)
+        if status == "已确认" and entry and action.verify in BLOCK_BREAKS:
             self.strategy.record_mined_drop(action, entry["before"]["count"])
-            if action.verify == "break_ore" and self.strategy.vein_item:
+            if action.block in MINE_ORES and self.strategy.vein_item:
                 outcome["矿脉"] = {"item": self.strategy.vein_item, "points": sorted(self.strategy.vein_frontier)}
         await self.journal.finish_action(ident, outcome)
         if status == "已确认":
-            self.strategy.record_station_action(action)
+            self.strategy.record_station_action(action, entry["before"]["count"] if entry else 0)
             self.strategy.record_passage_action(action, entry["before"].get("pos") if entry else None)
-            if action.name == "move_to" and action.item in LOGS:
-                self.probe.defer("log_pickup_stand", tuple(action.evidence))
+            if action.name == "move_to" and action.verify == "gain":
+                self.probe.invalidate_drops()
             if action.name in {"dig", "place"}:
                 self.probe.clear_stalled_moves()
             if action.verify == "stash_spare_pick":
                 self.strategy.stored_spare_pick = action.item
-        if status == "已确认" and action.verify == "dig" and action.item == "raw_iron":
-            self.confirmed_iron = True
+        if status == "已确认" and action.name == "dig" and (ore := MINE_ORES.get(action.block)):
+            if action.item == ore[0]:
+                self.confirmed_ore_breaks.add(action.item)
         self.pending.pop(ident, None)
         self.recovery_started.pop(ident, None)
+        if (action.name == "move_to" and action.verify == "gain" and status in {"未确认效果", "中断后未确认效果"}
+                and not (entry and entry.get("off_route"))):
+            drop = tuple(action.route["target"]) if action.route else action.evidence
+            key = action.drop_entity if action.drop_entity is not None else (action.item, drop)
+            self.probe.defer("pickup", key, 12)
+            self.probe.invalidate_drops()
+            return
         if (status != "已确认" and action.verify not in {"target_attack", "ghast_deflect"}
                 and not (action.emergency and action.verify in HELD_MOVEMENT and status == "未确认效果")):
             if action.verify == "sprint" and not action.emergency:
                 self.probe.defer("sprint", (), 1)
             if action.verify != "defensive_hit":
-                cooldown = (1 if action.emergency else 30) if retry_after is None else retry_after
+                if action.emergency or action.verify in {"surface_move", "surface_hold", "surface_air"}:
+                    cooldown = 1
+                elif action.purpose == "stair_clearance":
+                    # A stair edit is a short-lived terrain probe. Re-read the
+                    # block soon instead of treating one stale verification as
+                    # a permanent obstacle for the whole upward route.
+                    cooldown = 3
+                else:
+                    cooldown = 30
+                if retry_after is not None:
+                    cooldown = retry_after
                 if action.route:
                     await self.reject_route(action, reason or status, cooldown)
                 else:
-                    self.probe.defer(action.name, action_key(action), cooldown)
+                    self.probe.defer("surface_hold" if action.verify == "surface_hold" else action.name,
+                                     action_key(action), cooldown)
 
     async def reconcile(self, snap):
         for ident, entry in list(self.pending.items()):
-            action = Action(**entry["action"])
+            action = recorded_action(entry)
             if not same_world(entry["before"], snap.scope):
                 await self.finish(ident, action, "世界变化后重新规划")
                 continue
@@ -700,6 +852,9 @@ class Executor:
                 if not await self.interrupt():
                     return
                 self.recovery_started[ident] = time.monotonic()
+            if entry.get("off_route"):
+                await self.finish(ident, action, "中断后未确认效果", reason="偏离已核对路线")
+                continue
             self.observer.invalidate_inventory()
             verdict = await self.verify(action, entry["before"], {}, snap)
             if verdict is True:

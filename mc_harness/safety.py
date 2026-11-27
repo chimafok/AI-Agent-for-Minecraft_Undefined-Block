@@ -121,11 +121,17 @@ def approaching_hostile(snap, target, *, ignore_archers=False, ignore=None, scre
     return False
 
 
+def low_oxygen(status, threshold=8):
+    oxygen = status.get("oxygen")
+    return (bool(status.get("in_water") or status.get("submerged"))
+            and isinstance(oxygen, (int, float)) and oxygen <= threshold)
+
+
 def danger(snap, probe, *, ignore=None, protected_burn=False):
     status = snap.status
     if status.get("in_lava") or (status.get("on_fire") and not protected_burn):
         return "岩浆或着火"
-    if status.get("submerged") and status.get("oxygen", 20) <= 8:
+    if low_oxygen(status):
         return "缺氧"
     if snap.pos and not probe.inside(snap, snap.pos, 1):
         return "接近活动边界"

@@ -3,12 +3,51 @@
 const path = require('node:path')
 const BOW_MOBS = new Set(['skeleton', 'stray', 'bogged', 'parched'])
 
+function limitLongMoves (bot, session) {
+  const pathfinder = bot.pathfinder
+  const goto = pathfinder?.goto
+  if (!goto || goto.dryLongMove) return
+  const walk = async function (goal, ...args) {
+    const origin = bot.entity?.position.floored()
+    const movements = pathfinder.movements
+    if (session.busy?.name !== 'move_to' || !movements || !origin ||
+        !(Math.hypot(goal.x - origin.x, goal.z - origin.z) > 24)) {
+      return goto.call(this, goal, ...args)
+    }
+    const water = bot.registry.blocksByName.water?.id
+    const saved = {
+      allowParkour: movements.allowParkour,
+      allowSprinting: movements.allowSprinting,
+      maxDropDown: movements.maxDropDown,
+      infiniteLiquidDropdownDistance: movements.infiniteLiquidDropdownDistance,
+      liquidCost: movements.liquidCost,
+      blocksToAvoid: movements.blocksToAvoid,
+    }
+    Object.assign(movements, {
+      allowParkour: false,
+      allowSprinting: false,
+      maxDropDown: 1,
+      infiniteLiquidDropdownDistance: false,
+      liquidCost: 100,
+      blocksToAvoid: new Set(water === undefined ? saved.blocksToAvoid : [...saved.blocksToAvoid, water]),
+    })
+    try {
+      return await goto.call(this, goal, ...args)
+    } finally {
+      Object.assign(movements, saved)
+    }
+  }
+  walk.dryLongMove = true
+  pathfinder.goto = walk
+}
+
 exports.create = (session, options) => {
   const direct = require(path.join(options.apiDir, 'src', 'readiness', 'direct.js')).create(session)
   return {
     ...direct,
     attach (bot) {
       direct.attach(bot)
+      bot.on('spawn', () => limitLongMoves(bot, session))
       const tracked = new Set()
       const drawing = new Set()
       const charging = new Set()

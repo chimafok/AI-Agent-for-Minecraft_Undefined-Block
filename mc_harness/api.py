@@ -20,6 +20,13 @@ ACTIONS = {
 }
 
 
+def action_wait_seconds(name, args):
+    milliseconds = (args or {}).get("timeout") if name == "move_to" else None
+    if type(milliseconds) is int:
+        return max(20, min(milliseconds, 60_000) / 1000 + 2)
+    return 20
+
+
 class GameClient:
     def __init__(self, url, username, password, *, transport=None, trust_env=True):
         self.url = url.rstrip("/")
@@ -40,9 +47,11 @@ class GameClient:
         for client in (self._read, self._monitor, self._action, self._interrupt):
             await client.aclose()
 
-    async def _request(self, client, method, name, args=None):
+    async def _request(self, client, method, name, args=None, *, timeout=None):
         headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
         kwargs = {"params": args} if method == "GET" else {"json": args or {}}
+        if timeout is not None:
+            kwargs["timeout"] = timeout
         try:
             response = await client.request(method, f"{self.url}/{name}", headers=headers, **kwargs)
             data = response.json()
@@ -86,7 +95,8 @@ class GameClient:
     async def act(self, name, args=None):
         if name not in ACTIONS:
             raise ValueError("动作不在允许清单内")
-        return self._result(await self._request(self._action, "POST", name, args))
+        timeout = max(25, action_wait_seconds(name, args) + 2)
+        return self._result(await self._request(self._action, "POST", name, args, timeout=timeout))
 
     async def stop(self):
         return self._result(await self._request(self._interrupt, "POST", "stop"))

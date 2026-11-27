@@ -9,10 +9,11 @@ import httpx
 
 from .api import GameClient
 from .journal import Journal
+from .minerals import MINE_ORES
 from .model import Advisor
 from .probe import Boundary, Probe
 from .runtime import Runtime
-from .strategy import RECIPES, stock
+from .strategy import RECIPES, STAIR_ROCK, pick_choices, stock
 from .world import Observer
 
 
@@ -112,6 +113,9 @@ class DemoWorld:
             block = self.blocks.pop(point, None)
             if block is None:
                 return self.error("nothing_to_dig")
+            _, tier = MINE_ORES.get(block, ("", int(block in STAIR_ROCK)))
+            if tier:
+                self.held = next((pick for pick in reversed(pick_choices(tier)) if self.bag[pick]), None)
             output = {"stone": "cobblestone", "iron_ore": "raw_iron"}.get(block, block)
             self.bag[output] += 1
             if output == "cobblestone":
