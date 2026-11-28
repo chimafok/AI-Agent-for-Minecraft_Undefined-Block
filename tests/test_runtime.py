@@ -1854,6 +1854,78 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn((5, 65, 1), strategy.vein_frontier)
         self.assertNotIn(ore, strategy.vein_frontier)
 
+    def test_clearance_ore_queues_its_vein_behind_the_active_mineral(self):
+        strategy = Strategy(SimpleNamespace(), SimpleNamespace(), enclosed_mining=True)
+        strategy.queue_vein("raw_iron", {(1, 64, 0)})
+        point = (2, 64, 0)
+        action = strategy.dig_action(point, "coal_ore", "coal", "采煤", purpose="passage_clearance")
+        strategy.record_mined_drop(action, 0)
+        self.assertEqual(strategy.vein_item, "raw_iron")
+        self.assertEqual(len(strategy.pending_veins["coal"]), 26)
+        self.assertIn((3, 65, 1), strategy.pending_veins["coal"])
+        self.assertNotIn(point, strategy.pending_veins["coal"])
+
+    async def test_new_passage_side_ores_share_the_vein_stock_rules(self):
+        home, stand = (0, 64, 0), (1, 64, 0)
+        iron = (1, 64, -1)
+        blocks = {home: "air", (0, 65, 0): "air", stand: "air", (1, 65, 0): "air",
+                  iron: "iron_ore", (1, 65, -1): "air", (1, 64, 1): "coal_ore", (1, 65, 1): "copper_ore"}
+
+        async def observe(_, args):
+            return {"name": blocks.get(tuple(args["pos"]), "stone")}
+
+        api = SimpleNamespace(session=1, observe=observe)
+        observer = Observer(api)
+        observer.publish({"pos": stand_position(stand), "dimension": "overworld", "on_ground": True})
+        snap = observer.latest
+        probe = Probe(api)
+        probe.enter(snap)
+        strategy = Strategy(api, probe, enclosed_mining=True)
+        strategy.enter(snap)
+        entry = move(stand, "进入已核对的矿道", purpose="passage_entry")
+        strategy.record_passage_action(entry, stand_position(home))
+        self.assertTrue(strategy.has_vein_work(snap))
+        inventory = {"held": {"name": "iron_pickaxe"}}
+        bag = Counter(iron_pickaxe=1, coal=32)
+        await strategy.queue_passage_side_ores(snap, bag)
+        self.assertEqual(strategy.vein_item, "raw_iron")
+        self.assertEqual(strategy.vein_frontier, {iron})
+        self.assertFalse(strategy.pending_veins)
+        action = await strategy.finish_vein(snap, inventory, bag)
+        self.assertEqual((action.name, action.evidence, action.purpose), ("dig", iron, "vein_collection"))
+        self.assertTrue(await Executor(api, observer, probe, None, strategy).precheck(action, snap))
+        strategy.record_passage_action(entry, stand_position(home))
+        self.assertFalse(strategy.passage_sides)
+
+    async def test_stack_of_ore_can_use_a_previous_cut_as_new_floor(self):
+        home, ore, floor = (28, 45, -36), (28, 45, -37), (28, 44, -37)
+        blocks = {home: "air", (28, 46, -36): "air", (28, 46, -37): "air", ore: "iron_ore", floor: "air"}
+
+        async def observe(_, args):
+            return {"name": blocks.get(tuple(args["pos"]), "stone")}
+
+        api = SimpleNamespace(session=1, observe=observe)
+        observer = Observer(api)
+        observer.publish({"pos": stand_position(home), "dimension": "overworld", "on_ground": True})
+        snap = observer.latest
+        probe = Probe(api)
+        probe.enter(snap)
+        strategy = Strategy(api, probe, enclosed_mining=True)
+        cut = strategy.dig_action(floor, "iron_ore", "raw_iron", "采铁", purpose="vein_collection")
+        strategy.record_passage_action(cut, stand_position(home))
+        strategy.queue_vein("raw_iron", {ore})
+        inventory = {"held": {"name": "stone_pickaxe"}}
+        bag = Counter(stone_pickaxe=1, cobblestone=1)
+        executor = Executor(api, observer, probe, None, strategy)
+        fill = await strategy.finish_vein(snap, inventory, bag)
+        self.assertEqual((fill.name, fill.evidence, fill.item), ("place", floor, "cobblestone"))
+        self.assertTrue(await executor.precheck(fill, snap))
+        blocks[floor] = fill.item
+        probe.invalidate(floor)
+        action = await strategy.finish_vein(snap, inventory, bag)
+        self.assertEqual((action.name, action.evidence, action.purpose), ("dig", ore, "vein_collection"))
+        self.assertTrue(await executor.precheck(action, snap))
+
     async def test_copper_and_stocked_minerals_can_be_cleared_from_a_required_passage(self):
         home, blocker, target = (0, 64, 0), (1, 65, 0), (6, 64, 0)
         for ore, item, count in (("copper_ore", "raw_copper", 0), ("iron_ore", "raw_iron", 64)):

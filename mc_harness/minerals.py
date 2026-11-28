@@ -36,3 +36,12 @@ def follows_vein(item, quantity):
     if item in VEIN_NEVER:
         return False
     return item in VEIN_ALWAYS or quantity < VEIN_FOLLOW_LIMIT
+
+
+def vein_neighbors(point):
+    x, y, z = point
+    return {
+        (x + dx, y + dy, z + dz)
+        for dx in (-1, 0, 1) for dy in (-1, 0, 1) for dz in (-1, 0, 1)
+        if (dx, dy, dz) != (0, 0, 0)
+    }

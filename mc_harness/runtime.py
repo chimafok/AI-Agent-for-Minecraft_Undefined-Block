@@ -469,7 +469,7 @@ class Runtime:
                         outcome = "全部计分路线完成"
                         break
                     quantity = stock(bag, self.goal) if self.goal else 0
-                    if (boots_diamonds_needed and (not quantity or self.strategy.vein_frontier)
+                    if (boots_diamonds_needed and (not quantity or self.strategy.has_vein_work(current))
                             and bag["diamond"] != last_diamond_count):
                         last_diamond_count = bag["diamond"]
                         await self.journal.event("合成材料进度", 物品="diamond", 数量=last_diamond_count,
@@ -481,7 +481,7 @@ class Runtime:
                         if new:
                             noticed_diamonds.update((current.scope, point) for _, point in new)
                             await self.journal.event("发现钻石矿", 数量=len(new), 最近坐标=new[0][1])
-                    if (not preparing_shield and not self.strategy.vein_frontier
+                    if (not preparing_shield and not self.strategy.has_vein_work(current)
                             and (quantity or self.advancement in self.completed)):
                         pickup = await self.strategy.recover_stations(current, inventory, bag)
                         reclaim = pickup or await self.strategy.reclaim_station(current, inventory, finishing=True)
@@ -521,7 +521,7 @@ class Runtime:
                     else:
                         selected, source = next(iter(candidates), None), "规则"
                     if selected is None:
-                        if not preparing_shield and not self.strategy.vein_frontier and (
+                        if not preparing_shield and not self.strategy.has_vein_work(current) and (
                                 (self.goal and stock(bag, self.goal)) or self.advancement in self.completed):
                             continue
                         if self.strategy.mining_route_blocked and not self.strategy.waiting_for_furnace:

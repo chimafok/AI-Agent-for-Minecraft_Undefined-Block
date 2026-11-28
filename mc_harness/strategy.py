@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass, field, replace
 from .api import GameError
 from .minerals import (
     MINERAL_COMPANION_ITEMS, MINERAL_DROPS, MINERAL_FACE_REACH, MINERAL_FUEL_RESERVE, MINERAL_SEARCH_LEVEL,
-    MINERAL_TARGETS, MINE_ORES, follows_vein,
+    MINERAL_TARGETS, MINE_ORES, follows_vein, vein_neighbors,
 )
 from .navigation import (
     DIG_COST, HORIZONTAL_RANGE, LEAF_COST, PLACE_COST, STEP_COST, WALK_COST,
@@ -306,6 +306,7 @@ class Strategy:
         self.drop_search = None, set()
         self.vein_item = None
         self.vein_frontier = set()
+        self.pending_veins = {}
         self.mining_targets = {}
         self.mining_route = None
         self.mining_supply = None
@@ -317,6 +318,7 @@ class Strategy:
         self.surface_landing = None
         self.passage_rooms = set()
         self.passage_air = set()
+        self.passage_sides = {}
         self.excavated_cells = {}
         self.passage_links = {}
         self.blocked_mining_stands = set()
@@ -345,6 +347,7 @@ class Strategy:
             self.mined_drops.clear()
             self.vein_item = None
             self.vein_frontier.clear()
+            self.pending_veins.clear()
             self.mining_targets.clear()
             self.mining_route = None
             self.mining_supply = None
@@ -356,6 +359,7 @@ class Strategy:
             self.surface_landing = None
             self.passage_rooms.clear()
             self.passage_air.clear()
+            self.passage_sides.clear()
             self.excavated_cells.clear()
             self.passage_links.clear()
             self.blocked_mining_stands.clear()
@@ -427,7 +431,11 @@ class Strategy:
                 return []
             else:
                 self.mining_supply = None
-        if self.vein_frontier:
+        await self.queue_passage_side_ores(snap, bag)
+        while self.vein_frontier or self.pending_veins:
+            if not self.vein_frontier:
+                self.vein_item = next(iter(self.pending_veins))
+                self.vein_frontier = self.pending_veins.pop(self.vein_item)
             if (follows_vein(self.vein_item, bag[self.vein_item])
                     and (action := await self.finish_vein(snap, inventory, bag))):
                 return [Candidate("采相邻矿物", self.keep_highest_pick_in_offhand(action, inventory, bag), 1000)]
@@ -2207,6 +2215,31 @@ class Strategy:
         return any(name in PASSABLE for name in names) and (
             not self.probe.cube_batch or await self.probe.clear_mining_face(snap, point, origin=origin))
 
+    def has_vein_work(self, snap):
+        return bool(self.vein_frontier or self.pending_veins
+                    or (self.passage_sides and self.passage_sides.get(cell(snap.pos))))
+
+    def queue_vein(self, item, points):
+        if not self.vein_frontier:
+            self.vein_item = item
+            self.vein_frontier.update(self.pending_veins.pop(item, ()))
+        if self.vein_item == item:
+            self.vein_frontier.update(points)
+        else:
+            self.pending_veins.setdefault(item, set()).update(points)
+
+    async def queue_passage_side_ores(self, snap, bag):
+        if not self.passage_sides:
+            return
+        points = sorted(self.passage_sides.pop(cell(snap.pos), ()),
+                        key=lambda point: (eye_distance(snap, point), point))
+        if not points:
+            return
+        blocks = await asyncio.gather(*(self.probe.block(snap, point) for point in points))
+        for point, block in zip(points, blocks):
+            if (mineral := MINE_ORES.get(block.get("name"))) and follows_vein(mineral[0], bag[mineral[0]]):
+                self.queue_vein(mineral[0], (point,))
+
     def record_mined_drop(self, action, before_count):
         point = tuple(action.evidence)
         if action.item:
@@ -2223,20 +2256,8 @@ class Strategy:
         if self.mining_targets.get(item) == (action.block, point):
             self.mining_targets.pop(item)
         self.vein_frontier.discard(point)
-        route_target = action.route and tuple(action.route["target"]) == point
-        clearance = action.purpose in {"route_clearance", "stair_clearance"} or (
-            action.purpose == "passage_clearance" and not route_target)
-        if not self.controlled_collection or not follows_vein(item, before_count + action.amount) or clearance:
-            return
-        if self.vein_frontier and self.vein_item != item:
-            return
-        self.vein_item = item
-        x, y, z = point
-        self.vein_frontier.update(
-            (x + dx, y + dy, z + dz)
-            for dx in (-1, 0, 1) for dy in (-1, 0, 1) for dz in (-1, 0, 1)
-            if (dx, dy, dz) != (0, 0, 0)
-        )
+        if self.controlled_collection and follows_vein(item, before_count + action.amount):
+            self.queue_vein(item, vein_neighbors(point))
 
     async def recover_mined_drops(self, snap, bag):
         now = time.monotonic()
@@ -2603,9 +2624,9 @@ class Strategy:
         opened = self.passage_air | (state.opened if state else frozenset())
 
         def protected(point):
-            return point in opened or self.passage_cell_protected(point)
+            return point in opened or self.passage_cell_protected(point, excavated=point != floor)
 
-        # Only verified passage openings can be shared. Other protected openings cannot be filled.
+        # A past cut can become a floor unless it is part of a passage or stand.
         if protected(floor) or any(protected(point) and point not in opened for point in roofs):
             return None
         for point in shell:
@@ -2736,6 +2757,11 @@ class Strategy:
                 self.probe.visited_stands.update(map(tuple, action.route.get("waypoints", ())))
         if action.name == "move_to" and action.purpose == "passage_entry" and start and point:
             home = cell(start)
+            if (self.controlled_collection and point not in self.passage_links.get(home, ())
+                    and abs(point[0] - home[0]) + abs(point[2] - home[2]) == 1
+                    and abs(point[1] - home[1]) <= 1):
+                _, _, sides, _, _ = MiningPassage(home, point).layout()
+                self.passage_sides.setdefault(point, set()).update(sides)
             self.passage_rooms.update((home, point))
             self.passage_links.setdefault(home, set()).add(point)
             self.passage_links.setdefault(point, set()).add(home)

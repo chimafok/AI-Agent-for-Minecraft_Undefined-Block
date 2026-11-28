@@ -130,6 +130,9 @@ class Executor:
         if restored_vein:
             self.strategy.vein_item = restored_vein["item"]
             self.strategy.vein_frontier.update(map(tuple, restored_vein["points"]))
+            self.strategy.pending_veins.update(
+                (item, set(map(tuple, points))) for item, points in restored_vein.get("pending", {}).items()
+            )
         elif last_ore:
             _, entry, action = last_ore
             self.strategy.record_mined_drop(action, entry["before"]["count"])
@@ -797,6 +800,10 @@ class Executor:
             self.strategy.record_mined_drop(action, entry["before"]["count"])
             if action.block in MINE_ORES and self.strategy.vein_item:
                 outcome["矿脉"] = {"item": self.strategy.vein_item, "points": sorted(self.strategy.vein_frontier)}
+                if self.strategy.pending_veins:
+                    outcome["矿脉"]["pending"] = {
+                        item: sorted(points) for item, points in self.strategy.pending_veins.items()
+                    }
         await self.journal.finish_action(ident, outcome)
         if status == "已确认":
             self.strategy.record_station_action(action, entry["before"]["count"] if entry else 0)
