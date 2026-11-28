@@ -1,6 +1,6 @@
 # Minecraft 竞赛 Harness 优化设计
 
-本文记录体系设计与验收计划。已实现的行为、复测命令与实测结果见 [开发与测试指南](development.md)。
+本文说明 `coryn/mc-api-v1.3.21` 的体系设计、采矿实现与验收计划。运行命令和实测记录见 [开发与测试指南](development.md)。
 
 **用一个 Bot 在 Minecraft Java Edition 1.21.11 自主跑完整场，优先活下来，再把可取得的计分进度做完。** 新版采用 `ds/new-model` 的共享快照、十三项模块职责、唯一仲裁器和三类动作互斥。程序根据赛服观察决定大部分工作，Qwen 在规则遇到分岔或卡关时帮忙选一个下一步。
 
@@ -8,12 +8,12 @@
 
 | 条件 | 设计基准 |
 | --- | --- |
-| 游戏与接口 | Minecraft Java Edition **1.21.11**。正式服与测试服使用最新版公开赛事 API，已核对的上游版本为 **1.3.16**。每场测试记录实际部署版本。 |
+| 游戏与接口 | Minecraft Java Edition **1.21.11**，联调基准为公开赛事 API **v1.3.21**。每场测试记录实际部署版本。 |
 | 赛制 | 按草案 v2 规划 8 小时计分。游戏表现 60 分、工程评审 40 分。岛屿范围与条件式计分项以该场设定为准。 |
 | 模型 | AIA 的 `qwen3.6-35b-a3b` 非思考模式。目标 **1 秒**，决策最多等 **3 秒**，全程同时最多 **1 个在途请求**，总 Token 无限额。 |
 | 工程 | Python 单程序，四条通道在内部协作。一人维护。参考分支的架构、策略和测试经验，在 `codex/harness-from-scratch` 独立实现。 |
 
-架构依据固定在 `ds/new-model` 提交 `bcd0c95`，并对照模块及真机错误清单。另核对最新提交 `8bc4da8` 的扫描成本修订。上一版仍可作为四条通道和恢复设计的对照。[分支架构文档](https://github.com/chimafok/AI-Agent-for-Minecraft_Undefined-Block/blob/bcd0c95b598446dc00e3a9d24d9c8ebc4c4feba2/docs/MODULE_ARCHITECTURE.md) · [最新扫描修订](https://github.com/chimafok/AI-Agent-for-Minecraft_Undefined-Block/commit/8bc4da8e6801ce58951f296ab243e60921034dc3) · [真机错误清单](https://github.com/chimafok/AI-Agent-for-Minecraft_Undefined-Block/blob/bcd0c95b598446dc00e3a9d24d9c8ebc4c4feba2/docs/ERRORS_2026-11-19.md) · [草案 v2](https://github.com/Zyzzyva0381/mc-agent-api/blob/1ba4c9efd9401c79a76d9a8e15920d2fb4b31780/docs/RULES.md) · [上一版设计](archive/initial-design.md)
+架构以 `ds/new-model` 的 `bcd0c95` 为设计参考，结合真机错误清单与后续的扫描成本修订。初版设计保留四条通道和恢复方案的演变记录。[分支架构文档](https://github.com/chimafok/AI-Agent-for-Minecraft_Undefined-Block/blob/bcd0c95b598446dc00e3a9d24d9c8ebc4c4feba2/docs/MODULE_ARCHITECTURE.md) · [参考分支扫描修订](https://github.com/chimafok/AI-Agent-for-Minecraft_Undefined-Block/commit/8bc4da8e6801ce58951f296ab243e60921034dc3) · [真机错误清单](https://github.com/chimafok/AI-Agent-for-Minecraft_Undefined-Block/blob/bcd0c95b598446dc00e3a9d24d9c8ebc4c4feba2/docs/ERRORS_2026-11-19.md) · [草案 v2](https://github.com/Zyzzyva0381/mc-agent-api/blob/1ba4c9efd9401c79a76d9a8e15920d2fb4b31780/docs/RULES.md) · [初版设计](archive/initial-design.md)
 
 ## 1 整体架构与四条通道
 
@@ -118,17 +118,23 @@ flowchart TD
 
 ### 探路与采矿
 
-查矿时，`find_blocks` 快速返回暴露矿。矿物流程确实需要本地索引后才启动 `get_block` 扫描；扫描从近到远分批进行，并以固定总请求速率运行，避免后台探测挤占状态和寻路请求。合并结果并按坐标去重，再根据距离、矿面视线、积水、站位和退路选择可采的目标。离当前位置约 5 格内的石料可留作候选，其余普通方块只保留扫描时间。坐标换算逐轴向下取整，例如 X 为 -0.2 落在第 -1 格。垂直采集按三维位置验证。
+`find_blocks` 查找暴露矿。需要本地索引时，后台由 `get_block` 从近到远扫描 Bot 周围各轴正负 12 格，完整范围为 25 × 25 × 25。正式运行每批最多查 2 格，按约 32 次/秒的节奏调度，战斗观察或已有方块请求时让出扫描机会。规划合并两路结果，按坐标去重，再检查矿面视线、积水、站位和退路。普通石料候选保留约 5 格内的记录。坐标逐轴向下取整，例如 X 为 -0.2 时所在格为 -1。[地形探测](../mc_harness/probe.py)
 
-**局部扫描范围以 Bot 所在的方块格为中心，三轴各往正负方向延伸 12 格。** 包含中心格，每边 25 格，完整立方体最多 **15,625 格**。后台先查近处，再向外扩，分批给安全观察留出执行机会。规划可在扫描过程中使用已找到的候选。按坐标和维度复用仍有效的重叠区，地形被挖掘或放置后重新核对相关方块。
+近处有埋藏目标时，可沿封闭岩层开台阶或短支巷。规划按段检查脚部与头部空间、底板、侧壁、顶板和前端。能封住的缺口先施工，危险或无法确认的路线可改走已核对的通道。铁和煤以 Y=14、钻石和红石以 Y=-54 作为搜索参考。封闭采矿开始前会检查脚上方第 2 格，能就地备木时以 16 个原木为储备目标。[矿物数据](../mc_harness/minerals.py) · [采矿规划](../mc_harness/strategy.py)
 
-最新分支把预设每向 12 格缩到 6 格，近圈为 **2,197 格**。本设计维持每向 **12 格**的设定。按该提交采用的每次 5 至 20 毫秒估算，若逐格串行查完 15,625 格，约需 **78 至 313 秒**。这是耗时估算，实际用量与对安全观察的影响要在测试服测量。[分支扫描成本修订](https://github.com/chimafok/AI-Agent-for-Minecraft_Undefined-Block/commit/8bc4da8e6801ce58951f296ab243e60921034dc3)
+#### 矿脉与叠矿
 
-近处有埋藏目标时，可沿封闭岩层开台阶或短支巷逐步接近。每一步核对侧壁、顶板和支撑，发现洞口、积水或岩浆就保留隔墙并择路。没有可验证的下一步时沿已经走过的路退回。铁和煤暂以 Y=14、钻石以 Y=-54 作为寻找矿层的参考，再依两路观测调整方向。下矿前在附近可安全采木时准备约三根原木的储备。[分支混合采矿策略](https://github.com/chimafok/AI-Agent-for-Minecraft_Undefined-Block/blob/bcd0c95b598446dc00e3a9d24d9c8ebc4c4feba2/docs/MODULE_ARCHITECTURE.md) · [方块观察规范](https://github.com/Zyzzyva0381/mc-agent-api/blob/1ba4c9efd9401c79a76d9a8e15920d2fb4b31780/docs/API.md#33-查找方块)
+- **同一套续采规则。** 挖下矿物会登记掉落，符合续采条件时扫描矿格周围 3 × 3 × 3 的 26 个邻格。普通矿物在背包内对应掉落物低于 32 个时续采，钻石可以继续采完整矿脉，铜跳过续采。开路挖掉的矿和新通道侧壁发现的矿也进入这套规则。侧矿仍须通过站位、工具和施工检查。背包增量用来核销掉落。[矿脉规则](../mc_harness/minerals.py) · [采集流程](../mc_harness/strategy.py)
+- **叠矿侧面路线。** 寻路把抵达侧面站位、补齐落点周围缺口、挖到目标视为同一路线，并计入沿途与站位所需的搭路材料。下层矿格挖空后可回填为上层矿的底板，前提是它未被登记为通行空间或已确认的站位。局部寻路也会跳过可能提前占用这个回填格的路线。缺料时优先捡取或就地采石，必要时沿已确认通道补料，再接回原矿点。[路线搜索](../mc_harness/navigation.py) · [施工规划](../mc_harness/strategy.py)
+- **头顶直挖。** 适用于脚所在格正上方第 2 格的矿。Bot 要站在干燥、有支撑的落脚格上，矿面可达。矿格四侧及上方须为干燥实心边界、已确认的干燥通道，或边界全部核对过的一格深空腔。水、砂砾、未知边界和上方已确认的站位都会拦下直挖。规划与执行共用同一判定，之后仍可查找侧面路线。[安全判定](../mc_harness/strategy.py) · [执行检查](../mc_harness/execution.py)
 
 目标高于当前落脚点时，`climb_surface` 统一处理跳上一格、开凿两层陡壁和垫高。侧面没有可用支撑时，先持续起跳，再在脚下放置搭路材料；每次动作都从新位置重新核对净空、支撑和已走过的方向，目标进入实际挖掘距离后立即回到采集流程。普通岩层缺少所需工具时允许空手破开以恢复通路，但这不会冒充矿物掉落成功。
 
-立方体定义扫描的空间范围。Bot 移动时沿用重叠区域的观察，优先补扫新进入范围的格子。安全检查、寻路和模型候选共用观测结果，拆除或放置方块后更新对应记录。[单格查询规范](https://github.com/Zyzzyva0381/mc-agent-api/blob/1ba4c9efd9401c79a76d9a8e15920d2fb4b31780/docs/API.md#34-查询单个方块)
+#### 方块快照与接口额度
+
+按会话、世界、维度与坐标复用已有方块记录，同一坐标的在途查询合并。Bot 挖掘或放置后，按变动坐标清除快照和索引记录，并更新依赖它的矿面、掉落和隔离判断。其他格继续使用已取得的记录。施工版本变化后，先前在途的旧回复无法写回缓存。[方块探测](../mc_harness/probe.py)
+
+`get_block` 与 `find_blocks` 共用地形连接池，最多 12 条连接，调度速率约 64 次/秒。`inventory`、`get_entities` 等即时读取有独立连接池，`status` 与 `events` 走监控池。这样后台扫描占用地形额度时，背包和敌情仍可读取。[HTTP 请求通道](../mc_harness/api.py)
 
 ### 寻路修正
 
@@ -180,7 +186,7 @@ flowchart TD
 | **把难度分级写成 40 分权重** | 任务难度的分值会被误当成工程评审分。 | 难度决定游戏原始分。工程评审 40 分独立处理。 |
 | **`window/view` 被列在并行探测** | API 实现会走路、开窗并占动作锁。挖矿中查熔炉可能回 `busy`。 | 容器读取和操作都进动作通道。[端点分类](https://github.com/Zyzzyva0381/mc-agent-api/blob/1ba4c9efd9401c79a76d9a8e15920d2fb4b31780/src/session.js#L3065-L3066) |
 | **安全抢占依赖安全模块持续观察** | 旧模块引擎的同步回圈可作回归反例。等动作回传才读状态，就无法在动作期间发现新危险。 | 采用持续观察和独立中断的设计，用长动作期间受伤的场景验证，另测量赛服释放时间。[引擎回圈](https://github.com/chimafok/AI-Agent-for-Minecraft_Undefined-Block/blob/bcd0c95b598446dc00e3a9d24d9c8ebc4c4feba2/harness/mcagent/modules/engine.py#L83-L112) |
-| **逐格扫描耗时，最新分支把每向范围从 12 降到 6** | 每向 12 格的立方体最多 15,625 格。逐格请求可能耗用大量对局时间。 | 按已定规格保留 25 × 25 × 25 的涵盖范围，先近后远，分批扫描并提前结束。验收长扫描下安全观察的延迟。[最新扫描修订](https://github.com/chimafok/AI-Agent-for-Minecraft_Undefined-Block/commit/8bc4da8e6801ce58951f296ab243e60921034dc3) |
+| **原参考分支将扫描范围从每向 12 格缩到 6 格** | 每向 12 格的完整立方体最多 15,625 格，串行扫描耗时较长。 | 当前分支保留 25 × 25 × 25 范围，按需分批扫描并复用缓存。[参考分支扫描修订](https://github.com/chimafok/AI-Agent-for-Minecraft_Undefined-Block/commit/8bc4da8e6801ce58951f296ab243e60921034dc3) |
 | **分支模块引擎缺候选时可直接挖脚下** | 脚下可能是唯一支撑。坐标用截断取整也会让负坐标偏格。 | 前方坑洞重用 `pit_check`，脚下支撑由 `floor_check` 补足。开掘前核对这些探测结果，格坐标向下取整。[引擎备选逻辑](https://github.com/chimafok/AI-Agent-for-Minecraft_Undefined-Block/blob/bcd0c95b598446dc00e3a9d24d9c8ebc4c4feba2/harness/mcagent/modules/engine.py#L155-L162) |
 | **四种来源都当成已拥有，或新快照要等读者空出位置** | 地上的木材可能被误算进背包。慢读者也可能拖住安全更新。 | 四种来源对应四种动作。保留五份唯读快照，以版本和字段时间核验，发布时直接更新索引。 |
 | **`busy` 排队头重送，超时一起列为重试，采用直通执行器** | 可能重复做镐、挖错格或重放熔炉操作。直通路径主要依 API 回应报结果，无法作为未知动作的验证。 | 每次送出前确认，送出后按动作查证。未知结果先记录并核对。[分支直通执行器](https://github.com/chimafok/AI-Agent-for-Minecraft_Undefined-Block/blob/bcd0c95b598446dc00e3a9d24d9c8ebc4c4feba2/harness/mcagent/direct_executor.py) |

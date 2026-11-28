@@ -5,7 +5,7 @@
 ## 仓库结构
 
 - [mc_harness/](mc_harness/) 存放 Bot 实现，[tests/](tests/) 存放自动回归。
-- [docs/](docs/) 存放[开发与测试指南](docs/development.md)、[架构设计](docs/architecture.md)和[初版设计](docs/archive/initial-design.md)。已完成的改动见[修改报告](CHANGE_REPORT.md)。
+- [开发与测试指南](docs/development.md)包含配置、回归命令和 LAN 场景。[架构设计](docs/architecture.md)记录规划、观测和执行规则。[修改报告](CHANGE_REPORT.md)记录版本与验收结果。[初版设计](docs/archive/initial-design.md)保留历史方案。
 - `.harness/` 存放本地运行状态。历史实测资料归档在 `.harness/archive/`，`.env` 用于本地配置。Git 会忽略本地状态目录和配置文件。
 
 ## 安装与快速验证
@@ -51,6 +51,16 @@ uv run --no-sync python -m mc_harness --run-id lan-advancements-01 export .\lan-
 在获授权的测试世界里，使用 `run --goal-mob zombie` 可以测试指定击杀。`--goal-mob` 支持 `zombie`、`spider`、`skeleton`、`blaze`、`wither_skeleton` 和 `ghast`。LAN 模式下，恶魂目标通过回击它的火球处理。Bot 读取指定实体的挥击和死亡证据，并观察附近的新掉落。证据不足时，场次结果为「击杀待确认」。
 
 近战会在已核对的地面上保持出手间距。预计远程攻击即将发射时，有盾便提前举盾，无盾则尝试横移到掩体。撤退时会观察按键剩余时间、实际速度和威胁距离，确认安全后继续任务。
+
+### 采矿与回填验收
+
+已有镐时，可用当前背包启动粗铁测试。以下命令使用上面配置的 `$lanArgs`，时限为 20 分钟。每次独立验收使用新的场次编号。
+
+```powershell
+uv run --no-sync python -m mc_harness @lanArgs --run-id lan-ore-01 run --goal-item raw_iron --duration 1200
+```
+
+续采叠矿时，Bot 可以规划走到侧面、回填底板再挖上层。符合干燥和支撑条件的正上方矿物可以直接挖。方块挖除与掉落入包分别确认。精确回归命令、场景布局和通过条件见 [采矿回归与 LAN 复测](docs/development.md#采矿回归与-lan-复测)。
 
 ## 连接官方测试服与正式服
 
