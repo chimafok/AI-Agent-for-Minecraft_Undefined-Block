@@ -271,6 +271,7 @@ class NavigationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await executor.precheck(action, snap))
 
         blocks[first] = "water"
+        probe.invalidate(first)
         self.assertFalse(await executor.precheck(action, snap))
 
     async def test_wood_walk_has_a_hard_detour_budget(self):

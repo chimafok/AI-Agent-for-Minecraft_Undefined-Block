@@ -4,7 +4,7 @@ import itertools
 import math
 from dataclasses import dataclass, replace
 
-from .probe import CARDINAL, PASSABLE, WATER, ray_cells, standing_support, wet_block
+from .probe import CARDINAL, PASSABLE, WATER, opening_cells, ray_cells, standing_support, wet_block
 from .world import cell
 
 HORIZONTAL_RANGE = 24
@@ -96,14 +96,6 @@ def follows_surface(start, end, point):
     progress = min(1, max(0, progress))
     return math.hypot(point[0] - start[0] - progress * dx,
                       point[2] - start[2] - progress * dz) <= SURFACE_SWIM_DRIFT
-
-
-def opening_cells(origin, landing):
-    top = max(origin[1], landing[1]) + 1
-    points = [(landing[0], y, landing[2]) for y in range(landing[1], top + 1)]
-    if landing[1] > origin[1]:
-        points.append((origin[0], top, origin[2]))
-    return tuple(points)
 
 
 class Terrain:

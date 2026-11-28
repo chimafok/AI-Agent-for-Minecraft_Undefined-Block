@@ -305,6 +305,11 @@ class Runtime:
                         emergency = danger(current, self.probe) or ("受伤" if serial != self.last_danger else None)
                     if emergency is None and combat.still_pursued(current):
                         emergency = "附近有敌对生物"
+                    if (emergency == "附近有敌对生物" and serial == self.last_danger
+                            and self.probe.waiting_for_mining_shelter(current)):
+                        await self.report_wait("确认附近敌对生物能否接近", current)
+                        await asyncio.sleep(0.1)
+                        continue
                     if emergency is None and combat.active(current) and observer.clock() < combat.bow_moving_until:
                         await asyncio.sleep(0.04)
                         continue
@@ -449,8 +454,9 @@ class Runtime:
                     try:
                         await self.sync_progress(current, start, finish)
                     except GameError as exc:
-                        await self.journal.event("进度观察失败", 原因=exc.code)
-                    if (not (self.goal or self.advancement or self.goal_mob)
+                        await self.journal.event("进度观察失败", **exc.log_fields())
+                    preparing_shield = self.strategy.shield_preparation_pending(inventory, bag)
+                    if (not preparing_shield and not (self.goal or self.advancement or self.goal_mob)
                             and set(ROUTES) <= self.completed):
                         pickup = await self.strategy.recover_stations(current, inventory, bag)
                         reclaim = pickup or await self.strategy.reclaim_station(
@@ -475,7 +481,8 @@ class Runtime:
                         if new:
                             noticed_diamonds.update((current.scope, point) for _, point in new)
                             await self.journal.event("发现钻石矿", 数量=len(new), 最近坐标=new[0][1])
-                    if not self.strategy.vein_frontier and (quantity or self.advancement in self.completed):
+                    if (not preparing_shield and not self.strategy.vein_frontier
+                            and (quantity or self.advancement in self.completed)):
                         pickup = await self.strategy.recover_stations(current, inventory, bag)
                         reclaim = pickup or await self.strategy.reclaim_station(current, inventory, finishing=True)
                         if reclaim:
@@ -514,7 +521,7 @@ class Runtime:
                     else:
                         selected, source = next(iter(candidates), None), "规则"
                     if selected is None:
-                        if not self.strategy.vein_frontier and (
+                        if not preparing_shield and not self.strategy.vein_frontier and (
                                 (self.goal and stock(bag, self.goal)) or self.advancement in self.completed):
                             continue
                         if self.strategy.mining_route_blocked and not self.strategy.waiting_for_furnace:
@@ -555,7 +562,7 @@ class Runtime:
                     if result != "success":
                         await asyncio.sleep(0.2)
                 except GameError as exc:
-                    await self.journal.event("接口异常", 原因=exc.code)
+                    await self.journal.event("接口异常", **exc.log_fields())
                     if exc.code in AUTH_ERRORS:
                         outcome = "需要检查登录配置"
                         break
@@ -586,8 +593,8 @@ class Runtime:
             await self.journal.event("结束", 原因=outcome)
             try:
                 await self.api.logout()
-            except GameError:
-                await self.journal.event("注销结果未知")
+            except GameError as exc:
+                await self.journal.event("注销结果未知", **exc.log_fields())
 
     async def ready(self):
         now = time.monotonic()

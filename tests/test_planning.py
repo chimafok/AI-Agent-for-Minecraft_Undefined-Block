@@ -156,7 +156,7 @@ class PlanningTests(unittest.IsolatedAsyncioTestCase):
     async def test_model_batches_iron_ingots_and_continues_both_advancements(self):
         world = DemoWorld()
         world.blocks = {(1, 64, 0): "crafting_table", (-1, 64, 0): "furnace"}
-        world.bag.update(raw_iron=7, coal=1, stick=2)
+        world.bag.update(raw_iron=8, coal=1, stick=2, oak_planks=6)
         targets = {IRON_TOOLS, IRON_ARMOR}
         world.progress.update(dict.fromkeys(ROUTES.keys() - targets, 0))
         requests = []
@@ -205,12 +205,12 @@ class PlanningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(requests), 1)
         self.assertIn("已进入收尾", requests[0][0]["content"])
         self.assertIn("当前缺 iron_ingot×4", requests[0][-1]["content"])
-        self.assertIn("备齐 7 块铁锭", requests[0][-1]["content"])
+        self.assertIn("备齐 8 块铁锭", requests[0][-1]["content"])
         additions = [op["count"] for name, params in world.calls if name == "window/act"
                      for op in params["ops"] if op.get("item") == "raw_iron"]
-        self.assertEqual(additions, [7])
+        self.assertEqual(additions, [8])
         self.assertEqual([args["item"] for name, args in world.calls if name == "craft"],
-                         ["iron_pickaxe", "iron_boots"])
+                         ["iron_pickaxe", "shield", "iron_boots"])
         self.assertEqual([(entry["成就"], entry["来源"]) for entry in selections],
                          [(IRON_TOOLS, "模型"), (IRON_ARMOR, "共享前置")])
-        self.assertEqual(selections[0]["共备铁锭"], 7)
+        self.assertEqual(selections[0]["共备铁锭"], 8)

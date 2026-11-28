@@ -3,7 +3,9 @@ from collections import deque
 from dataclasses import dataclass, replace
 
 from .safety import danger
-from .strategy import FUELS, LABELS, RECIPES, ROUTES, SMELTS, WORKSTATIONS, Action, Candidate, action_key, stock
+from .strategy import (
+    FUELS, LABELS, RECIPES, ROUTES, SMELTS, WORKSTATIONS, Action, Candidate, action_key, has_shield, stock,
+)
 from .world import cell
 
 
@@ -182,6 +184,8 @@ class HybridPlanner:
         if IRON_TOOLS not in by_id or IRON_ARMOR not in by_id:
             return None
         recipes = [RECIPES[ROUTES[goal][0]][1] for goal in (IRON_TOOLS, IRON_ARMOR)]
+        if not has_shield(inventory, bag):
+            recipes.append(RECIPES["shield"][1])
         if any(stock(bag, item) < count for materials in recipes
                for item, count in materials.items() if item != "iron_ingot"):
             return None

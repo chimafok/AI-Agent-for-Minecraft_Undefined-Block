@@ -107,7 +107,9 @@ class Executor:
         )
         for entry in workstations:
             if same_world(entry["before"], snap.scope):
-                self.strategy.record_station_action(recorded_action(entry), entry["before"].get("count", 0))
+                action = recorded_action(entry)
+                self.strategy.record_station_action(action, entry["before"].get("count", 0))
+                self.strategy.record_craft(action)
         for entry in walks:
             if same_world(entry["before"], snap.scope) and (point := tuple(entry["action"]["evidence"])):
                 if not self.probe.walked or self.probe.walked[-1] != point:
@@ -354,7 +356,7 @@ class Executor:
                 pass
 
     async def precheck_walk(self, action, snap, origin):
-        terrain = Terrain(self.probe, snap, renewed=True)
+        terrain = Terrain(self.probe, snap)
         for landing in map(tuple, action.route["waypoints"]):
             if (unsafe_destination(snap, landing, probe=self.probe)
                     or not await terrain.dry_step(origin, landing)):
@@ -382,11 +384,13 @@ class Executor:
         if action.route and tuple(action.route["origin"]) != home:
             return False
         if action.name == "move_to":
+            climbing = (action.purpose == "climb_step" and action.route and action.route["kind"] == "walk"
+                        and tuple(map(tuple, action.route["waypoints"])) == (point,))
             if passage and point == passage.landing:
                 if not await self.strategy.passage_precheck(snap, action.name, point):
                     return False
             elif (in_passage and not action.emergency
-                  and not self.strategy.passage_walk_allowed(home, point, building=bool(passage))):
+                  and not self.strategy.passage_walk_allowed(home, point, building=bool(passage), climbing=climbing)):
                 # 只允许单步进入有掉落物的安全侧格，仍须通过下方的逐格复核。
                 if not (action.verify == "gain" and action.route and action.route["kind"] == "pickup"
                         and tuple(map(tuple, action.route["waypoints"])) == (point,)):
@@ -397,7 +401,7 @@ class Executor:
                 return False
             if (in_passage and not action.emergency and point not in self.strategy.passage_links.get(home, ())
                     and point != home and (not passage or point != passage.landing)):
-                body = await Terrain(self.probe, snap, renewed=True).step(home, point, {})
+                body = await Terrain(self.probe, snap).step(home, point, {})
                 if body is None or not all(map(dry_air, body)):
                     return False
             renewed = ((action.route and action.route["kind"] == "pathfinder")
@@ -442,7 +446,7 @@ class Executor:
                         and wood_dig_in_reach(snap.pos, point)
                         and await self.strategy.passage_precheck(snap, action.name, point))
             if action.verify == "mining_seal":
-                return bool(point) and await self.strategy.mining_seal_allowed(snap, point, renewed=True)
+                return bool(point) and await self.strategy.mining_seal_allowed(snap, point)
             if action.item in WORKSTATIONS:
                 return (bool(point) and eye_distance(snap, point) <= 4.1
                         and await self.strategy.workstation_site_allowed(snap, point, renewed=True))
@@ -464,16 +468,14 @@ class Executor:
             if action.purpose == "passage_clearance":
                 if not await self.strategy.passage_precheck(snap, action.name, point):
                     return False
-            elif in_passage and not await self.strategy.passage_cut_allowed(
-                    snap, point, action.block, renewed=True, step=passage):
-                return False
+            elif in_passage or (action.block in MINE_ORES and getattr(self.strategy, "enclosed_mining", False)):
+                if not await self.strategy.passage_cut_allowed(snap, point, action.block, step=passage):
+                    return False
             if (math.dist(snap.pos, point) > MINERAL_DIG_FOOT_RANGE
                     and (action.block in MINE_ORES or (action.verify in BLOCK_BREAKS and action.item in PLANKS))):
                 return False
-            block = await self.probe.block(snap, point, renewed=True)
-            tool_fallback = action.purpose == "tool_fallback"
+            block = await self.probe.block(snap, point)
             if (block.get("name") != action.block or block.get("diggable") is False
-                    or (block.get("harvest_tool_ok") is False and not tool_fallback)
                     or (action.block.endswith("_leaves") and wet_block(block))):
                 return False
             if action.block in WORKSTATIONS:
@@ -616,7 +618,7 @@ class Executor:
                 target_unavailable = unloaded or (move_failure and error.details.get("target_solid") is True)
                 if (error.unknown or error.code in UNCERTAIN_ERRORS
                         or (error.code == "timeout" and not target_unavailable) or error.details.get("done")):
-                    await self.journal.event("待核对动作", id=ident, 原因=error.code)
+                    await self.journal.event("待核对动作", id=ident, **error.log_fields())
                     return "pending"
                 if target_unavailable:
                     self.probe.invalidate(action.evidence)
@@ -799,6 +801,7 @@ class Executor:
         if status == "已确认":
             self.strategy.record_station_action(action, entry["before"]["count"] if entry else 0)
             self.strategy.record_passage_action(action, entry["before"].get("pos") if entry else None)
+            self.strategy.record_craft(action)
             if action.name == "move_to" and action.verify == "gain":
                 self.probe.invalidate_drops()
             if action.name in {"dig", "place"}:
