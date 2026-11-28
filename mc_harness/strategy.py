@@ -17,7 +17,7 @@ from .navigation import (
 from .probe import (
     AIR, CARDINAL, COVER_REACH, EVADE_MAX_STEPS, FLOORS, HAZARDS, PASSABLE, PLACEMENT_OFFSETS, SPRINT_MAX_STEPS, SPRINT_MIN_STEPS,
     STONE, WATER, WAYPOINT_RANGE,
-    ray_cells, solid_ground, standing_support, wet_block,
+    ray_cells, solid_ground, solid_wall, standing_support, wet_block,
 )
 from .safety import (
     ARCHER_RANGE, HOSTILE_REASONS, RANGED_REASONS, approaching_hostile, crowded_mining_area,
@@ -1968,6 +1968,9 @@ class Strategy:
             if self.enclosed_mining:
                 step = MiningPassage.for_ore(home, point)
                 if step is None:
+                    if action := await self.dry_cut(snap, inventory, bag, point, block,
+                                                    LABELS.get(drop, "采集矿物"), purpose=mining_purpose):
+                        return action, point
                     continue
                 action = await self.continue_mining_passage(snap, inventory, bag, step=step, supply_target=point,
                                                             local_only=local_only or drop != item)
@@ -2785,7 +2788,7 @@ class Strategy:
             if step is None or step.origin != home or not step.contains_body(point):
                 step = MiningPassage.for_ore(home, point)
             if step is None:
-                return False
+                return await self.safe_overhead_ore(snap, point, renewed=renewed)
             work = await self.passage_work(snap, step, renewed=renewed)
             return bool(work and work[1:3] == ("dig", point))
         if home not in self.passage_rooms and step is None:
@@ -2793,6 +2796,31 @@ class Strategy:
         return (wood_dig_in_reach(snap.pos, point)
                 and (self.placed_stations.get(point) == block
                      or await self.passage_ore_face(snap, point, renewed=renewed, step=step)))
+
+    async def safe_overhead_ore(self, snap, point, *, renewed=False):
+        x, feet, z = cell(snap.pos)
+        if point != (x, feet + 2, z):
+            return False
+        above = x, feet + 3, z
+        if (above in self.passage_rooms or above in self.probe.visited_stands or above in self.probe.walked
+                or not await self.safe_ore_face(snap, point, renewed=renewed)):
+            return False
+
+        def enclosed(position, block):
+            name = block.get("name")
+            return not wet_block(block) and (solid_wall(name) or (position in self.passage_air and name in PASSABLE))
+
+        sides = [(x + dx, feet + 2, z + dz) for dx, dz in CARDINAL] + [above]
+        blocks = await asyncio.gather(*(self.probe.block(snap, p, renewed=renewed) for p in sides))
+        pocket = {p: block for p, block in zip(sides, blocks) if not enclosed(p, block)}
+        if any(block.get("name") not in AIR or wet_block(block) for block in pocket.values()):
+            return False
+        # An unverified opening may be one block deep, with a known boundary.
+        offsets = [(dx, 0, dz) for dx, dz in CARDINAL] + [(0, 1, 0), (0, -1, 0)]
+        boundary = {(a + dx, b + dy, c + dz) for a, b, c in pocket for dx, dy, dz in offsets}
+        boundary.difference_update(pocket, (point,))
+        blocks = await asyncio.gather(*(self.probe.block(snap, p, renewed=renewed) for p in boundary))
+        return all(enclosed(p, block) for p, block in zip(boundary, blocks))
 
     async def passage_ore_face(self, snap, point, *, renewed=False, step=None):
         home = cell(snap.pos)
@@ -2865,15 +2893,19 @@ class Strategy:
         shortage = None
         reached = {}
         lookahead = 2
+        refill = {(x, y - 1, z) for x, y, z in targets
+                  if (x, y - 1, z) in self.excavated_cells and (x, y - 1, z) not in self.passage_air}
 
         async def accepts(state):
+            nonlocal shortage
             edits = dict(state.edits)
             for ore in targets:
                 if ore in state.opened and edits.get(ore) == "air":
                     reached[state.point] = ore
                     return True
                 step = MiningPassage.for_ore(state.point, ore)
-                if step is None or (await terrain.block(ore, edits)).get("name") not in MINE_ORES:
+                block = (await terrain.block(ore, edits)).get("name") if step else None
+                if block not in MINE_ORES or MINE_ORES[block][1] not in can_cut:
                     continue
                 x, y, z = state.point
                 eye = (x + 0.5, y + 1.62, z + 0.5)
@@ -2883,11 +2915,19 @@ class Strategy:
                 if not all(dry_air(b) for b in await terrain.read(tuple(ray_cells(eye, center)), edits)):
                     continue
                 preview = await self.passage_work(snap, step, terrain=terrain, state=state)
-                if (preview is not None and not preview[0]
-                        and preview[1] and preview[1][0][0] == ore
-                        and not self.probe.deferred("dig", ore)):
-                    reached[state.point] = ore
-                    return True
+                if (preview is None or not preview[1] or preview[1][0][0] != ore
+                        or self.probe.deferred("dig", ore)):
+                    continue
+                places = preview[0]
+                if places and self.probe.deferred("place", places[0]):
+                    continue
+                required = state.materials + len(places)
+                if required > materials:
+                    if shortage is None or required < shortage[0]:
+                        shortage = required, ore
+                    continue
+                reached[state.point] = ore
+                return True
             return False
 
         async def neighbors(state, only=None, *, advancing=False, build=True):
@@ -2978,7 +3018,8 @@ class Strategy:
                 break
         if route is None:
             route = await search(home, goals, neighbors, accepts, allow_progress=True, progress_goals=targets,
-                                 allow_passage_plateau=True, progress_avoid=self.passage_rooms)
+                                 allow_passage_plateau=True, progress_avoid=self.passage_rooms,
+                                 protected_progress_cells=refill)
         if route is None:
             self.mining_route = None
             if shortage:
@@ -3199,7 +3240,6 @@ class Strategy:
         if step is None and self.enclosed_mining and block in MINE_ORES:
             if ore_step := MiningPassage.for_ore(cell(snap.pos), point):
                 return await self.continue_mining_passage(snap, inventory, bag, step=ore_step)
-            return None
         if (self.probe.deferred("dig", point) or eye_distance(snap, point) > 4.1
                 or (step is None and not await self.passage_cut_allowed(snap, point, block))):
             return None

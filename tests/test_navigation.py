@@ -61,6 +61,24 @@ class NavigationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((route.goal, route.complete), (goal, True))
         self.assertEqual([edge.state.point for edge in route.steps][:2], [junction, old_stop])
 
+    async def test_partial_route_cannot_claim_a_floor_needed_for_backfill(self):
+        start, under_ore, alternative, beyond, goal = ((x, 64, 0) for x in range(5))
+        floor = (1, 65, 0)
+
+        async def neighbors(state):
+            if state.point == start:
+                yield Edge(replace(state, point=under_ore, opened=frozenset({floor})), "passage", 1)
+                yield Edge(replace(state, point=alternative), "passage", 2)
+            if state.point == under_ore:
+                yield Edge(replace(state, point=beyond), "passage", 1)
+
+        async def accepts(state):
+            return False
+
+        route = await search(start, {goal}, neighbors, accepts, progress_avoid={under_ore},
+                             allow_progress=True, protected_progress_cells={floor})
+        self.assertEqual((route.goal, route.complete), (alternative, False))
+
     async def test_surface_crossing_requires_breathable_still_water_and_a_dry_landing(self):
         start, goal = (0, 63, 0), (5, 63, 0)
         blocks = {(x, 62, z): "water" for x in range(1, 5) for z in range(-3, 4)}

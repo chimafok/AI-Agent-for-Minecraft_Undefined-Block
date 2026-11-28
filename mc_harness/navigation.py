@@ -171,7 +171,7 @@ def dry_air(block):
 
 async def search(start, goals, neighbors, accepts, *, radius=HORIZONTAL_RANGE, extra_steps=None,
                  allow_progress=False, progress_goals=None, allow_passage_plateau=False, progress_avoid=(),
-                 uphill=False):
+                 uphill=False, protected_progress_cells=()):
     if not goals:
         return None
     initial = SearchState(start)
@@ -233,6 +233,7 @@ async def search(start, goals, neighbors, accepts, *, radius=HORIZONTAL_RANGE, e
                     plateau = (allow_passage_plateau and edge.kind == "passage"
                                and math.isclose(distance, initial_progress, rel_tol=0, abs_tol=1e-9))
                     if (allow_progress and point not in progress_avoid
+                            and edge.state.opened.isdisjoint(protected_progress_cells)
                             and (distance < initial_progress or plateau)
                             and (frontier is None or rank < frontier[0])):
                         frontier = rank, Route(new_path, total, "", point, complete=False)
