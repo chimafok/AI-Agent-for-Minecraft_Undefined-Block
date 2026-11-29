@@ -3081,6 +3081,38 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(await executor.verify(action, before, receipt, snap), expected)
         self.assertFalse(await executor.verify(action, {**before, "server": "other"}, receipt, snap))
 
+    async def test_resume_reconciles_legacy_move_with_exploration_fields(self):
+        api = SimpleNamespace(session=2, stop=AsyncMock(return_value={"released": True}))
+        observer = Observer(api, clock=lambda: 1)
+        arrival = (1, 64, 0)
+        observer.publish({"server": "mock", "dimension": "overworld", "ready": True, "alive": True,
+                          "on_ground": True, "pos": stand_position(arrival)})
+        snap = observer.latest
+        action = move(arrival, "循有支撑的低处入口探路").serialize()
+        action.pop("purpose")
+        action.update(mine_entrance=True, mine_return_from=[])
+
+        with tempfile.TemporaryDirectory() as directory:
+            journal = Journal(Path(directory) / "runtime.sqlite3", "legacy")
+            await journal.initialize()
+            await journal.start_action({"action": action, "before": {
+                "server": "mock", "dimension": "overworld", "pos": (0.5, 64, 0.5), "count": 0,
+            }})
+            probe = Probe(api)
+            probe.enter(snap)
+            strategy = Strategy(api, probe)
+            executor = Executor(api, observer, probe, journal, strategy)
+            await executor.load()
+            await executor.reconcile(snap)
+
+            self.assertEqual(await journal.pending_actions(), [])
+            record, = (entry for entry in await journal.export() if entry["类型"] == "动作")
+            self.assertEqual(record["结果"]["状态"], "已确认")
+            self.assertIs(record["意图"]["action"]["mine_entrance"], True)
+            self.assertIn(arrival, probe.visited_stands)
+            self.assertFalse(strategy.passage_rooms)
+            api.stop.assert_awaited_once()
+
     async def test_pending_dig_is_discarded_after_switching_servers(self):
         api = SimpleNamespace(session=2)
         observer = Observer(api)

@@ -5,6 +5,7 @@ import math
 from dataclasses import dataclass, replace
 
 from .probe import CARDINAL, PASSABLE, WATER, opening_cells, ray_cells, standing_support, wet_block
+from .safety import unsafe_destination
 from .world import cell
 
 HORIZONTAL_RANGE = 24
@@ -167,6 +168,57 @@ class Terrain:
 
 def dry_air(block):
     return block.get("name") in PASSABLE and not wet_block(block)
+
+
+async def find_walk_route(terrain, start, goals, destinations_for, *, radius=HORIZONTAL_RANGE,
+                          avoid=(), check=None, clear_leaves=None, partial=False, progress_avoid=(), uphill=False):
+    """Find a route through checked ground to a stand accepted by the caller."""
+    probe, snap = terrain.probe, terrain.snap
+
+    async def accepts(state):
+        return check is None or await check(state, terrain)
+
+    async def neighbors(state):
+        origin = state.point
+        _, y, _ = origin
+        edits = dict(state.edits)
+        destinations, pickup_landing = destinations_for(origin)
+        eligible = [landing for landing in destinations
+                    if max(abs(landing[0] - start[0]), abs(landing[2] - start[2])) <= radius
+                    and abs(landing[1] - start[1]) <= VERTICAL_RANGE and probe.inside(snap, landing, 1)
+                    and not unsafe_destination(snap, landing, probe=probe)
+                    and (origin != start or (landing not in avoid and probe.waypoint_available(snap, landing)))]
+        eligible.sort(key=lambda point: (min(lower_bound(point, goal) for goal in goals), point))
+        # A flat adjacent goal can finish the search without probing any other direction.
+        prefetch_from = 1 if origin == start and eligible and eligible[0] in goals and eligible[0][1] == y else 0
+        for index, landing in enumerate(eligible):
+            if index == prefetch_from:
+                await terrain.read([(x, level - 1, z) for x, level, z in eligible[index:]], edits)
+            body = await terrain.step(origin, landing, edits)
+            if body is None:
+                continue
+            blockers = [(point, block) for point, block in zip(opening_cells(origin, landing), body)
+                        if not dry_air(block)]
+            if blockers and (clear_leaves is None or any(
+                    wet_block(block) or not (block.get("name") or "").endswith("_leaves") for _, block in blockers)):
+                continue
+            kind = "walk"
+            if blockers:
+                kind = "leaves"
+            elif landing == pickup_landing:
+                kind = "pickup"
+            if probe.edge_deferred(origin, landing, kind):
+                continue
+            if blockers and not clear_leaves(origin, blockers):
+                continue
+            cleared = {**edits, **dict.fromkeys((point for point, _ in blockers), "air")}
+            next_state = replace(state, point=landing, edits=frozenset(cleared.items()))
+            cost = WALK_COST + abs(landing[1] - y) + len(blockers) * LEAF_COST
+            yield Edge(next_state, kind, cost, len(blockers), tuple(blockers))
+
+    return await search(start, goals, neighbors, accepts, radius=radius,
+                        extra_steps=4 if clear_leaves is not None else None,
+                        allow_progress=partial, progress_avoid=progress_avoid, uphill=uphill)
 
 
 async def search(start, goals, neighbors, accepts, *, radius=HORIZONTAL_RANGE, extra_steps=None,

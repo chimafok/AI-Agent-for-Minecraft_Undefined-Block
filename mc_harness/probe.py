@@ -22,6 +22,7 @@ FLOORS = {"stone", "cobblestone", "cobbled_deepslate", "deepslate", "grass_block
           "terracotta", "snow_block", "end_stone", "dripstone_block", "clay", "sandstone",
           "blackstone", "basalt", "smooth_basalt"}
 FLOORS.update(MINE_ORES)
+FALLING_BLOCKS = {"sand", "red_sand", "gravel"}
 PASSABLE = AIR | {"short_grass", "tall_grass", "short_dry_grass", "tall_dry_grass", "fern", "large_fern",
                   "leaf_litter", "wildflowers", "bush", "firefly_bush", "pink_petals", "torch", "wall_torch"}
 TORCHES = {"torch", "wall_torch"}
@@ -72,7 +73,7 @@ def solid_ground(name):
 
 
 def solid_wall(name):
-    return name in COVER_BLOCKS or (solid_ground(name) and name not in {"sand", "red_sand", "gravel"})
+    return name in COVER_BLOCKS or (solid_ground(name) and name not in FALLING_BLOCKS)
 
 
 def opening_cells(origin, landing, *, height=2):
@@ -86,6 +87,12 @@ def opening_cells(origin, landing, *, height=2):
 def wet_block(block):
     return (block.get("name") in WATER
             or (block.get("properties") or {}).get("waterlogged") in (True, "true"))
+
+
+def pillar_site_safe(floor, feet, head):
+    support = floor.get("name")
+    return (solid_ground(support) and support not in FALLING_BLOCKS and not wet_block(floor)
+            and all(block.get("name") in PASSABLE and not wet_block(block) for block in (feet, head)))
 
 
 def standing_support(block):

@@ -2,9 +2,11 @@ import time
 from collections import deque
 from dataclasses import dataclass, replace
 
+from .actions import Action
+from .inventory import stock
 from .safety import danger
 from .strategy import (
-    FUELS, LABELS, RECIPES, ROUTES, SMELTS, WORKSTATIONS, Action, Candidate, action_key, has_shield, stock,
+    FUELS, LABELS, RECIPES, ROUTES, SMELTS, WORKSTATIONS, Candidate, action_key, has_shield,
 )
 from .world import cell
 

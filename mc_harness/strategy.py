@@ -2,38 +2,41 @@ import asyncio
 import math
 import time
 from collections import Counter
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, replace
 
+from .actions import Action
 from .api import GameError
+from .drops import collectible_drops
+from .furnace import take_action, view_action, view_is_current, view_sections
+from .inventory import (
+    ANIMALS, BRIDGE_BLOCKS, LOGS, PICK_DURABILITY, PICK_GROUPS, PICK_TIERS, PICKS, PLANKS, WOODS,
+    count_items, pick_choices, stock, worn_pick,
+)
 from .minerals import (
     MINERAL_COMPANION_ITEMS, MINERAL_DROPS, MINERAL_FACE_REACH, MINERAL_FUEL_RESERVE, MINERAL_SEARCH_LEVEL,
     MINERAL_TARGETS, MINE_ORES, follows_vein, vein_neighbors,
 )
 from .navigation import (
-    DIG_COST, HORIZONTAL_RANGE, LEAF_COST, PLACE_COST, STEP_COST, WALK_COST,
-    SURFACE_SWIM_DRIFT, SURFACE_RANGE, Edge, Route, SearchState, SurfaceCrossing, Terrain, dry_air, follows_surface, lower_bound,
-    opening_cells, search, walk_prefix,
+    DIG_COST, HORIZONTAL_RANGE, PLACE_COST, STEP_COST, SURFACE_RANGE, SURFACE_SWIM_DRIFT, WALK_COST,
+    Edge, Route, SearchState, SurfaceCrossing, Terrain, dry_air, find_walk_route, follows_surface, lower_bound, search,
+    walk_prefix,
 )
 from .probe import (
-    AIR, CARDINAL, COVER_REACH, EVADE_MAX_STEPS, FLOORS, HAZARDS, PASSABLE, PLACEMENT_OFFSETS, SPRINT_MAX_STEPS, SPRINT_MIN_STEPS,
+    AIR, CARDINAL, COVER_REACH, EVADE_MAX_STEPS, FALLING_BLOCKS, FLOORS, HAZARDS, PASSABLE, PLACEMENT_OFFSETS, SPRINT_MAX_STEPS, SPRINT_MIN_STEPS,
     STONE, WATER, WAYPOINT_RANGE,
-    ray_cells, solid_ground, solid_wall, standing_support, wet_block,
+    pillar_site_safe, ray_cells, solid_ground, solid_wall, standing_support, wet_block,
 )
 from .safety import (
     ARCHER_RANGE, HOSTILE_REASONS, RANGED_REASONS, approaching_hostile, crowded_mining_area,
     low_oxygen, nearby_archers, nearby_threats, threat_reach, unsafe_destination,
 )
-from .world import cell, count_items, position, stand_position
+from .world import cell, position, stand_position
 
-WOODS = ("oak", "birch", "spruce", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "pale_oak")
-LOGS = {wood + "_log" for wood in WOODS}
-PLANKS = {wood + "_planks" for wood in WOODS}
 STAIR_EARTH = {"grass_block", "dirt", "coarse_dirt", "rooted_dirt", "podzol"}
 STAIR_ROCK = STONE | {"andesite", "diorite", "granite", "tuff", "calcite", "sandstone",
                      "netherrack", "basalt", "smooth_basalt"}
 STAIR_BLOCKS = STAIR_EARTH | STAIR_ROCK
 STAIR_OBSTRUCTIONS = STAIR_BLOCKS | {"snow"}
-FALLING_BLOCKS = {"sand", "red_sand", "gravel"}
 WOOD_SEARCH_RADIUS = 12
 RESOURCE_WALK_SPAN = 6
 LONG_WOOD_WALK_RANGE = 64
@@ -49,8 +52,6 @@ MINED_DROP_RECOVERY_SECONDS = 8
 MINED_DROP_SETTLE_SECONDS = 0.6
 SURFACE_CLIMB_RETRY_SECONDS = 90
 ORE_APPROACH_RADIUS = 24
-BRIDGE_BLOCKS = ("cobblestone", "cobbled_deepslate", "andesite", "diorite", "granite", "tuff",
-                 "stone", "deepslate", "blackstone", "netherrack", "dirt", "coarse_dirt", "rooted_dirt")
 SOIL_DROPS = {"grass_block": "dirt", "podzol": "dirt", "dirt": "dirt",
               "coarse_dirt": "coarse_dirt", "rooted_dirt": "rooted_dirt"}
 WORKSTATIONS = {"crafting_table": "工作台", "furnace": "熔炉"}
@@ -61,7 +62,6 @@ FUELS = {"coal": 8, "charcoal": 8, **{wood + "_planks": 1.5 for wood in WOODS}}
 FOOD = ("cooked_beef", "cooked_porkchop", "cooked_mutton", "cooked_chicken",
         "baked_potato", "bread", "cooked_cod", "cooked_salmon", "apple", "carrot",
         "potato", "beef", "porkchop", "mutton", "cod", "salmon", "sweet_berries")
-ANIMALS = {"cow": "beef", "pig": "porkchop", "sheep": "mutton"}
 DEFENSE_WEAPONS = tuple(f"{material}_{tool}" for tool in ("sword", "axe")
                         for material in ("netherite", "diamond", "iron", "stone", "copper", "wooden", "golden"))
 NO_DEFENSIVE_HIT = {"creeper", "warden", "ender_dragon", "wither"}
@@ -69,11 +69,6 @@ HIT_AIM_HEIGHT = {"spider": 0.45, "cave_spider": 0.25, "silverfish": 0.15, "ende
 URGENT_HIT_INTERVAL_MS = 500
 SMELTS = {"iron_ingot": "raw_iron", "charcoal": "@log", "cooked_beef": "beef",
           "cooked_porkchop": "porkchop", "cooked_mutton": "mutton"}
-PICK_GROUPS = (("wooden_pickaxe", "golden_pickaxe"), ("stone_pickaxe", "copper_pickaxe"),
-               ("iron_pickaxe",), ("diamond_pickaxe", "netherite_pickaxe"))
-PICK_TIERS = {name: tier for tier, group in enumerate(PICK_GROUPS, 1) for name in group}
-PICKS = tuple(PICK_TIERS)
-PICK_DURABILITY = dict(zip(PICKS, (59, 32, 131, 190, 250, 1561, 2031)))
 PICK_SWAP_MATERIALS = ("cobblestone", "cobbled_deepslate", "dirt", "stick")
 RECIPES = {
     **{wood + "_planks": (4, {wood + "_log": 1}, False) for wood in WOODS},
@@ -124,33 +119,6 @@ LABELS = {"@log": "采木", "@planks": "采集木板", "@stone": "采石", "raw_
 
 
 @dataclass(frozen=True)
-class Action:
-    name: str
-    args: dict
-    summary: str
-    verify: str
-    item: str = ""
-    amount: int = 1
-    block: str = ""
-    emergency: bool = False
-    evidence: tuple = field(default_factory=tuple)
-    target_entity: int | None = None
-    route: dict | None = None
-    projectile: int | None = None
-    purpose: str = ""
-    drop_entity: int | None = None
-
-    def serialize(self):
-        return asdict(self)
-
-    @property
-    def destination(self):
-        if self.route and self.route.get("target"):
-            return tuple(self.route["target"])
-        return self.evidence
-
-
-@dataclass(frozen=True)
 class MiningPassage:
     origin: tuple
     landing: tuple
@@ -196,33 +164,6 @@ class Candidate:
     rank: float
 
 
-@dataclass(frozen=True)
-class DroppedItem:
-    name: str
-    pos: tuple
-    entity: int | None = None
-
-    @property
-    def key(self):
-        return self.entity if self.entity is not None else (self.name, cell(self.pos))
-
-
-def stock(bag, item):
-    if item == "@planks":
-        return sum(bag.get(wood + "_planks", 0) for wood in WOODS)
-    if item == "@log":
-        return sum(bag.get(log, 0) for log in LOGS)
-    if item == "@stone":
-        return sum(bag.get(name, 0) for name in ("cobblestone", "cobbled_deepslate", "blackstone"))
-    if item == "@bridge_blocks":
-        return sum(bag.get(name, 0) for name in BRIDGE_BLOCKS)
-    if item == "@coal":
-        return bag.get("coal", 0) + bag.get("charcoal", 0)
-    if item == "@meat":
-        return sum(bag.get(name, 0) for name in ANIMALS.values())
-    return bag.get(item, 0)
-
-
 def eye_distance(snap, point):
     x, y, z = snap.pos
     return math.dist((x, y + 1.62, z), tuple(n + 0.5 for n in point))
@@ -238,16 +179,6 @@ def log_in_reach(pos, point):
     eye = pos[0], pos[1] + 1.62, pos[2]
     return (point[1] >= y - 1 and point != (x, y - 1, z) and wood_dig_in_reach(pos, point)
             and math.dist(eye, tuple(axis + 0.5 for axis in point)) <= 4.1)
-
-
-def pick_choices(tier):
-    return tuple(pick for pick, rank in PICK_TIERS.items() if rank >= tier)
-
-
-def worn_pick(item):
-    limit = PICK_DURABILITY.get(item.get("name"))
-    used = item.get("durability_used", 0)
-    return limit is not None and type(used) is int and limit - used <= max(8, limit // 5)
 
 
 def path_timeout(distance):
@@ -1141,7 +1072,7 @@ class Strategy:
                     drops = await self.probe.dropped_items(snap)
                 except GameError:
                     continue
-                nearby = next((drop for drop in self.item_drops(drops)
+                nearby = next((drop for drop in collectible_drops(drops)
                                if drop.name == name and math.dist(drop.pos, center) <= 2.5), None)
                 if nearby is None:
                     self.station_drops.pop(name)
@@ -1180,12 +1111,11 @@ class Strategy:
                 continue
             if name == "furnace":
                 view = self.furnaces.get(point)
-                if not view or time.monotonic() - view[0] > 3:
+                if not view_is_current(view):
                     if not self.probe.deferred("window/view", point):
-                        return remembered(Action("window/view", {"target": {"pos": list(point)}},
-                                                 "回收前查看熔炉原料和产物", "window", evidence=point))
+                        return remembered(view_action(point, "回收前查看熔炉原料和产物"))
                     continue
-                sections = view[1].get("sections") or {}
+                sections = view_sections(view)
                 for slot, label in (("output", "产物"), ("input", "原料"), ("fuel", "燃料")):
                     stacks = sections.get(slot) or ()
                     if not stacks:
@@ -1193,16 +1123,8 @@ class Strategy:
                     item = stacks[0].get("name")
                     if not item:
                         continue
-                    return remembered(Action(
-                        "window/act",
-                        {"target": {"pos": list(point)},
-                         "ops": [{"op": "take", "from": slot}]},
-                        f"回收熔炉前的{label}",
-                        "gain",
-                        item,
-                        evidence=point,
-                        purpose="recover_station",
-                    ))
+                    return remembered(take_action(point, slot, item, f"回收熔炉前的{label}",
+                                                  purpose="recover_station"))
                 bag = count_items(inventory)
                 if not any(bag[pick] for pick in PICKS):
                     if restore := self.restore_mining_pick(inventory, bag, 1):
@@ -1253,13 +1175,8 @@ class Strategy:
         terrain = Terrain(self.probe, snap)
         radius = WOOD_SEARCH_RADIUS if wood else HORIZONTAL_RANGE
 
-        async def accepts(state):
-            return check is None or await check(state, terrain)
-
-        async def neighbors(state):
-            origin = state.point
+        def destinations_for(origin):
             x, y, z = origin
-            edits = dict(state.edits)
             confined = origin in self.passage_rooms
             adjacent = ((x + dx, y + dy, z + dz) for dx, dz in CARDINAL for dy in (0, -1, 1))
             destinations = tuple(landing for landing in adjacent if self.passage_walk_allowed(origin, landing))
@@ -1269,43 +1186,18 @@ class Strategy:
                               and target not in destinations else None)
             if pickup_landing is not None:
                 destinations = (*destinations, pickup_landing)
-            eligible = [landing for landing in destinations
-                        if (known_stands is None or landing in known_stands)
-                        and max(abs(landing[0] - home[0]), abs(landing[2] - home[2])) <= radius
-                        and abs(landing[1] - home[1]) <= 8 and self.probe.inside(snap, landing, 1)
-                        and not unsafe_destination(snap, landing, probe=self.probe)
-                        and (origin != home or (landing not in avoid and self.probe.waypoint_available(snap, landing)))]
-            eligible.sort(key=lambda p: (min(lower_bound(p, goal) for goal in stands), p))
-            # A flat adjacent goal can finish the search without probing any other direction.
-            prefetch_from = 1 if origin == home and eligible and eligible[0] in stands and eligible[0][1] == y else 0
-            for index, landing in enumerate(eligible):
-                if index == prefetch_from:
-                    await terrain.read([(lx, ly - 1, lz) for lx, ly, lz in eligible[index:]], edits)
-                body = await terrain.step(origin, landing, edits)
-                if body is None:
-                    continue
-                blockers = [(p, b) for p, b in zip(opening_cells(origin, landing), body) if not dry_air(b)]
-                if blockers and (not wood or confined or any(
-                        wet_block(b) or not (b.get("name") or "").endswith("_leaves") for _, b in blockers)):
-                    continue
-                kind = "walk"
-                if blockers:
-                    kind = "leaves"
-                elif landing == pickup_landing:
-                    kind = "pickup"
-                if self.probe.edge_deferred(origin, landing, kind):
-                    continue
-                if blockers and origin == home and not self.clear_leaf(snap, *max(blockers, key=lambda row: row[0][1])):
-                    continue
-                cleared = {**edits, **dict.fromkeys((p for p, _ in blockers), "air")}
-                next_state = replace(state, point=landing, edits=frozenset(cleared.items()))
-                cost = WALK_COST + abs(landing[1] - y) + len(blockers) * LEAF_COST
-                yield Edge(next_state, kind, cost, len(blockers), tuple(blockers))
+            if known_stands is not None:
+                destinations = tuple(landing for landing in destinations if landing in known_stands)
+            return destinations, pickup_landing
+
+        def can_clear_leaves(origin, blockers):
+            return origin not in self.passage_rooms and (
+                origin != home or bool(self.clear_leaf(snap, *max(blockers, key=lambda row: row[0][1]))))
 
         progress_avoid = set(self.probe.walked) if partial else ()
-        route = await search(home, stands, neighbors, accepts, radius=radius,
-                             extra_steps=4 if wood else None, allow_progress=partial,
-                             progress_avoid=progress_avoid, uphill=uphill)
+        route = await find_walk_route(
+            terrain, home, stands, destinations_for, radius=radius, avoid=avoid, check=check,
+            clear_leaves=can_clear_leaves if wood else None, partial=partial, progress_avoid=progress_avoid, uphill=uphill)
         if route is None:
             return None
         first = route.steps[0]
@@ -1711,9 +1603,7 @@ class Strategy:
             floor = await self.probe.block(snap, (x, y - 1, z))
             feet = await self.probe.block(snap, home)
             head = await self.probe.block(snap, (x, y + 1, z))
-            if (solid_ground(floor.get("name")) and floor.get("name") not in FALLING_BLOCKS
-                    and not wet_block(floor) and feet.get("name") in PASSABLE
-                    and head.get("name") in PASSABLE and not wet_block(feet) and not wet_block(head)):
+            if pillar_site_safe(floor, feet, head):
                 return Action("place", {"item": material, "pos": list(home)},
                               "原地起跳向上垫高", "pillar", material,
                               evidence=home, purpose="stair_clearance")
@@ -2356,16 +2246,6 @@ class Strategy:
                 "z": z + min(0.75, max(0.25, dropped[2] - z)), "range": 0.15}
         return replace(action, args=args, item=name, verify="gain", drop_entity=drop_entity)
 
-    @staticmethod
-    def item_drops(drops):
-        for entity in drops:
-            stack = entity.get("item") or ""
-            name, separator, count = stack.rpartition("x")
-            pos = position(entity.get("pos"))
-            if pos and separator and count.isdigit() and int(count):
-                ident = entity.get("id")
-                yield DroppedItem(name, pos, ident if type(ident) is int else None)
-
     async def pickup(self, snap, item, *, near=None):
         try:
             drops = await self.probe.dropped_items(snap)
@@ -2375,7 +2255,7 @@ class Strategy:
         if self.drop_search[0] is not observation:
             self.drop_search = observation, set()
         missed = self.drop_search[1]
-        for drop in self.item_drops(drops):
+        for drop in collectible_drops(drops):
             name, pos = drop.name, drop.pos
             if drop.key in missed:
                 continue
@@ -3301,7 +3181,7 @@ class Strategy:
                 return None
             return await self.need(snap, inventory, bag, "furnace", 1, chain)
         view = self.furnaces.get(furnace)
-        sections = (view[1].get("sections") or {}) if view else {}
+        sections = view_sections(view)
         far = not await self.work_block_reachable(snap, furnace)
         if (view or far) and bag[wanted] < batch and not (sections.get("input") or sections.get("output")):
             return await self.need(snap, inventory, bag, material, batch, chain)
@@ -3311,15 +3191,14 @@ class Strategy:
         if far:
             return await self.move_toward(snap, furnace, "走近熔炉", detour=True, work_block=True)
         target = {"pos": list(furnace)}
-        if not view or time.monotonic() - view[0] > 3:
-            return Action("window/view", {"target": target}, "查看熔炉", "window", evidence=furnace)
+        if not view_is_current(view):
+            return view_action(furnace, "查看熔炉")
         data = view[1]
         output = sections.get("output") or []
         if output:
             product = output[0].get("name")
             if product == item or (item == "iron_ingot" and product == "charcoal"):
-                return Action("window/act", {"target": target, "ops": [{"op": "take", "from": "output"}]},
-                              "取出熔炼产物", "gain", product, evidence=furnace)
+                return take_action(furnace, "output", product, "取出熔炼产物")
             return None
         inputs = sections.get("input") or ()
         if inputs and all(entry.get("name") in LOGS for entry in inputs):

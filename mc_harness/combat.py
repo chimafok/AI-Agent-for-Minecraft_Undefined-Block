@@ -3,10 +3,13 @@ import math
 import time
 from dataclasses import dataclass, replace
 
+from .actions import Action
+from .drops import item_drops
+from .inventory import count_items
 from .probe import CARDINAL
 from .safety import HOSTILE_REASONS, RANGED_REASONS, danger, nearby_threats, threat_reach, unsafe_destination
-from .strategy import Action, DEFENSE_WEAPONS, action_key, retreat_edge, shield_action
-from .world import cell, count_items, position, stand_position
+from .strategy import DEFENSE_WEAPONS, action_key, retreat_edge, shield_action
+from .world import cell, position, stand_position
 
 MOB_DROPS = {
     "zombie": {"rotten_flesh", "iron_ingot", "carrot", "potato", "music_disc_lava_chicken"},
@@ -596,11 +599,9 @@ class Combat:
             return "击杀待确认"
         drops = (await self.probe.dropped_items(snap, radius=28) if self.goal == "ghast"
                  else await self.probe.dropped_items(snap))
-        for drop in drops:
-            name, _, _ = (drop.get("item") or "").rpartition("x")
-            pos = position(drop.get("pos"))
-            if (type(drop.get("id")) is int and drop["id"] not in self.drop_ids
-                    and name in MOB_DROPS[self.goal] and pos and math.dist(pos, point) <= 2.5):
-                self.kill_drop = {"实体": drop["id"], "物品": name, "坐标": pos}
+        for drop in item_drops(drops):
+            if (drop.entity is not None and drop.entity not in self.drop_ids
+                    and drop.name in MOB_DROPS[self.goal] and math.dist(drop.pos, point) <= 2.5):
+                self.kill_drop = {"实体": drop.entity, "物品": drop.name, "坐标": drop.pos}
                 return "目标完成"
         return "击杀待确认" if self.clock() - started >= 2 else None

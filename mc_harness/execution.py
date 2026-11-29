@@ -3,18 +3,19 @@ import math
 import time
 from dataclasses import dataclass
 
+from .actions import LEGACY_PASSAGE_SUMMARY, Action, recorded_action
 from .api import GameError, action_wait_seconds
+from .furnace import remember_view
+from .inventory import LOGS, PLANKS, count_items, stock, worn_pick
 from .navigation import Terrain, dry_air, follows_surface, follows_walk
-from .probe import AIR, HAZARDS, PASSABLE, WATER, wet_block
+from .probe import AIR, HAZARDS, WATER, pillar_site_safe, wet_block
 from .safety import danger, low_oxygen, unsafe_destination
 from .strategy import (
-    BLOCK_BREAKS, FALLING_BLOCKS, LOGS, MINERAL_DIG_FOOT_RANGE, MINE_ORES, PLANKS, URGENT_HIT_INTERVAL_MS,
-    WORKSTATIONS, Action, action_key, eye_distance, log_in_reach, solid_ground, stock, wood_dig_in_reach,
-    worn_pick,
+    BLOCK_BREAKS, MINERAL_DIG_FOOT_RANGE, MINE_ORES, URGENT_HIT_INTERVAL_MS,
+    WORKSTATIONS, action_key, eye_distance, log_in_reach, wood_dig_in_reach,
 )
-from .world import cell, count_items, position, stand_position
+from .world import cell, position, stand_position
 
-LEGACY_PASSAGE_SUMMARY = "进入已确认干燥的贯通矿道"
 HELD_MOVEMENT = {"sprint", "evade", "burst", "surface_hold"}
 UNCERTAIN_ERRORS = {"interrupted", "dead", "not_connected", "inventory_full"}
 
@@ -31,13 +32,6 @@ class HeldMovement:
 def same_world(before, scope):
     return all(before.get(field, value) == value
                for field, value in zip(("server", "dimension", "death"), scope[1:]))
-
-
-def recorded_action(entry):
-    fields = entry["action"]
-    if fields["name"] == "move_to" and not fields.get("purpose") and fields.get("summary") == LEGACY_PASSAGE_SUMMARY:
-        fields = {**fields, "purpose": "passage_entry"}
-    return Action(**fields)
 
 
 def sprint_progress(start, limit, status):
@@ -437,10 +431,7 @@ class Executor:
                     self.probe.block(snap, point, renewed=True),
                     self.probe.block(snap, (x, y + 1, z), renewed=True),
                 )
-                return (snap.status.get("on_ground") is True
-                        and solid_ground(floor.get("name")) and floor.get("name") not in FALLING_BLOCKS
-                        and not wet_block(floor) and feet.get("name") in PASSABLE
-                        and head.get("name") in PASSABLE and not wet_block(feet) and not wet_block(head))
+                return snap.status.get("on_ground") is True and pillar_site_safe(floor, feet, head)
             if action.verify == "scaffold":
                 return (bool(point) and eye_distance(snap, point) <= 4.1
                         and await self.probe.place_check(snap, point, renewed=True, any_support=True))
@@ -603,9 +594,7 @@ class Executor:
             if action.name == "window/act" and action.evidence:
                 point = tuple(action.evidence)
                 view = (response or {}).get("window")
-                if isinstance(view, dict) and isinstance(view.get("sections"), dict):
-                    self.strategy.furnaces[point] = time.monotonic(), view
-                else:
+                if not remember_view(self.strategy.furnaces, point, view):
                     self.strategy.furnaces.pop(point, None)
             if action.verify == "target_attack" and (
                     (error and error.code == "interrupted" and not error.unknown)
@@ -683,10 +672,7 @@ class Executor:
                         or status.get("in_water") or status.get("submerged")):
                     return False
             if kind == "window":
-                if isinstance(receipt.get("sections"), dict):
-                    self.strategy.furnaces[tuple(action.evidence)] = time.monotonic(), receipt
-                    return True
-                return False
+                return remember_view(self.strategy.furnaces, tuple(action.evidence), receipt)
             if kind in BLOCK_BREAKS | {"dig"}:
                 if kind == "dig" and action.item:
                     inventory = await self.observer.inventory(snap)

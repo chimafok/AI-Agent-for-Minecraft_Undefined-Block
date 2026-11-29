@@ -1,12 +1,13 @@
 import asyncio
 import math
 import time
-from collections import Counter, deque
+from collections import deque
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Mapping
 
 from .api import GameError
+from .inventory import count_items as count_items
 
 ARROW_PRESSURE_SECONDS = 4.5
 ARCHERS = {"skeleton", "stray", "bogged", "pillager", "parched"}
@@ -40,15 +41,6 @@ def freshen(value):
     if isinstance(value, list):
         return tuple(map(freshen, value))
     return value
-
-
-def count_items(inventory):
-    result = Counter()
-    for item in inventory.get("items") or ():
-        name, count = item.get("name"), item.get("count")
-        if isinstance(name, str) and type(count) is int and count > 0:
-            result[name] += count
-    return result
 
 
 @dataclass(frozen=True)

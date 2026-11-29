@@ -8,12 +8,13 @@ from pathlib import Path
 import httpx
 
 from .api import GameClient
+from .inventory import pick_choices, stock
 from .journal import Journal
 from .minerals import MINE_ORES
 from .model import Advisor
 from .probe import Boundary, Probe
 from .runtime import Runtime
-from .strategy import RECIPES, STAIR_ROCK, MiningPassage, pick_choices, stock
+from .strategy import RECIPES, STAIR_ROCK, MiningPassage
 from .world import Observer
 
 

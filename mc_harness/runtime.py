@@ -8,11 +8,12 @@ from pathlib import Path
 from .api import GameError
 from .combat import BlazeGuard, Combat, RETREAT_MOVEMENT
 from .execution import Executor
+from .inventory import count_items, stock
 from .console import format_decision
 from .planning import HybridPlanner
 from .safety import HOSTILE_REASONS, INCOMING_ARROW, RANGED_DANGER, RANGED_REASONS, danger
-from .strategy import DIAMOND_GOALS, LABELS, RECIPES, ROUTES, STAIR_BLOCKS, Strategy, action_key, stock
-from .world import cell, count_items
+from .strategy import DIAMOND_GOALS, LABELS, RECIPES, ROUTES, STAIR_BLOCKS, Strategy, action_key
+from .world import cell
 
 SCORE_TABLE = json.loads(Path(__file__).with_name("score_v2.json").read_text(encoding="utf-8"))
 AUTH_ERRORS = {"invalid_credentials", "no_profile", "auth_error"}
