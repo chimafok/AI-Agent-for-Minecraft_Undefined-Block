@@ -7,6 +7,12 @@
 - 用户提供 agent-api-spec-dist.md：与教学包 reference/API_群文件_v1.3.md 内容一致；
   标题 v1.3，历史包含 1.3.1。公网入口为 https://mc-api.windywindie.top/api/v1。
 - 教学包 reference/API_上游v1.3.11.md：2026-11-15 的上游规范快照。
+- 2026-11-30 在线核对：上游 package.json 标记 **1.3.24**（commit `45f702a`）；
+  本地桥接已 `git pull` 升级到 1.3.24 并重启（`src/index.js config.json`）。
+  1.3.15–1.3.24 主要变化：按角色分配代理后端/`status.server`、死亡循环保护、
+  `/chat` 可并发、氧气被实体 air_supply 覆盖的修复；本地单人部署使用 direct
+  readiness，无影响。关键能力（`/control wait:false`、`status.speed/velocity`、
+  `dig_unconfirmed`、`/stop` 释放锁、`move_to range:0`）在 1.3.14 即已具备。
 - 2026-11-17 在线核对：上游 package.json 标记 1.3.14，文件 blob SHA
   `60a99e47bc39023187166a1080ba7a0d06cf6136`；API 文档 blob SHA
   `38d7c0e1d8435cfef5e5432044fdb94deb05ccdd`。

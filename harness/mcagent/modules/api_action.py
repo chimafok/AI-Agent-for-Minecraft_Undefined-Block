@@ -678,13 +678,14 @@ class ActionRunner:
     # ---- control-key navigation (replaces server move_to/dig) ----------
 
     def _control_nav_enabled(self) -> bool:
-        """MC_AGENT_CONTROL_NAV: 1 (default) uses raw control keys.
+        """Custom control navigator switch (OFF by default).
 
-        Set to 0 to fall back to the server's move_to/dig actions.
+        The official server move_to/dig is the default path again; set
+        MC_AGENT_CONTROL_NAV=1 to use the experimental control-key navigator.
         """
         import os
-        return os.environ.get("MC_AGENT_CONTROL_NAV", "1") not in (
-            "0", "false", "no")
+        return os.environ.get("MC_AGENT_CONTROL_NAV", "0") in (
+            "1", "true", "yes")
 
     def _control_nav(self):
         from . import control_nav
@@ -692,10 +693,10 @@ class ActionRunner:
 
     def _call(self, action: str, args: dict) -> dict:
         if action == "move_to":
-            # Cap the server pathfinder budget: holding the action lock for its
-            # full 8s default is what made turning on the fly feel locked up.
+            # Official API: move_to has no timeout_ms (it self-reports stalled
+            # after 8s without displacement).  Never inject unknown params.
             args = dict(args or {})
-            args.setdefault("timeout_ms", 4000)
+            args.pop("timeout_ms", None)
         outcome = self._executor.execute({"action": action, "args": args},
                                          {}, deadline=None)
         self.last_result = outcome.get("result")
