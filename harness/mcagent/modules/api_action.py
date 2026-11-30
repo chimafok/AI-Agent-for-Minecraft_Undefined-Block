@@ -544,18 +544,6 @@ class ActionRunner:
         if refusal is not None:
             return refusal
         if action == "move_to":
-            if self._control_nav_enabled():
-                target = (args or {}).get("pos")
-                if isinstance(target, list) and len(target) == 3:
-                    return self._post_check(
-                        action, args,
-                        self._control_nav().move_to(target))
-                return self._post_check(
-                    action, args,
-                    {"status": "failed",
-                     "error": {"code": "bad_args",
-                               "message": "move_to needs pos"}})
-            # legacy server pathfinder only when explicitly switched off
             out = self._call(action, args)
             if (out.get("status") != "success"
                     and (out.get("error") or {}).get("code") == "stalled"):
@@ -581,15 +569,6 @@ class ActionRunner:
                     pass
             return out
         if action == "dig":
-            if self._control_nav_enabled():
-                target = (args or {}).get("pos")
-                if isinstance(target, list) and len(target) == 3:
-                    out = self._control_nav().dig(target)
-                    if out.get("status") == "success":
-                        return self._post_check(action, args, out)
-                    # fall back to the server dig once (control regression guard)
-                    return self._post_check(action, args,
-                                            self._call(action, args))
             pos = args.get("pos")
             dist = None
             if isinstance(pos, list) and len(pos) == 3:
@@ -676,20 +655,6 @@ class ActionRunner:
         return self._post_check(action, args, self._call(action, args))
 
     # ---- control-key navigation (replaces server move_to/dig) ----------
-
-    def _control_nav_enabled(self) -> bool:
-        """Custom control navigator switch (OFF by default).
-
-        The official server move_to/dig is the default path again; set
-        MC_AGENT_CONTROL_NAV=1 to use the experimental control-key navigator.
-        """
-        import os
-        return os.environ.get("MC_AGENT_CONTROL_NAV", "0") in (
-            "1", "true", "yes")
-
-    def _control_nav(self):
-        from . import control_nav
-        return control_nav.Controller(self)
 
     def _call(self, action: str, args: dict) -> dict:
         if action == "move_to":
