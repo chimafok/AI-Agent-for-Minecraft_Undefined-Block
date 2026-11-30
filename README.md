@@ -6,6 +6,7 @@
 
 - [mc_harness/](mc_harness/) 存放 Bot 实现，[tests/](tests/) 存放自动回归。
 - [开发与测试指南](docs/development.md)包含配置、回归命令和 LAN 场景。[架构设计](docs/architecture.md)记录规划、观测和执行规则。[修改报告](CHANGE_REPORT.md)记录版本与验收结果。[初版设计](docs/archive/initial-design.md)保留历史方案。
+- [Minecraft Bot 成就任務線](docs/achievement-route.md)记录已定稿的 13 步比赛计划，[成就分數、觸發條件與 API](docs/achievement-scoring-api.md)提供计分和接口说明。
 - `.harness/` 存放本地运行状态。历史实测资料归档在 `.harness/archive/`，`.env` 用于本地配置。Git 会忽略本地状态目录和配置文件。
 
 ## 安装与快速验证
