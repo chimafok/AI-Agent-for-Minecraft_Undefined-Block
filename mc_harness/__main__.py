@@ -168,6 +168,7 @@ async def run_live(args, journal):
             result = await Runtime(api, Observer(api), Probe(api, bounds, cube_batch=4), journal, advisor=advisor,
                                    goal=args.goal_item, advancement=args.goal_advancement, goal_mob=goal_mob,
                                    conditional=args.conditional, from_empty=from_empty,
+                                   competition_route=not (args.goal_item or args.goal_advancement or goal_mob),
                                    logger=None if journal.live_log is not None else print).run(start, finish)
             print(f"{result}（场次 {journal.run_id}）" if journal.live_log is not None else result)
             return result

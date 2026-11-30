@@ -18,13 +18,14 @@ MOB_DROPS = {
     "blaze": {"blaze_rod"},
     "wither_skeleton": {"bone", "coal", "wither_skeleton_skull"},
     "ghast": {"ghast_tear", "gunpowder"},
+    "enderman": {"ender_pearl"},
 }
 NETHER_MOBS = {"blaze", "wither_skeleton"}
 RETREAT_MOVEMENT = {"sprint", "evade", "burst", "move"}
 ATTACK_REACH = 3.2
 ATTACK_WINDOW_MS = 3200
-MELEE_MOBS = {"zombie", "spider", "wither_skeleton"}
-MELEE_SPACING = {"zombie": 2.6, "spider": 2.8, "wither_skeleton": 2.8}
+MELEE_MOBS = {"zombie", "spider", "wither_skeleton", "enderman"}
+MELEE_SPACING = {"zombie": 2.6, "spider": 2.8, "wither_skeleton": 2.8, "enderman": 2.9}
 BOW_DODGE_LEAD = 0.55
 BOW_SHIELD_LEAD = 0.58
 BLAZE_WINDUP = 3.0

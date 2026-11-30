@@ -16,7 +16,7 @@ from .minerals import (
     MINERAL_COMPANION_ITEMS, MINERAL_DROPS, MINERAL_FACE_REACH, MINERAL_FUEL_RESERVE, MINERAL_SEARCH_LEVEL,
     MINERAL_TARGETS, MINE_ORES, follows_vein, vein_neighbors,
 )
-from .mine_exit import MINE_FLOOR_REPLACEMENT, MineExit
+from .mine_exit import MINE_EXIT_FLOOR_REPAIR, MINE_FLOOR_REPLACEMENT, MineExit
 from .navigation import (
     DIG_COST, HORIZONTAL_RANGE, PLACE_COST, STEP_COST, SURFACE_RANGE, SURFACE_SWIM_DRIFT, WALK_COST,
     Edge, Route, SearchState, SurfaceCrossing, Terrain, adjacent_stands, dry_air, find_walk_route, follows_surface,
@@ -60,7 +60,8 @@ SOIL_DROPS = {"grass_block": "dirt", "podzol": "dirt", "dirt": "dirt",
 WORKSTATIONS = {"crafting_table": "工作台", "furnace": "熔炉"}
 STATION_RECOVERY_SECONDS = 12
 BLOCK_BREAKS = {"break_block", "break_ore", "break_log", "break_workbench"}
-DIAMOND_GOALS = {"diamond", "diamond_boots", "diamond_chestplate"}
+DIAMOND_GOALS = {"diamond", "diamond_pickaxe", "diamond_sword", "diamond_helmet", "diamond_chestplate",
+                 "diamond_leggings", "diamond_boots"}
 FUELS = {"coal": 8, "charcoal": 8, **{wood + "_planks": 1.5 for wood in WOODS}}
 FOOD = ("cooked_beef", "cooked_porkchop", "cooked_mutton", "cooked_chicken",
         "baked_potato", "bread", "cooked_cod", "cooked_salmon", "apple", "carrot",
@@ -92,6 +93,23 @@ RECIPES = {
     "diamond_chestplate": (1, {"diamond": 8}, True),
     "torch": (4, {"@coal": 1, "stick": 1}, False),
     "shield": (1, {"@planks": 6, "iron_ingot": 1}, True),
+    "bucket": (1, {"iron_ingot": 3}, True),
+    "flint_and_steel": (1, {"flint": 1, "iron_ingot": 1}, False),
+    "diamond_sword": (1, {"stick": 1, "diamond": 2}, True),
+    "diamond_helmet": (1, {"diamond": 5}, True),
+    "diamond_leggings": (1, {"diamond": 7}, True),
+    "enchanting_table": (1, {"book": 1, "diamond": 2, "obsidian": 4}, True),
+    "book": (1, {"paper": 3, "leather": 1}, False),
+    "paper": (3, {"sugar_cane": 3}, True),
+    "blaze_powder": (2, {"blaze_rod": 1}, False),
+    "ender_eye": (1, {"ender_pearl": 1, "blaze_powder": 1}, False),
+    "wooden_hoe": (1, {"@planks": 2, "stick": 2}, True),
+    "fishing_rod": (1, {"stick": 3, "string": 2}, True),
+    "compass": (1, {"iron_ingot": 4, "redstone": 1}, True),
+    "respawn_anchor": (1, {"crying_obsidian": 6, "glowstone": 3}, True),
+    "glowstone": (1, {"glowstone_dust": 4}, False),
+    "brewing_stand": (1, {"blaze_rod": 1, "@stone": 3}, True),
+    "glass_bottle": (3, {"glass": 3}, True),
     "bread": (1, {"wheat": 3}, True),
 }
 GATHER = {
@@ -101,6 +119,7 @@ GATHER = {
     "@stone": (STONE, 1),
     **MINERAL_TARGETS,
     "wheat": ({"wheat"}, 0),
+    "sugar_cane": ({"sugar_cane"}, 0),
 }
 ROUTES = {
     "minecraft:story/mine_stone": ("@stone", 1, 4),
@@ -322,7 +341,8 @@ class Strategy:
 
     async def candidates(self, snap, inventory, completed, scores, *, goal=None, advancement=None,
                          elapsed=0, remaining=28800, compare_mining_targets=False,
-                         preferred_advancement=None, compare_advancements=False, shared_iron=0):
+                         preferred_advancement=None, compare_advancements=False, shared_iron=0,
+                         achievement_route=None):
         self.enter(snap)
         self.blocked_reason = None
         self.waiting_for_furnace = False
@@ -412,6 +432,12 @@ class Strategy:
                 return [Candidate("预备替换镐", self.keep_highest_pick_in_offhand(spare, inventory, bag), 1000)]
         if preparing_shield:
             route = [("shield", "shield", 1, 1)]
+        elif achievement_route is not None:
+            choices = await achievement_route.candidates(snap, inventory, bag, completed, scores, remaining)
+            result = [Candidate(objective, self.keep_highest_pick_in_offhand(action, inventory, bag), rank)
+                      for objective, action, rank in choices if not self.probe.deferred(action.name, action_key(action))]
+            self.mining_route_blocked = False
+            return result
         elif goal:
             route = [(goal, goal, 1, 1)]
         else:
@@ -449,7 +475,6 @@ class Strategy:
         if not result and available and self.mining_route_blocked and not self.waiting_for_furnace:
             home = cell(snap.pos)
             if home in self.passage_rooms and (action := await self.retreat_in_mine(snap)):
-                self.probe.defer("blocked_mining_pocket", home, 90)
                 return [Candidate("矿道回退", action, 0)]
             if action := await self.change_mining_stand(snap):
                 return [Candidate("换位置找矿", action, 0)]
@@ -1267,8 +1292,8 @@ class Strategy:
                 return replace(action, purpose="workbench_return")
         return None
 
-    async def return_to_mine_entrance(self, snap):
-        return await self.follow_mine_route(snap, self.mine_exit.entrance)
+    async def return_to_mine_entrance(self, snap, bag=None):
+        return await self.follow_mine_route(snap, self.mine_exit.entrance, repair_with=bag)
 
     def mine_retreat_blocked(self, stand):
         return stand in self.blocked_mining_stands or self.probe.deferred("blocked_mining_pocket", stand)
@@ -1287,14 +1312,16 @@ class Strategy:
         if recorded:
             for target in recorded:
                 if action := await self.follow_mine_route(snap, target, retreat=True):
+                    self.probe.defer("blocked_mining_pocket", home, 90)
                     return action
             return None
         legacy = [point for point in previous if self.passage_walk_allowed(home, point)]
         if stand := await self.probe.dry_destination(snap, legacy, returning=True):
+            self.probe.defer("blocked_mining_pocket", home, 90)
             return move(stand, "沿走过的路退出不明洞穴边缘")
         return None
 
-    async def follow_mine_route(self, snap, target, *, retreat=False):
+    async def follow_mine_route(self, snap, target, *, retreat=False, repair_with=None):
         home = cell(snap.pos)
         if (target is None or home == target or not snap.status.get("on_ground")
                 or snap.status.get("in_water") or snap.status.get("submerged")):
@@ -1310,7 +1337,8 @@ class Strategy:
         neighbors = self.mine_exit.links.get(home, ())
         label = "沿已核对的矿道退回安全站位" if retreat else "沿走过的矿道返回地表"
         purpose = "mine_retreat" if retreat else "mine_exit"
-        for stand in sorted(set(neighbors) & distances.keys(), key=lambda point: (distances[point], point)):
+        candidates = sorted(set(neighbors) & distances.keys(), key=lambda point: (distances[point], point))
+        for stand in candidates:
             if (not self.probe.waypoint_available(snap, stand) or not self.probe.inside(snap, stand, 1)
                     or edge_blocked(home, stand) or unsafe_destination(snap, stand, probe=self.probe)
                     or not await terrain.dry_step(home, stand)):
@@ -1320,6 +1348,15 @@ class Strategy:
             return self.routed_action(move(stand, label, purpose=purpose), home, edge, route, target)
         if retreat:
             return None
+        if repair_with:
+            material = next((name for name in BRIDGE_BLOCKS if repair_with.get(name)), None)
+            if material:
+                for x, y, z in candidates:
+                    floor = x, y - 1, z
+                    if (not self.probe.deferred("place", floor)
+                            and await self.mine_floor_site(snap, floor, material, returning=True, renewed=True)):
+                        return Action("place", {"item": material, "pos": list(floor)}, "补回受损的返程底板",
+                                      "place", material, evidence=floor, purpose=MINE_EXIT_FLOOR_REPAIR)
         # After a retreat or a changed block, look for a checked connection to a still-linked stand.
         nearby = {point for point in distances if math.dist(home, point) <= 5}
         if nearby:
@@ -1698,15 +1735,15 @@ class Strategy:
             self.climb_visited.clear()
             self.climb_retry_until = time.monotonic() + SURFACE_CLIMB_RETRY_SECONDS
 
-    async def climb_surface(self, snap, inventory, bag, toward):
+    async def climb_surface(self, snap, inventory, bag, toward, *, stand_goal=False):
         if (not snap.status.get("on_ground") or snap.status.get("in_water")
                 or snap.status.get("submerged") or snap.status.get("in_lava")):
             return None
         home = cell(snap.pos)
         x, y, z = home
-        target_in_reach = (toward[1] <= y + 1
-                           or (math.dist(snap.pos, toward) < MINERAL_DIG_FOOT_RANGE
-                               and eye_distance(snap, toward) <= 4.1))
+        target_in_reach = toward[1] <= y if stand_goal else (
+            toward[1] <= y + 1 or (math.dist(snap.pos, toward) < MINERAL_DIG_FOOT_RANGE
+                                  and eye_distance(snap, toward) <= 4.1))
         if target_in_reach:
             self.climb_target = None
             self.climb_visited.clear()
@@ -2279,9 +2316,11 @@ class Strategy:
                 goals.append(stand)
         return await self.resource_route(snap, point, goals, "沿已走过的矿道换站继续采矿")
 
-    async def mine_floor_site(self, snap, point, material, *, ore=None, renewed=False):
+    async def mine_floor_site(self, snap, point, material, *, ore=None, returning=False, renewed=False):
         home = cell(snap.pos)
-        if (home not in self.mine_exit.repair_stands(point) or material not in BRIDGE_BLOCKS
+        stands = self.mine_exit.repair_stands(point) if not returning else self.mine_exit.links.get(
+            self.mine_exit.supported_stand(point), ())
+        if (home not in stands or not self.mine_exit.is_floor(point) or material not in BRIDGE_BLOCKS
                 or not snap.status.get("on_ground") or snap.status.get("in_water") or snap.status.get("submerged")
                 or not self.probe.inside(snap, point, 1) or unsafe_destination(snap, home, probe=self.probe)
                 or math.dist(snap.pos, point) > 3.5 or eye_distance(snap, point) > 4.1):
@@ -3538,4 +3577,8 @@ def action_key(action):
         return action.target_entity
     if action.name == "move_to" and action.drop_entity is not None:
         return action.drop_entity
+    if action.name in {"interact", "shoot", "window/view", "window/act"}:
+        target = action.args.get("target") or action.args
+        if (ident := target.get("entity_id")) is not None:
+            return ident
     return tuple(action.evidence) if action.evidence else action.item or action.name

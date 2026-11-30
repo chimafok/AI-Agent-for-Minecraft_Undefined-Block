@@ -108,6 +108,15 @@ class Journal:
             return row["start"], row["finish"]
         return await self._run(work)
 
+    async def achievement_checkpoint(self):
+        def work(db):
+            row = db.execute(
+                "SELECT data FROM events WHERE run=? AND kind=? ORDER BY id DESC LIMIT 1",
+                (self.run_id, "成就路线检查点"),
+            ).fetchone()
+            return json.loads(row["data"])["state"] if row else None
+        return await self._run(work)
+
     async def event(self, kind, **data):
         await self._run(lambda db: db.execute(
             "INSERT INTO events(run,at,kind,data) VALUES (?,?,?,?)",

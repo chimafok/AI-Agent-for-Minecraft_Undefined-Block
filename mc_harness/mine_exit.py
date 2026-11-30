@@ -9,6 +9,7 @@ OVERWORLD_BUILD_LIMIT = 320
 MINE_ENTRY_STEPS = {"mine_descent", "mine_approach", "passage_entry"}
 MINE_RETURN_STEPS = {"mine_exit", "mine_retreat"}
 MINE_FLOOR_REPLACEMENT = "mine_floor_replacement"
+MINE_EXIT_FLOOR_REPAIR = "mine_exit_floor_repair"
 
 
 class MineExit:

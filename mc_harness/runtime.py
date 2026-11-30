@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
+from .achievement_route import AchievementRoute
 from .api import GameError
 from .combat import BlazeGuard, Combat, RETREAT_MOVEMENT
 from .execution import Executor, same_world
@@ -35,7 +36,7 @@ def timestamp(value):
 class Runtime:
     def __init__(self, api, observer, probe, journal, *, advisor=None, goal=None, advancement=None, goal_mob=None,
                  conditional=(), logger=print, from_empty=False,
-                 buried_routes=True, continuous_approach=True):
+                 buried_routes=True, continuous_approach=True, competition_route=False):
         self.api = api
         self.observer = observer
         self.probe = probe
@@ -50,7 +51,11 @@ class Runtime:
         self.strategy = Strategy(api, probe, allow_pickup=not from_empty, buried_routes=buried_routes,
                                  enclosed_mining=True, continuous_approach=continuous_approach)
         self.combat = Combat(observer, probe, self.strategy, goal_mob)
-        self.executor = Executor(api, observer, probe, journal, self.strategy, combat=self.combat)
+        self.route = AchievementRoute(self.strategy, journal) if competition_route else None
+        if self.route:
+            self.probe.shared_dimensions.add("end")
+        self.executor = Executor(api, observer, probe, journal, self.strategy, combat=self.combat,
+                                 achievement_route=self.route)
         self.points = {name: row["点数"] for name, row in SCORE_TABLE.items()
                        if not row["条件"] or name in conditional}
         self.completed = set()
@@ -217,6 +222,8 @@ class Runtime:
         if self.goal_mob == "ghast":
             observer.hostile_radius = 24
         await executor.load()
+        if self.route:
+            await self.route.load()
         mine_return = await self.journal.pending_mine_return()
         while time.time() < start:
             await asyncio.sleep(min(start - time.time(), 5))
@@ -301,6 +308,12 @@ class Runtime:
                         current = latest
                     combat.enter(current)
                     bag = count_items(inventory)
+                    if self.route:
+                        await self.route.refresh(current)
+                        target = self.route.mob
+                        if combat.goal != target and not (combat.active(current) or combat.kill):
+                            combat.goal = target
+                            combat.clear_target()
                     if not checked_inventory:
                         if (bag or inventory.get("held") or inventory.get("offhand")
                                 or any((inventory.get("armor") or {}).values())):
@@ -330,7 +343,7 @@ class Runtime:
                         await asyncio.sleep(0.04)
                         continue
                     defense = combat.timed_defense(current) if emergency is None else None
-                    if (self.goal_mob and not combat.retreating and not combat.kill and defense is None
+                    if (combat.goal and not combat.retreating and not combat.kill and defense is None
                             and emergency != INCOMING_ARROW
                             and (combat.active(current) and not emergency
                                  or emergency is None or emergency in HOSTILE_REASONS and serial == self.last_danger)):
@@ -426,10 +439,15 @@ class Runtime:
                     if combat.kill:
                         result = await combat.kill_result(current)
                         if result:
-                            outcome = result
-                            await self.journal.event("指定击杀结果", 怪物=self.goal_mob, 目标=combat.kill[1],
-                                                     结果=outcome, 掉落=combat.kill_drop)
-                            break
+                            await self.journal.event("指定击杀结果", 怪物=combat.goal, 目标=combat.kill[1],
+                                                     结果=result, 掉落=combat.kill_drop)
+                            if self.goal_mob:
+                                outcome = result
+                                break
+                            combat.kill = None
+                            combat.kill_drop = None
+                            combat.clear_target()
+                            self.last_progress = 0
                     if combat.seeking_cover and not combat.in_cover and current.status.get("on_ground"):
                         lanes = self.probe.archer_lanes(current)
                         if lanes and all(exposed is False for _, _, exposed in lanes):
@@ -443,9 +461,9 @@ class Runtime:
                         await self.report_wait("确认威胁解除后再继续任务", current)
                         await asyncio.sleep(0.09)
                         continue
-                    observer.poll_combat(self.goal_mob is not None)
+                    observer.poll_combat(combat.goal is not None)
                     self.probe.remember_stand(current)
-                    if self.goal_mob:
+                    if self.goal_mob or planned_attack:
                         if planned_attack and not combat.kill and not executor.can_keep_moving(planned_attack):
                             result = await executor.perform(planned_attack, current, inventory, deadline)
                             if result == "skipped":
@@ -471,6 +489,10 @@ class Runtime:
                         await self.sync_progress(current, start, finish)
                     except GameError as exc:
                         await self.journal.event("进度观察失败", **exc.log_fields())
+                    if self.route and self.progress_scope != current.scope:
+                        await self.report_wait("等待当前世界的服务器成就清单", current)
+                        await asyncio.sleep(0.3)
+                        continue
                     quantity = stock(bag, self.goal) if self.goal else 0
                     if mine_return and not same_world(mine_return, current.scope):
                         mine_return = None
@@ -482,7 +504,7 @@ class Runtime:
                             if outcome == "目标完成" and quantity:
                                 await self.journal.event("目标入包", 物品=self.goal, 数量=quantity)
                             break
-                        if action := await self.strategy.return_to_mine_entrance(current):
+                        if action := await self.strategy.return_to_mine_entrance(current, bag):
                             await self.report_decision("返回矿洞入口", action, "规则")
                             await executor.perform(action, current, inventory, deadline, expected_danger=serial)
                         else:
@@ -490,7 +512,7 @@ class Runtime:
                             await asyncio.sleep(0.5)
                         continue
                     preparing_shield = self.strategy.shield_preparation_pending(inventory, bag)
-                    all_goals_done = not (self.goal or self.advancement) and set(ROUTES) <= self.completed
+                    all_goals_done = not (self.route or self.goal or self.advancement) and set(ROUTES) <= self.completed
                     if (boots_diamonds_needed and (not quantity or self.strategy.has_vein_work(current))
                             and bag["diamond"] != last_diamond_count):
                         last_diamond_count = bag["diamond"]
@@ -534,14 +556,17 @@ class Runtime:
                         if planner.loop and executor.held_movement:
                             await executor.interrupt()
                             continue
-                    compare_advancements = (planner is not None and not (self.goal or self.advancement)
+                    compare_advancements = (planner is not None and not (self.route or self.goal or self.advancement)
                                             and self.progress_scope == current.scope)
                     candidates = await self.strategy.candidates(
                         current, inventory, self.completed, self.points, goal=self.goal,
                         advancement=self.advancement, elapsed=time.time() - start, remaining=remaining,
                         compare_mining_targets=self.goal is not None and self.advisor is not None,
                         preferred_advancement=planner.preferred_advancement if planner else None,
-                        compare_advancements=compare_advancements, shared_iron=planner.shared_iron if planner else 0)
+                        compare_advancements=compare_advancements, shared_iron=planner.shared_iron if planner else 0,
+                        achievement_route=self.route)
+                    if self.route:
+                        await self.route.save()
                     if planner:
                         decision = await planner.select(
                             current, inventory, bag, candidates, compare_advancements, serial, deadline)
@@ -590,6 +615,8 @@ class Runtime:
                         planner.record_result(selected, result, current, bag)
                     if result == "success":
                         self.wait_reason = None
+                        if self.route:
+                            self.last_progress = 0
                         item = selected.action.item
                         if (item and selected.action.verify in {"gain", "dig", "move"}
                                 and any(aid not in self.completed and (item == target or stock({item: 1}, target))

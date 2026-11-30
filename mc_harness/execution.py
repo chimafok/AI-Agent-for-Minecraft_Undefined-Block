@@ -7,7 +7,7 @@ from .actions import LEGACY_PASSAGE_SUMMARY, Action, recorded_action
 from .api import GameError, action_wait_seconds
 from .furnace import remember_view
 from .inventory import BRIDGE_BLOCKS, LOGS, PLANKS, count_items, stock, worn_pick
-from .mine_exit import MINE_FLOOR_REPLACEMENT, MINE_RETURN_STEPS
+from .mine_exit import MINE_EXIT_FLOOR_REPAIR, MINE_FLOOR_REPLACEMENT, MINE_RETURN_STEPS
 from .navigation import Terrain, dry_air, follows_surface, follows_walk, return_cell_protected
 from .probe import AIR, HAZARDS, WATER, pillar_site_safe, wet_block
 from .safety import danger, low_oxygen, unsafe_destination
@@ -68,13 +68,14 @@ def evade_progress(start, point, status):
 
 
 class Executor:
-    def __init__(self, api, observer, probe, journal, strategy, *, combat=None):
+    def __init__(self, api, observer, probe, journal, strategy, *, combat=None, achievement_route=None):
         self.api = api
         self.observer = observer
         self.probe = probe
         self.journal = journal
         self.strategy = strategy
         self.combat = combat
+        self.achievement_route = achievement_route
         self.active = None
         self._interrupted = False
         self._off_route = False
@@ -230,7 +231,8 @@ class Executor:
         await self.journal.event("重新规划", 目标=route["target"], 起点=origin, 下一站=landing, 原因=reason)
 
     def intentional(self, action):
-        return self.combat is not None and not action.emergency and action.target_entity is not None
+        return (self.combat is not None and not action.emergency and action.target_entity is not None
+                and action.purpose != "route_item_frame")
 
     def threatened(self, action, snap, serial, *, in_flight=False):
         if action.emergency:
@@ -373,7 +375,9 @@ class Executor:
         if point and not self.probe.inside(snap, point):
             return False
         replacing_floor = action.purpose == MINE_FLOOR_REPLACEMENT
-        if not replacing_floor and action.name in {"dig", "place"} and return_cell_protected(self.strategy, point):
+        repairing_exit = action.name == "place" and action.purpose == MINE_EXIT_FLOOR_REPAIR
+        if not (replacing_floor or repairing_exit) and action.name in {"dig", "place"} and return_cell_protected(
+                self.strategy, point):
             return False
         if (point and not action.emergency
                 and (action.name == "move_to" or action.verify in HELD_MOVEMENT | {"move", "surface_move"})
@@ -390,6 +394,10 @@ class Executor:
             return False
         if action.route and tuple(action.route["origin"]) != home:
             return False
+        if self.achievement_route and (action.verify.startswith("route_") or action.purpose.startswith("route_")):
+            route_check = await self.achievement_route.precheck(action, snap)
+            if route_check is not None:
+                return route_check
         if action.name == "move_to":
             climbing = (action.purpose == "climb_step" and action.route and action.route["kind"] == "walk"
                         and tuple(map(tuple, action.route["waypoints"])) == (point,))
@@ -434,6 +442,8 @@ class Executor:
             return (bool(point) and (await self.probe.floor_check(snap, point)).safe
                     and await self.probe.step_up_clearance(snap, point))
         if action.name == "place":
+            if repairing_exit:
+                return await self.strategy.mine_floor_site(snap, point, action.item, returning=True, renewed=True)
             if replacing_floor:
                 repair = self.strategy.mine_exit.floor_repair
                 return bool(repair and repair[0] == point and await self.strategy.mine_floor_site(
@@ -575,6 +585,8 @@ class Executor:
             try:
                 if self.shield_scope is not None:
                     await self.lower_shield()
+                if self.achievement_route:
+                    await self.achievement_route.before_dispatch(action, snap)
                 if action.verify == "pillar":
                     request = self.perform_pillar(action, snap)
                 else:
@@ -587,6 +599,9 @@ class Executor:
             except GameError as exc:
                 error = exc
             observed_after = self.observer.clock()
+            if self.achievement_route and response:
+                self.achievement_route.note_receipt(action, response, snap)
+                await self.achievement_route.save()
             if action.name == "move_to":
                 receipt = error.details if error else response
                 diagnostics = {key: receipt[key] for key in ("dist", "dist_left", "target_solid", "target_unloaded")
@@ -635,6 +650,12 @@ class Executor:
                 self.observer.invalidate_inventory()
             if action.name in {"dig", "place"}:
                 self.probe.invalidate(tuple(action.evidence))
+            if action.name == "interact" and action.purpose == "route_block":
+                # Water can transform neighboring blocks and ignition fills the frame.
+                if action.args.get("item") in {"bucket", "water_bucket", "lava_bucket", "flint_and_steel", "ender_eye"}:
+                    self.probe.invalidate()
+                else:
+                    self.probe.invalidate(tuple(action.evidence))
             if action.name == "window/act" and action.evidence:
                 point = tuple(action.evidence)
                 view = (response or {}).get("window")
@@ -716,6 +737,8 @@ class Executor:
             self.active = None
 
     async def verify(self, action, before, receipt, snap, observed_after=None):
+        if self.achievement_route and action.verify.startswith("route_"):
+            return await self.achievement_route.verify(action, before, receipt, snap, self.observer, observed_after)
         if not same_world(before, snap.scope):
             return False
         kind = action.verify
@@ -755,13 +778,14 @@ class Executor:
                     pick = inventory.get("held") or {}
                     return pick.get("name") == action.item and not worn_pick(pick)
                 if kind == "armor":
-                    return (inventory.get("armor", {}).get("feet") or {}).get("name") == action.item
+                    slot = {"torso": "chest"}.get(action.args.get("slot"), action.args.get("slot", "feet"))
+                    return ((inventory.get("armor") or {}).get(slot) or {}).get("name") == action.item
                 if kind == "spend":
                     return before["count"] - after >= action.amount
                 return after - before["count"] >= action.amount
             if kind in {"place", "pillar", "scaffold", "mining_passage", "mining_seal"}:
                 block = await self.probe.block(snap, tuple(action.evidence), renewed=True)
-                if block.get("name") == action.item and action.purpose == MINE_FLOOR_REPLACEMENT:
+                if block.get("name") == action.item and action.purpose in {MINE_FLOOR_REPLACEMENT, MINE_EXIT_FLOOR_REPAIR}:
                     terrain = Terrain(self.probe, snap, renewed=True)
                     return await self.strategy.mine_exit.floor_walkable(
                         terrain, tuple(action.evidence), cell(before["pos"]))
@@ -872,6 +896,8 @@ class Executor:
                 if stand in landings:
                     outcome["workbench_trail"] = {**trail, "landings": landings[:landings.index(stand) + 1]}
         await self.journal.finish_action(ident, outcome)
+        if status == "已确认" and self.achievement_route:
+            await self.achievement_route.note_confirmed(action)
         if outcome.get("mine_walk"):
             mine_exit.record(action, cell(entry["before"]["pos"]), entry.get("mine_exit_entrance"))
         if trail := outcome.get("workbench_trail"):

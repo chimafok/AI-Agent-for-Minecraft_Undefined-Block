@@ -1,0 +1,31 @@
+STORY = "minecraft:story/"
+NETHER = "minecraft:nether/"
+END = "minecraft:end/"
+ADVENTURE = "minecraft:adventure/"
+HUSBANDRY = "minecraft:husbandry/"
+ENTER_END = STORY + "enter_the_end"
+STRONGHOLD = STORY + "follow_ender_eye"
+END_CITY = END + "find_end_city"
+ELYTRA = END + "elytra"
+ENCHANT = STORY + "enchant_item"
+LAVA_BUCKET = STORY + "lava_bucket"
+CRYING = NETHER + "obtain_crying_obsidian"
+ANCIENT = NETHER + "obtain_ancient_debris"
+FORTRESS = NETHER + "find_fortress"
+BLAZE = NETHER + "obtain_blaze_rod"
+BREW = NETHER + "brew_potion"
+DIAMOND_ARMOR = (
+    ("head", "head", "diamond_helmet"),
+    ("chest", "torso", "diamond_chestplate"),
+    ("legs", "legs", "diamond_leggings"),
+    ("feet", "feet", "diamond_boots"),
+)
+PORTAL_TYPES = {"nether_portal", "portal"}
+SLOT_NAMES = {item: observed for observed, _, item in DIAMOND_ARMOR}
+SLOT_NAMES["iron_boots"] = "feet"
+FORTRESS_BLOCKS = {"nether_bricks", "nether_brick_fence", "nether_brick_stairs", "spawner"}
+CITY_BLOCKS = {"purpur_block", "purpur_pillar", "purpur_stairs", "end_rod"}
+
+
+def add(point, dx=0, dy=0, dz=0):
+    return point[0] + dx, point[1] + dy, point[2] + dz

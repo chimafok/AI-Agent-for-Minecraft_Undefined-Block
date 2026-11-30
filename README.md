@@ -51,7 +51,7 @@ uv run --no-sync python -m mc_harness --run-id lan-advancements-01 report
 uv run --no-sync python -m mc_harness --run-id lan-advancements-01 export .\lan-advancements-01.jsonl
 ```
 
-报告应列出采石、石镐、铁锭、铁镐、铁制护甲、钻石和钻石护甲。当前路线用铁靴和钻石靴完成两项护甲成就。要比较混合模式，在 `run` 前加 `--env-file .\.env`，在 `run` 后加 `--mode hybrid`。[测试与通过条件](docs/development.md#怎么测试)
+报告应列出采石、石镐、铁锭、铁镐、铁制护甲、钻石和钻石护甲。取得首件钻石甲便会触发成就，Bot 仍会继续穿齐四件并留下两颗钻石。时限内会接着走后续任务。要使用混合模式，在 `run` 前加 `--env-file .\.env`，在 `run` 后加 `--mode hybrid`。[测试与通过条件](docs/development.md#怎么测试)
 
 ### 采矿与回填验收
 
@@ -80,20 +80,18 @@ uv run --no-sync python -m mc_harness --env-file .\.env check-connection
 uv run --no-sync python -m mc_harness --env-file .\.env run --from-empty
 ```
 
-用 `run` 进行连续成就测试时，Bot 会根据背包、已完成进度和剩余时间选择目标，直到场次时限或手动停止。
+直接使用 `run` 会启动 13 步成就路线。Bot 依序准备装备、首次往返下界、处理主世界成就，再在条件计分与现场资源允许时推进下界要塞、主世界要塞和末地。收尾按剩余时间选任务。保持相同 `--run-id` 和场次参数可续跑，阶段、有效传送门与投眼记录随场次保存。只使用服务器回报的已完成成就核分。
 
-正式计分使用裁判公布的起始时间和活动边界。`$matchStart` 采用带时区的 ISO 8601 时间。`$overworldBoundary` 格式为 `维度,中心X,中心Z,半径`。其他维度边界和适用的条件计分项分别追加 `--boundary` 和 `--conditional 进度ID`。[计分草案 v2](https://github.com/Zyzzyva0381/mc-agent-api/blob/1ba4c9efd9401c79a76d9a8e15920d2fb4b31780/docs/RULES.md)
+正式计分使用裁判公布的起始时间和活动边界。`$matchStart` 采用带时区的 ISO 8601 时间。边界格式为 `维度,中心X,中心Z,半径`。下界路线使用公布的 `nether` 边界，共用末地可另外配置边界。最终计分表确定后，用 `--conditional 进度ID` 逐项启用条件分。主世界要塞或进入末地计分时才会启动要塞定位，实际进入末地需启用 `minecraft:story/enter_the_end`。[计分草案 v2](https://github.com/Zyzzyva0381/mc-agent-api/blob/1ba4c9efd9401c79a76d9a8e15920d2fb4b31780/docs/RULES.md)
 
 ```powershell
-uv run --no-sync python -m mc_harness --env-file .\.env --run-id round-1 run --start-at $matchStart --boundary $overworldBoundary
+uv run --no-sync python -m mc_harness --env-file .\.env --run-id round-1 run --start-at $matchStart --boundary $overworldBoundary --boundary $netherBoundary
 uv run --no-sync python -m mc_harness --run-id round-1 report
 ```
 
 ## 日志与续跑
 
-`run` 自动显示当前目标、决策、实际动作、结果和等待原因。正式计分默认使用规则模式，时限 8 小时。加 `--mode hybrid` 启用模型。自动刷成就时，如果安全且有评分接近的候选，模型会结合分值、背包、剩余时间和下一步选一个成就。终端的 `[成就选择]` 会标出来源。选定后由规则逐步推进，完成或路线走不通时再选。旧脚本中的 `mine-iron` 仍可运行，沿用其混合模式默认值。
-
-混合模式下，同一目标连续两次确认移动失败时，会排除失败落脚点，从绕行、返回已走过的安全站位或改做另一成就等可用选项中重选，结果记在 `[卡关改道]`。如果铁镐和铁靴都可推进、材料和时间够用，模型可以选择一次共备铁锭，完成首项后接续另一项。进入最后五分钟时，普通成就目标会重新比较一次。每次模型决策最多等 3 秒，遇到危险由安全逻辑接管。
+`run` 自动显示当前目标、决策、实际动作、结果和等待原因。正式计分默认使用规则模式，时限 8 小时。加 `--mode hybrid` 可在卡关时让模型协助选已核对的备选动作。装备顺序、成就条件及阶段切换由规则负责。每次模型决策最多等 3 秒，遇到危险由安全逻辑接管。旧脚本中的 `mine-iron` 沿用混合模式默认值。
 
 混合模式也会检测移动、装备切换和工作站摆放回收的短循环。相同序列重复三轮，位置、背包和成就仍没有推进时，会记录 `[循环检测]`，暂时排除重复动作，从已校验的备选中脱困。模型超时走规则备选，暂时没有安全备选就继续观察。
 

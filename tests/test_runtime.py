@@ -4462,7 +4462,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         for x in (-1, 1):
             world.add_mining_face((0, 64, 0), (x, 64, 0))
         world.blocks[(0, 64, 1)] = "crafting_table"
-        world.bag.update(iron_ingot=4, stick=2, oak_planks=6)
+        world.bag.update(iron_ingot=13, stick=8, oak_planks=6, stone_pickaxe=1, furnace=1, diamond=7)
         targets = {"minecraft:story/iron_tools", "minecraft:story/mine_diamond", "minecraft:story/shiny_gear"}
         world.progress.update(dict.fromkeys(ROUTES.keys() - targets, 0))
         failed_inventory_read = False
@@ -4479,8 +4479,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("[动作执行]", captured.getvalue().splitlines()[-1])
             result = await world(request)
             if request.url.path.endswith("/dig") and tuple(json.loads(request.content)["pos"]) in ores:
-                self.assertEqual(world.held, "iron_pickaxe")
-                self.assertEqual(world.bag["shield"], 1)
+                self.assertIn(world.held, {"iron_pickaxe", "diamond_pickaxe"})
+                self.assertEqual(world.offhand, "shield")
                 self.assertFalse(json.loads(request.content)["collect"])
                 world.bag["diamond_ore"] -= 1
                 world.bag["diamond"] += 1
@@ -4509,7 +4509,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                   redirect_stdout(captured)):
                 task = asyncio.create_task(main(args))
                 try:
-                    await asyncio.wait_for(scored_targets.wait(), 12)
+                    await asyncio.wait_for(scored_targets.wait(), 25)
                 except TimeoutError:
                     self.fail(captured.getvalue()[-2200:])
                 finally:
@@ -4517,7 +4517,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                     with self.assertRaises(asyncio.CancelledError):
                         await task
             lines = captured.getvalue().splitlines()
-            decisions = [line for line in lines if "当前成就" in line and " · 决策 " in line]
+            decisions = [line for line in lines if "装备主线" in line and " · 决策 " in line]
             self.assertTrue(decisions)
             self.assertTrue(all("[选定任务]" in line for line in decisions))
             self.assertTrue(any("[动作结果]" in line and "已确认" in line for line in lines))
@@ -4530,11 +4530,13 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(report["事件统计"]["成就完成"], 3)
             self.assertIn("接口异常", report["事件统计"])
             self.assertNotIn("目标入包", report["事件统计"])
-            self.assertEqual((world.bag["diamond"], world.bag["diamond_boots"], world.bag["diamond_chestplate"]),
-                             (0, 1, 0))
+            self.assertEqual(world.bag["iron_ingot"], 2)
+            self.assertEqual(world.bag["diamond_pickaxe"], 1)
+            self.assertEqual(world.bag["diamond_sword"], 1)
+            self.assertTrue(world.bag["diamond_helmet"] or world.armor.get("head") == "diamond_helmet")
             output = captured.getvalue()
-            iron = "[规则] 当前成就 制作铁镐 (minecraft:story/iron_tools) · 决策 制作铁镐 (craft)"
-            boots = "[规则] 当前成就 制作钻石靴 (minecraft:story/shiny_gear) · 决策 制作钻石靴 (craft)"
+            iron = "[规则] 当前目标 第 2 步 装备主线 · 决策 制作铁镐 (craft)"
+            boots = "[规则] 当前目标 第 4 步 装备主线 · 决策 合成物品 (craft)"
             self.assertIn(iron, output)
             self.assertIn(boots, output)
             self.assertLess(output.index(iron), output.index(boots))

@@ -20,7 +20,9 @@ FLOORS = {"stone", "cobblestone", "cobbled_deepslate", "deepslate", "grass_block
           "coarse_dirt", "rooted_dirt", "podzol", "sand", "red_sand", "gravel", "andesite",
           "diorite", "granite", "tuff", "calcite", "obsidian", "netherrack", "bedrock",
           "terracotta", "snow_block", "end_stone", "dripstone_block", "clay", "sandstone",
-          "blackstone", "basalt", "smooth_basalt"}
+          "blackstone", "basalt", "smooth_basalt", "soul_soil", "nether_bricks", "red_nether_bricks",
+          "stone_bricks", "mossy_stone_bricks", "cracked_stone_bricks", "end_portal_frame",
+          "end_stone_bricks", "purpur_block", "purpur_pillar"}
 FLOORS.update(MINE_ORES)
 FALLING_BLOCKS = {"sand", "red_sand", "gravel"}
 PASSABLE = AIR | {"short_grass", "tall_grass", "short_dry_grass", "tall_dry_grass", "fern", "large_fern",
@@ -163,6 +165,7 @@ class Probe:
     def __init__(self, api, bounds=None, *, cube_batch=0):
         self.api = api
         self.bounds = bounds or {}
+        self.shared_dimensions = set()
         self.cube_batch = cube_batch
         self.cache = {}
         self.block_reads = {}
@@ -232,8 +235,14 @@ class Probe:
                    for x, y, z in path for dx, dz in ((0, 0), *CARDINAL) for dy in (0, 1))
 
     def inside(self, snap, pos, margin=0):
-        border = self.bounds.get(snap.scope[2])
-        return border.contains(pos, margin) if border else not self.bounds
+        return self.inside_dimension(snap.scope[2], pos, margin)
+
+    def inside_dimension(self, dimension, pos, margin=0):
+        border = self.bounds.get(dimension)
+        return border.contains(pos, margin) if border else self.dimension_allowed(dimension)
+
+    def dimension_allowed(self, dimension):
+        return not self.bounds or dimension in self.bounds or dimension in self.shared_dimensions
 
     def cached_block(self, scope, point):
         entry = self.cache.get((scope, point))
