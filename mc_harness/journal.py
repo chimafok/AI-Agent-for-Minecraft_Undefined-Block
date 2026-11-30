@@ -173,6 +173,15 @@ class Journal:
             return [json.loads(row["action"]) for row in rows][::-1]
         return await self._run(work)
 
+    async def workbench_trail_records(self):
+        def work(db):
+            rows = db.execute("""
+                SELECT action, json_extract(result, '$.workbench_trail') AS trail
+                FROM actions WHERE run=? AND json_type(result, '$.workbench_trail')='object' ORDER BY id
+            """, (self.run_id,))
+            return [(json.loads(row["action"])["before"], json.loads(row["trail"])) for row in rows]
+        return await self._run(work)
+
     async def confirmed_mining_actions(self, legacy_passage_summary):
         def work(db):
             rows = db.execute("""
@@ -193,10 +202,22 @@ class Journal:
             records = []
             for row in rows:
                 entry = json.loads(row["action"])
-                if vein := json.loads(row["result"]).get("矿脉"):
+                outcome = json.loads(row["result"])
+                if vein := outcome.get("矿脉"):
                     entry["vein"] = vein
+                if outcome.get("mine_walk"):
+                    entry["mine_walk"] = True
                 records.append(entry)
             return records
+        return await self._run(work)
+
+    async def pending_mine_return(self):
+        def work(db):
+            row = db.execute("""
+                SELECT kind, data FROM events WHERE run=? AND kind IN ('矿洞返程开始', '返回矿洞入口')
+                ORDER BY id DESC LIMIT 1
+            """, (self.run_id,)).fetchone()
+            return json.loads(row["data"]) if row and row["kind"] == "矿洞返程开始" else None
         return await self._run(work)
 
     async def reserve_model(self, slot, expires_at):

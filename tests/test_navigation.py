@@ -24,6 +24,14 @@ class NavigationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(follows_walk(origin, [landing], (1, 65, 0), airborne=False))
         self.assertFalse(follows_walk(origin, [landing], (2, 64, 0), airborne=False))
 
+    def test_walk_accepts_touching_the_higher_step_before_crossing_the_cell_boundary(self):
+        origin, landing = (0, 63, 0), (1, 64, 0)
+
+        self.assertTrue(follows_walk(origin, [landing], (0, 64, 0), airborne=False))
+        self.assertTrue(follows_walk(origin, [landing], (1, 64, 0), airborne=False))
+        self.assertFalse(follows_walk(origin, [landing], (0, 65, 0), airborne=False))
+        self.assertFalse(follows_walk(origin, [landing], (-1, 64, 0), airborne=False))
+
     async def test_equal_cost_route_prefers_fewer_changes(self):
         start, goal = (0, 64, 0), (1, 64, 1)
         north, east = (0, 64, 1), (1, 64, 0)

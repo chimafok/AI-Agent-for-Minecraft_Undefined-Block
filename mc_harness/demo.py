@@ -184,7 +184,8 @@ async def run_demo(*, lost_reply=False, goal="iron_pickaxe", from_empty=False, w
         world.lose_craft_reply = lost_reply
         journal = Journal(Path(directory) / "demo.sqlite3", "demo")
         await journal.initialize()
-        start, finish = await journal.open_run(time.time(), 65 if goal == "iron_pickaxe" else 40, {"离线": True})
+        # The iron route includes gathering for the shield and returning to the mine entrance.
+        start, finish = await journal.open_run(time.time(), 90 if goal == "iron_pickaxe" else 40, {"离线": True})
         transport = httpx.MockTransport(world)
         advisor = None
         if model_transport is not None:

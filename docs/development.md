@@ -26,10 +26,12 @@
 | --- | --- |
 | [__main__.py](../mc_harness/__main__.py)、[config.py](../mc_harness/config.py)、[lan.py](../mc_harness/lan.py) | 解析命令、加载凭据、建立官方连接或启动局域网桥接。 |
 | [world.py](../mc_harness/world.py)、[probe.py](../mc_harness/probe.py) | 发布共享快照，缓存背包和方块查询，扫描矿层和核对地形。 |
-| [strategy.py](../mc_harness/strategy.py)、[navigation.py](../mc_harness/navigation.py)、[minerals.py](../mc_harness/minerals.py) | 回推材料和工具，生成任务候选，规划路线，维护矿种和续采规则。 |
+| [strategy.py](../mc_harness/strategy.py)、[navigation.py](../mc_harness/navigation.py) | 回推材料和工具，生成任务候选并规划路线。 |
+| [inventory.py](../mc_harness/inventory.py)、[minerals.py](../mc_harness/minerals.py)、[drops.py](../mc_harness/drops.py)、[furnace.py](../mc_harness/furnace.py) | 统一计算库存与工具等级，管理矿脉续采、掉落追踪和熔炉状态。 |
+| [mine_exit.py](../mc_harness/mine_exit.py)、[workbench.py](../mc_harness/workbench.py) | 保存已走过的矿道路段、地表入口和工作台退路，标记返程需要保留的方块。 |
 | [safety.py](../mc_harness/safety.py)、[combat.py](../mc_harness/combat.py) | 评估附近威胁，规划主动战斗、盾防与撤退。 |
-| [runtime.py](../mc_harness/runtime.py)、[model.py](../mc_harness/model.py) | 编排四条通道，决定采用规则或模型候选，核对进度和终止条件。 |
-| [api.py](../mc_harness/api.py)、[execution.py](../mc_harness/execution.py)、[journal.py](../mc_harness/journal.py) | 请求公开 API，检查动作前置条件，处理 `/stop`、结果核对及日志导出。容器查询 `window/view` 也经过动作通道。 |
+| [runtime.py](../mc_harness/runtime.py)、[planning.py](../mc_harness/planning.py)、[model.py](../mc_harness/model.py) | 编排四条通道，处理候选选择、卡关改道和模型请求，核对进度与终止条件。 |
+| [actions.py](../mc_harness/actions.py)、[api.py](../mc_harness/api.py)、[execution.py](../mc_harness/execution.py)、[journal.py](../mc_harness/journal.py) | 定义动作和日志格式，请求公开 API，处理前置检查、`/stop`、结果核对及日志导出。容器查询 `window/view` 也经过动作通道。 |
 | [tests/](../tests/) | 离线模拟和回归测试。 |
 
 首次找矿和相邻矿续采共用 `Strategy.mine_candidates`。规划先检查当前站位可开采的矿面，再查找安全接近路线。施工规划在同一次搜索中比较多个矿物候选、已核对的旧通道和可施工的新段。移动动作携带实际选中的矿物坐标及逐格路点，执行前按当前地形复核。采矿和开路共用镐等级规则。背包只有木镐级工具且副手有更高级的镐时，先取回副手的镐。
@@ -41,12 +43,17 @@
 - A* 为采集、拾取、工作方块和矿面选择干燥路线。规划出的移动按直线段或台阶推进，抵达拐点后按新位置规划。发出动作前逐格复核，观察到入水或离开已规划路段就请求中断。通往矿面的旧通道可用时先复用已有路线。
 - 路段失败按起点、落点和边类型冷却，普通寻路和探索共用这份记录。长程采木仍可在现有启用条件下用 API 直达已核验站位。经过核验的水面通道由 `control` 分段推进。
 
-- `Probe.walked` 在内存里保留最近 24 个干燥落脚点。铁矿或钻石路线遇到洞穴边缘且下行和绕行都受阻时，会从近期站位倒序找候选。候选距离不超过 4 格，高差不超过 1 格。重新确认站位干燥、有支撑且敌情允许后，用 `move_to` 退过去，再根据当前位置决定下一步。
-- 当前支持矿道局部撤退。完整返回地表仍需记录矿道入口，以及岔路和台阶之间的连接。钻石靴测试在确认靴子入包后结束。
-- 用同一个 `--run-id` 和 `--state-dir` 续跑时，从 SQLite 的 `actions` 表读取最近 24 条已确认的非紧急 `move_to`，筛选同一服务器、维度和死亡记录的目标站位恢复到记忆里。连续移动的中间位置、扫矿缓存和探路冷却由运行中的观察和动作重新建立。
 - `move_to` 未确认位置变化且 Bot 仍停在原格时，规划器会记住在这一格试过的目标。确认挖掘或放置改变地形后，可以重新尝试。
-- 施工与封水保留已确认的通行空间和站位。采空格可在符合支撑与通道保护条件时回填为底板。续跑时从已确认的挖掘和移动动作恢复这些记录。
 - 挖掘与放置按坐标更新方块快照。战斗、规划和施工复用已有记录。地形查询使用独立额度，状态、背包和敌情仍有自己的请求通道。[方块快照与接口额度](architecture.md#方块快照与接口额度)
+
+### 矿道返程与工作台回收
+
+- **保留退路。** 矿道选路和动作执行共用返程保护。若候选路线必须挖掉上一阶底板，Bot 会排除该路线。已挖通的空间可继续通行，符合支撑与保护条件的采空格可以回填。
+- **短退再找路。** 找不到安全施工路线时，Bot 从最近的干燥落脚记录中选退回目标，沿已确认的矿道逐步复查。目标在 4 格以内、高差至多 1 格。因矿路受阻启动短退时，找矿路线会在 90 秒内避开卡点。没有新式路段记录的场次仍可复查旧落脚点。
+- **返回地表。** 矿道移动在入口确认前就开始记录。主世界确认从露天站位进入矿道时，记下该站位作为入口。完成目标或因采矿受阻而准备停止时，Bot 会将已记录的入口设为返程目标，沿走过的路回去。某段受阻时，可改走仍连通的路。到达并站稳后才确认返程完成。
+- **返回工作台。** Bot 放下工作台后，会沿途记录可双向通行的站位。需要回收工作台时，沿这条路逐步返回。工作台退路的支撑和通行空间同样受到施工保护。
+
+用同一 `--run-id` 和 `--state-dir` 续跑时，从 SQLite 恢复同一服务器、维度和死亡记录下的已确认动作。可恢复的记录包括最近 24 个落脚点、工作台退路、矿道入口与已确认路段，以及未走完的返程。升级前的场次仍可用同一编号直接续跑，已有记录可用于复查。完整返程需要已确认的入口。扫矿缓存和探路冷却会随运行重新建立。[返程模块设计](architecture.md#矿道与工作台返程)
 
 ## 夜间战斗
 
@@ -89,7 +96,7 @@ LLM_MODEL=qwen3.6-35b-a3b
 | 离线基础和回归 | `uv run --no-sync python -m mc_harness demo`，再运行 `uv run --no-sync python -m unittest discover -s tests -v`。 | 模拟世界获得铁镐，测试全部通过。全套回归含本机回环 HTTP 模拟。 |
 | 真机连通性 | 带相应连接参数运行 `check-connection`。 | 输出「连接就绪」及维度、坐标，随后按预期登出。 |
 | 空背包到粗铁 | 清空背包、手持物、副手与装备，运行 `run --from-empty`。测试模型时追加 `--mode hybrid`。 | 一块本场开采的粗铁实际入包。默认时限 20 分钟，终端和 JSONL 同时出现「目标完成」。 |
-| 自主推进多个成就 | 用 `run --practice --duration 1800` 在测试世界运行。 | Bot 在完成一项后继续选择下一项，报告记录本场完成的各项成就。 |
+| 空背包到七项成就 | 使用尚未取得目标成就的 Bot，清空背包及装备后运行普通 `run`。使用新的场次编号和足够时限。 | `report` 列出七项成就，合计 100 分。若任务完成时仍在已记录入口的矿道内，导出的日志还应确认回到入口。[LAN 命令](../README.md#从空背包验收七项成就) |
 | 熔炼、制镐、采钻石 | 用 `run --goal-item iron_ingot`、`iron_pickaxe` 或 `diamond` 分别验收，设定有限时长。已有材料可以作为测试起点。 | 目标物品实际入包，终端显示「目标完成」。先记录已有物品，才能区分本轮新取得的产物。 |
 | 正式计分与续跑 | 按 README 设置裁判时间、边界和条件项。保留 `--state-dir` 与 `--run-id` 后重启，再执行 `report` 和 `export`。 | 续跑沿用原时间窗，确认过的进度按 ID 计一次，日志能对上实际动作。 |
 
@@ -139,6 +146,23 @@ uv run --no-sync python -m unittest discover -s tests -v @miningTests
 
 验收时用动作编号区分移动、放置和挖掘，用背包数量核对实际拾取。实测统计和暂缓项见 [修改报告](../CHANGE_REPORT.md#2026-年-11-月-28-日采矿验收)。
 
+### 返程回归与 LAN 复测
+
+以下本机测试覆盖上一次卡住的台阶、短退、绕路、返程落脚以及回工作台后的合成。
+
+```powershell
+$returnTests = @(
+    '-k', 'diamond_route_preserves_previous_step_and_retreats_if_blocked',
+    '-k', 'short_mine_retreat_uses_recorded_steps_without_an_entrance_and_resumes_after_reconnect',
+    '-k', 'mine_return_can_take_another_confirmed_branch_when_the_shortest_step_is_blocked',
+    '-k', 'goal_in_mine_finishes_at_the_recorded_entrance_after_restart',
+    '-k', 'workbench_return_replays_long_stair_trail_and_crafts_after_reconnect'
+)
+uv run --no-sync python -m unittest discover -s tests -v @returnTests
+```
+
+在 LAN 做定向返程测试时，准备好目标所需的工具，确认背包里没有粗铁。用 README 的粗铁命令启动，让 Bot 从露天站位自行下矿。地下新采的粗铁入包后，日志应先出现「矿洞返程开始」，再出现「返回矿洞入口」。两条记录的入口坐标应一致。测试断线续跑时，在返程中断开，再以相同场次编号、状态目录和连接参数启动，核对 Bot 继续返回同一个入口。若先到场次时限，结尾应显示「时间到：尚未返回矿洞入口」。[粗铁启动命令](../README.md#采矿与回填验收)
+
 ### 怎么看动作和日志
 
 - `run --from-empty` 会打印本次启动的 JSONL 路径。行动时可用另一终端执行 `Get-Content -Encoding utf8 -LiteralPath $logPath -Tail 20 -Wait`，其中 `$logPath` 是输出里的完整路径。用 `编号` 对上「动作执行」和「动作结果」。移动时，「动作准备」里的 `before.pos` 是出发坐标，`action.evidence` 是目标格。
@@ -146,11 +170,11 @@ uv run --no-sync python -m unittest discover -s tests -v @miningTests
 - 普通 `run` 的终端显示中文决策和动作摘要，按编号关联动作与结果。支持 ANSI 的交互终端用颜色区分模型、告警和确认结果，重定向时使用纯文本。也可以设置 `NO_COLOR=1` 关闭颜色。完整的动作意图、结果和事件保存在 `runtime.sqlite3`，用同一 `--state-dir` 和 `--run-id` 执行 `report` 与 `export`。每次导出使用尚未存在的文件路径。
 - 定向验收以「目标完成」及背包或进度核对为准。`run` 到达时限也会正常退出。测试结束后可保留报告和经过脱敏的摘录，供其他人复核。
 
-用 README 的 `official-boots-01` 场次编号启动测试后，可以这样查看报告和导出日志：
+用 README 的 `lan-advancements-01` 场次编号启动测试后，可以这样查看报告和导出日志。
 
 ```powershell
-uv run --no-sync python -m mc_harness --run-id official-boots-01 report
-uv run --no-sync python -m mc_harness --run-id official-boots-01 export .\official-boots-01.jsonl
+uv run --no-sync python -m mc_harness --run-id lan-advancements-01 report
+uv run --no-sync python -m mc_harness --run-id lan-advancements-01 export .\lan-advancements-01-review.jsonl
 ```
 
 ## 游戏实测记录

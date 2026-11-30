@@ -21,7 +21,7 @@ uv run --no-sync python -m unittest discover -s tests -v
 
 ## 连接局域网世界
 
-局域网桥接需要 Node.js 20 或更新版本，以及已经安装依赖的 `mc-agent-api`。以下示例把 API 仓库克隆到相邻目录。上游通过独立的临时配置启动，HTTP 监听本机，Minecraft 游戏端口填「对局域网开放」后聊天栏显示的值。[赛方 API 仓库](https://github.com/Zyzzyva0381/mc-agent-api) · [Minecraft 局域网联机指南](https://www.minecraft.net/en-us/article/how-play-minecraft-server)
+局域网桥接需要 Node.js 20 或更新版本，以及已经安装依赖的 `mc-agent-api`。本分支的联调基准为 API v1.3.21。已有对应版本时，可直接让 `--mc-api-dir` 指向该目录。以下示例把 API 仓库克隆到相邻目录。上游通过独立的临时配置启动，HTTP 监听本机，Minecraft 游戏端口填「对局域网开放」后聊天栏显示的值。[赛方 API 仓库](https://github.com/Zyzzyva0381/mc-agent-api) · [Minecraft 局域网联机指南](https://www.minecraft.net/en-us/article/how-play-minecraft-server)
 
 ```powershell
 git clone https://github.com/Zyzzyva0381/mc-agent-api.git ..\mc-agent-api
@@ -40,17 +40,17 @@ uv run --no-sync python -m mc_harness @lanArgs check-connection
 uv run --no-sync python -m mc_harness @lanArgs run --from-empty
 ```
 
-以下命令从当前背包开始自主推进成就，时限为 30 分钟。每次独立测试请使用新的 `--run-id`。
+### 从空背包验收七项成就
+
+用尚未取得这七项成就的 Bot，清空背包、主手、副手和装备，再运行下面的计分流程。每次独立测试使用新的 `--run-id`，命令给本轮分配 60 分钟。`run --from-empty` 的验收目标是第一块粗铁。
 
 ```powershell
-uv run --no-sync python -m mc_harness @lanArgs --env-file .\.env --run-id lan-advancements-01 run --mode hybrid --duration 1800
+uv run --no-sync python -m mc_harness @lanArgs --run-id lan-advancements-01 run --duration 3600
 uv run --no-sync python -m mc_harness --run-id lan-advancements-01 report
 uv run --no-sync python -m mc_harness --run-id lan-advancements-01 export .\lan-advancements-01.jsonl
 ```
 
-在获授权的测试世界里，使用 `run --goal-mob zombie` 可以测试指定击杀。`--goal-mob` 支持 `zombie`、`spider`、`skeleton`、`blaze`、`wither_skeleton` 和 `ghast`。LAN 模式下，恶魂目标通过回击它的火球处理。Bot 读取指定实体的挥击和死亡证据，并观察附近的新掉落。证据不足时，场次结果为「击杀待确认」。
-
-近战会在已核对的地面上保持出手间距。预计远程攻击即将发射时，有盾便提前举盾，无盾则尝试横移到掩体。撤退时会观察按键剩余时间、实际速度和威胁距离，确认安全后继续任务。
+报告应列出采石、石镐、铁锭、铁镐、铁制护甲、钻石和钻石护甲。当前路线用铁靴和钻石靴完成两项护甲成就。要比较混合模式，在 `run` 前加 `--env-file .\.env`，在 `run` 后加 `--mode hybrid`。[测试与通过条件](docs/development.md#怎么测试)
 
 ### 采矿与回填验收
 
@@ -61,6 +61,14 @@ uv run --no-sync python -m mc_harness @lanArgs --run-id lan-ore-01 run --goal-it
 ```
 
 续采叠矿时，Bot 可以规划走到侧面、回填底板再挖上层。符合干燥和支撑条件的正上方矿物可以直接挖。方块挖除与掉落入包分别确认。精确回归命令、场景布局和通过条件见 [采矿回归与 LAN 复测](docs/development.md#采矿回归与-lan-复测)。
+
+Bot 记住从地表下矿的入口和走过的台阶。采矿选路会保留回程底板。有安全支路就绕行，找不到支路时可以沿已核对的矿道短退，再从安全站位找路。目标完成后，若 Bot 仍在矿内且已记录入口，会先返回入口。场次到时仍在返程时，报告会写明尚未到达。[矿道返程与测试](docs/development.md#矿道返程与工作台回收)
+
+### 战斗验收
+
+在获授权的测试世界里，使用 `run --goal-mob zombie` 可以测试指定击杀。`--goal-mob` 支持 `zombie`、`spider`、`skeleton`、`blaze`、`wither_skeleton` 和 `ghast`。LAN 模式下，恶魂目标通过回击它的火球处理。Bot 读取指定实体的挥击和死亡证据，并观察附近的新掉落。证据不足时，场次结果为「击杀待确认」。
+
+近战会在已核对的地面上保持出手间距。预计远程攻击即将发射时，有盾便提前举盾，无盾则尝试横移到掩体。撤退时会观察按键剩余时间、实际速度和威胁距离，确认安全后继续任务。
 
 ## 连接官方测试服与正式服
 
@@ -89,3 +97,5 @@ uv run --no-sync python -m mc_harness --run-id round-1 report
 混合模式也会检测移动、装备切换和工作站摆放回收的短循环。相同序列重复三轮，位置、背包和成就仍没有推进时，会记录 `[循环检测]`，暂时排除重复动作，从已校验的备选中脱困。模型超时走规则备选，暂时没有安全备选就继续观察。
 
 默认状态目录为 `.harness/`。SQLite 中的 `runtime.sqlite3` 保存场次和动作，`lan-microsoft/` 保存认证缓存，`test-logs/` 保存新验收日志。续跑、`report` 和 `export` 使用相同的 `--run-id` 与 `--state-dir`。要使用仓库外的状态目录，把 `--state-dir` 放在子命令前。
+
+同一场次可恢复已确认的矿道路段、矿洞入口和工作台返程记录。旧场次照常从原进度续跑。有可用的旧落脚记录时可短退，重新确认入口后才可按记录返程。[探路与续跑](docs/development.md#探路与续跑)

@@ -1,13 +1,14 @@
 import asyncio
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .actions import LEGACY_PASSAGE_SUMMARY, Action, recorded_action
 from .api import GameError, action_wait_seconds
 from .furnace import remember_view
 from .inventory import LOGS, PLANKS, count_items, stock, worn_pick
-from .navigation import Terrain, dry_air, follows_surface, follows_walk
+from .mine_exit import MINE_RETURN_STEPS
+from .navigation import Terrain, dry_air, follows_surface, follows_walk, return_cell_protected
 from .probe import AIR, HAZARDS, WATER, pillar_site_safe, wet_block
 from .safety import danger, low_oxygen, unsafe_destination
 from .strategy import (
@@ -95,15 +96,19 @@ class Executor:
         self.strategy.enter(snap)
         self.confirmed_ore_breaks.clear()
 
-        workstations, walks, mining = await asyncio.gather(
+        workstations, walks, mining, workbench = await asyncio.gather(
             self.journal.confirmed_station_actions(WORKSTATIONS), self.journal.recent_confirmed_walks(),
-            self.journal.confirmed_mining_actions(LEGACY_PASSAGE_SUMMARY),
+            self.journal.confirmed_mining_actions(LEGACY_PASSAGE_SUMMARY), self.journal.workbench_trail_records(),
         )
         for entry in workstations:
             if same_world(entry["before"], snap.scope):
                 action = recorded_action(entry)
                 self.strategy.record_station_action(action, entry["before"].get("count", 0))
                 self.strategy.record_craft(action)
+        for before, trail in workbench:
+            if (same_world(before, snap.scope)
+                    and self.strategy.placed_stations.get(tuple(trail["table"])) == "crafting_table"):
+                self.strategy.record_workbench_trail(trail)
         for entry in walks:
             if same_world(entry["before"], snap.scope) and (point := tuple(entry["action"]["evidence"])):
                 if not self.probe.walked or self.probe.walked[-1] != point:
@@ -115,6 +120,8 @@ class Executor:
                 continue
             action = recorded_action(entry)
             self.strategy.record_passage_action(action, entry["before"].get("pos"))
+            if entry.get("mine_walk"):
+                self.strategy.mine_exit.record(action, cell(entry["before"]["pos"]), entry.get("mine_exit_entrance"))
             if entry.get("vein"):
                 restored_vein = entry["vein"]
             if action.name == "dig" and (ore := MINE_ORES.get(action.block)) and action.item == ore[0]:
@@ -353,7 +360,7 @@ class Executor:
                 pass
 
     async def precheck_walk(self, action, snap, origin):
-        terrain = Terrain(self.probe, snap)
+        terrain = Terrain(self.probe, snap, renewed=action.purpose in MINE_RETURN_STEPS)
         for landing in map(tuple, action.route["waypoints"]):
             if (unsafe_destination(snap, landing, probe=self.probe)
                     or not await terrain.dry_step(origin, landing)):
@@ -364,6 +371,8 @@ class Executor:
     async def precheck(self, action, snap):
         point = tuple(action.evidence)
         if point and not self.probe.inside(snap, point):
+            return False
+        if action.name in {"dig", "place"} and return_cell_protected(self.strategy, point):
             return False
         if (point and not action.emergency
                 and (action.name == "move_to" or action.verify in HELD_MOVEMENT | {"move", "surface_move"})
@@ -512,7 +521,28 @@ class Executor:
                              action_key(action), 1 if action.emergency else 25)
             await self.journal.event("前置检查未通过", 动作=action.name, 说明=action.summary, 坐标=action.evidence)
             return "blocked"
+        trail = None
+        if getattr(self.strategy, "enclosed_mining", False):
+            trail = await self.strategy.workbench_step_proof(snap, action)
+            if trail is False:
+                if self.strategy.workbench_trail and action.purpose != "workbench_return":
+                    self.strategy.workbench_retreat = True
+                else:
+                    self.probe.defer(action.name, action_key(action), 5)
+                await self.journal.event("工作台退路未确认", 动作=action.name, 坐标=action.evidence)
+                return "blocked"
+        mine_exit = getattr(self.strategy, "mine_exit", None)
+        entrance = await mine_exit.entrance_for(self.probe, snap, action) if mine_exit else None
+        mine_walk = mine_exit.tracked_steps(cell(snap.pos), action) if mine_exit else ()
+        if mine_walk or action.purpose in MINE_RETURN_STEPS or (trail and trail["landings"]):
+            # A nearby goal can report arrival while the bot is still in the previous cell.
+            action = replace(action, args={**action.args, "range": 0})
         entry = {"action": action.serialize(), "before": before}
+        if entrance:
+            entry["mine_exit_entrance"] = entrance
+        if trail:
+            entry["workbench_trail"] = trail
+            before["observed_at"] = snap.at
         ident = await self.journal.start_action(entry)
         if deadline <= time.monotonic() or not self.can_send(action, snap, serial):
             await self.journal.finish_action(ident, {"状态": "派发前取消"})
@@ -620,6 +650,8 @@ class Executor:
                 self.journal.trace("待核对动作", 编号=ident, 原因="动作中断")
                 return "pending"
             attempts = 1 if retreat_hold or action.verify in {"combat", "defensive_hit", "ghast_deflect"} else 2
+            if action.name == "move_to" and (trail or mine_walk or action.purpose in MINE_RETURN_STEPS):
+                attempts = 4
             for attempt in range(attempts):
                 if time.monotonic() >= deadline:
                     return "pending"
@@ -637,6 +669,17 @@ class Executor:
                     await asyncio.sleep(0.05 if action.verify in HELD_MOVEMENT else 0.15)
                     observed_after = self.observer.clock()
                     self.observer.invalidate_inventory()
+            if mine_walk and self.observer.usable(self.observer.latest):
+                latest = self.observer.latest
+                if latest.scope == snap.scope and not (latest.status.get("in_water") or latest.status.get("submerged")):
+                    point = cell(latest.pos)
+                    receipt_pos = position(response.get("pos"))
+                    in_landing_column = (point[::2] == mine_walk[-1][::2]
+                                         or (receipt_pos and cell(receipt_pos)[::2] == mine_walk[-1][::2]))
+                    if ((point in mine_walk and not latest.status.get("on_ground"))
+                            or (action.verify == "move" and in_landing_column)):
+                        # Reconcile a step that has reached the landing column but has not settled yet.
+                        return "pending"
             reason = "未确认在目标格落地" if action.verify == "move" else None
             retry_after = None
             if action.name == "move_to" and action.verify == "gain":
@@ -779,6 +822,14 @@ class Executor:
     async def finish(self, ident, action, status, *, reason=None, elapsed=None, retry_after=None):
         outcome = {"状态": status, "原因": reason, "耗时": elapsed}
         entry = self.pending.get(ident)
+        mine_exit = getattr(self.strategy, "mine_exit", None)
+        if (status == "已确认" and mine_exit and entry and entry["before"].get("pos")
+                and mine_exit.tracked_steps(cell(entry["before"]["pos"]), action)):
+            latest = self.observer.latest
+            if (self.observer.usable(latest) and same_world(entry["before"], latest.scope)
+                    and latest.status.get("on_ground") and not latest.status.get("in_water")
+                    and not latest.status.get("submerged") and cell(latest.pos) == tuple(action.evidence)):
+                outcome["mine_walk"] = True
         if (status != "已确认" and entry and self.strategy
                 and action.name == "move_to" and reason in {"path_not_found", "stalled", "timeout"}):
             self.strategy.note_navigation_failure(action, entry["before"].get("pos"), reason)
@@ -790,7 +841,23 @@ class Executor:
                     outcome["矿脉"]["pending"] = {
                         item: sorted(points) for item, points in self.strategy.pending_veins.items()
                     }
+        if entry and (trail := entry.get("workbench_trail")):
+            latest = self.observer.latest
+            landings = tuple(map(tuple, trail["landings"]))
+            if status == "已确认" and (not landings or action.verify == "move"):
+                outcome["workbench_trail"] = trail
+            elif (landings and not entry.get("off_route") and latest and same_world(entry["before"], latest.scope)
+                  and self.observer.usable(latest) and latest.at > entry["before"].get("observed_at", -1)
+                  and latest.status.get("on_ground") is True and not latest.status.get("in_water")
+                  and not latest.status.get("submerged")):
+                stand = cell(latest.pos)
+                if stand in landings:
+                    outcome["workbench_trail"] = {**trail, "landings": landings[:landings.index(stand) + 1]}
         await self.journal.finish_action(ident, outcome)
+        if outcome.get("mine_walk"):
+            mine_exit.record(action, cell(entry["before"]["pos"]), entry.get("mine_exit_entrance"))
+        if trail := outcome.get("workbench_trail"):
+            self.strategy.record_workbench_trail(trail)
         if status == "已确认":
             self.strategy.record_station_action(action, entry["before"]["count"] if entry else 0)
             self.strategy.record_passage_action(action, entry["before"].get("pos") if entry else None)

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .api import GameError
 from .combat import BlazeGuard, Combat, RETREAT_MOVEMENT
-from .execution import Executor
+from .execution import Executor, same_world
 from .inventory import count_items, stock
 from .console import format_decision
 from .planning import HybridPlanner
@@ -74,6 +74,20 @@ class Runtime:
         await self.journal.event("选定任务", **data)
         if self.logger is not None:
             self.logger(format_decision(data))
+
+    @staticmethod
+    def at_mine_entrance(snap, entrance):
+        return (cell(snap.pos) == tuple(entrance) and snap.status.get("on_ground")
+                and not snap.status.get("in_water") and not snap.status.get("submerged"))
+
+    async def begin_mine_return(self, snap, outcome):
+        entrance = self.strategy.mine_exit.entrance
+        if entrance is None or self.at_mine_entrance(snap, entrance):
+            return None
+        record = dict(zip(("server", "dimension", "death"), snap.scope[1:]))
+        record.update(entrance=entrance, outcome=outcome)
+        await self.journal.event("矿洞返程开始", **record)
+        return record
 
     async def report_wait(self, reason, snap=None, **details):
         now = time.monotonic()
@@ -203,6 +217,7 @@ class Runtime:
         if self.goal_mob == "ghast":
             observer.hostile_radius = 24
         await executor.load()
+        mine_return = await self.journal.pending_mine_return()
         while time.time() < start:
             await asyncio.sleep(min(start - time.time(), 5))
         deadline = time.monotonic() + max(0, finish - time.time())
@@ -456,20 +471,26 @@ class Runtime:
                         await self.sync_progress(current, start, finish)
                     except GameError as exc:
                         await self.journal.event("进度观察失败", **exc.log_fields())
-                    preparing_shield = self.strategy.shield_preparation_pending(inventory, bag)
-                    if (not preparing_shield and not (self.goal or self.advancement or self.goal_mob)
-                            and set(ROUTES) <= self.completed):
-                        pickup = await self.strategy.recover_stations(current, inventory, bag)
-                        reclaim = pickup or await self.strategy.reclaim_station(
-                            current, inventory, finishing=True)
-                        if reclaim:
-                            await self.report_decision("回收工作站", reclaim, "规则")
-                            await executor.perform(reclaim, current, inventory, deadline,
-                                                    expected_danger=serial)
-                            continue
-                        outcome = "全部计分路线完成"
-                        break
                     quantity = stock(bag, self.goal) if self.goal else 0
+                    if mine_return and not same_world(mine_return, current.scope):
+                        mine_return = None
+                    if mine_return:
+                        entrance = mine_return["entrance"]
+                        if self.at_mine_entrance(current, entrance):
+                            outcome = mine_return["outcome"]
+                            await self.journal.event("返回矿洞入口", 坐标=entrance)
+                            if outcome == "目标完成" and quantity:
+                                await self.journal.event("目标入包", 物品=self.goal, 数量=quantity)
+                            break
+                        if action := await self.strategy.return_to_mine_entrance(current):
+                            await self.report_decision("返回矿洞入口", action, "规则")
+                            await executor.perform(action, current, inventory, deadline, expected_danger=serial)
+                        else:
+                            await self.report_wait("暂无可确认的返程路段", current, 入口=entrance)
+                            await asyncio.sleep(0.5)
+                        continue
+                    preparing_shield = self.strategy.shield_preparation_pending(inventory, bag)
+                    all_goals_done = not (self.goal or self.advancement) and set(ROUTES) <= self.completed
                     if (boots_diamonds_needed and (not quantity or self.strategy.has_vein_work(current))
                             and bag["diamond"] != last_diamond_count):
                         last_diamond_count = bag["diamond"]
@@ -482,20 +503,27 @@ class Runtime:
                         if new:
                             noticed_diamonds.update((current.scope, point) for _, point in new)
                             await self.journal.event("发现钻石矿", 数量=len(new), 最近坐标=new[0][1])
-                    if (not preparing_shield and not self.strategy.has_vein_work(current)
-                            and (quantity or self.advancement in self.completed)):
+                    directed_goal_done = (not self.strategy.has_vein_work(current)
+                                          and (quantity or self.advancement in self.completed))
+                    if not preparing_shield and (all_goals_done or directed_goal_done):
                         pickup = await self.strategy.recover_stations(current, inventory, bag)
                         reclaim = pickup or await self.strategy.reclaim_station(current, inventory, finishing=True)
                         if reclaim:
                             await self.report_decision("回收工作站", reclaim, "规则")
                             await executor.perform(reclaim, current, inventory, deadline, expected_danger=serial)
                             continue
-                        if self.from_empty and self.goal not in executor.confirmed_ore_breaks:
-                            outcome = "采集来源未确认"
+                        if all_goals_done:
+                            completion = "全部计分路线完成"
+                        elif self.from_empty and self.goal not in executor.confirmed_ore_breaks:
+                            completion = "采集来源未确认"
                         else:
-                            outcome = "目标完成"
-                            if quantity:
-                                await self.journal.event("目标入包", 物品=self.goal, 数量=quantity)
+                            completion = "目标完成"
+                        mine_return = await self.begin_mine_return(current, completion)
+                        if mine_return:
+                            continue
+                        outcome = completion
+                        if outcome == "目标完成" and quantity:
+                            await self.journal.event("目标入包", 物品=self.goal, 数量=quantity)
                         break
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
@@ -529,7 +557,11 @@ class Runtime:
                             if observer.danger != serial:
                                 continue
                             reason = self.strategy.blocked_reason or "没有可安全执行的开挖或移动"
-                            outcome = f"采矿停止：{reason}"
+                            completion = f"采矿停止：{reason}"
+                            mine_return = await self.begin_mine_return(current, completion)
+                            if mine_return:
+                                continue
+                            outcome = completion
                             break
                         await self.report_wait(self.strategy.blocked_reason or "当前没有可执行的采集或探路动作", current)
                         await asyncio.sleep(0.5)
@@ -538,11 +570,15 @@ class Runtime:
                     mining = departure.name == "dig" and departure.block in STAIR_BLOCKS
                     crafting = departure.name == "craft"
                     if (not departure.emergency and departure.purpose != "recover_station"
+                            and departure.purpose != "workbench_return"
                             and (mining or crafting or departure.verify in {"move", "sprint", "evade"})
                             and (reclaim := await self.strategy.reclaim_station(
                                 current, inventory, departure.destination, mining=mining, crafting=crafting,
                                 departing=departure.name != "craft"))):
                         selected = replace(selected, action=reclaim)
+                    walking = self.strategy.return_walk_action(selected.action)
+                    if walking is not selected.action:
+                        selected = replace(selected, action=walking)
                     if executor.can_keep_moving(selected.action):
                         await asyncio.sleep(0.07)
                         continue
@@ -570,6 +606,8 @@ class Runtime:
                     await asyncio.sleep(0.5)
             # 取最后一份进度，计分仍限于原场次时间窗。
             snap = observer.latest
+            if mine_return and outcome == "时间到":
+                outcome = "时间到：尚未返回矿洞入口"
             if self.goal_mob and combat.kill and outcome == "时间到":
                 outcome = "击杀待确认"
             if observer.usable(snap) and not self.goal_mob:

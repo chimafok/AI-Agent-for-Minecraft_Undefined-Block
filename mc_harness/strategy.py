@@ -16,10 +16,11 @@ from .minerals import (
     MINERAL_COMPANION_ITEMS, MINERAL_DROPS, MINERAL_FACE_REACH, MINERAL_FUEL_RESERVE, MINERAL_SEARCH_LEVEL,
     MINERAL_TARGETS, MINE_ORES, follows_vein, vein_neighbors,
 )
+from .mine_exit import MineExit
 from .navigation import (
     DIG_COST, HORIZONTAL_RANGE, PLACE_COST, STEP_COST, SURFACE_RANGE, SURFACE_SWIM_DRIFT, WALK_COST,
-    Edge, Route, SearchState, SurfaceCrossing, Terrain, dry_air, find_walk_route, follows_surface, lower_bound, search,
-    walk_prefix,
+    Edge, Route, SearchState, SurfaceCrossing, Terrain, adjacent_stands, dry_air, find_walk_route, follows_surface,
+    lower_bound, return_cell_protected, search, walk_prefix,
 )
 from .probe import (
     AIR, CARDINAL, COVER_REACH, EVADE_MAX_STEPS, FALLING_BLOCKS, FLOORS, HAZARDS, PASSABLE, PLACEMENT_OFFSETS, SPRINT_MAX_STEPS, SPRINT_MIN_STEPS,
@@ -30,6 +31,7 @@ from .safety import (
     ARCHER_RANGE, HOSTILE_REASONS, RANGED_REASONS, approaching_hostile, crowded_mining_area,
     low_oxygen, nearby_archers, nearby_threats, threat_reach, unsafe_destination,
 )
+from .workbench import WorkbenchTrail
 from .world import cell, position, stand_position
 
 STAIR_EARTH = {"grass_block", "dirt", "coarse_dirt", "rooted_dirt", "podzol"}
@@ -42,6 +44,7 @@ RESOURCE_WALK_SPAN = 6
 LONG_WOOD_WALK_RANGE = 64
 WOOD_DIG_FOOT_RANGE = 3.75
 MINERAL_DIG_FOOT_RANGE = 4
+MINE_RETREAT_REACH = 4
 BULK_WOOD_MINIMUM = 6
 WOOD_AXES = {f"{material}_axe" for material in
              ("wooden", "stone", "copper", "iron", "golden", "diamond", "netherite")}
@@ -226,6 +229,10 @@ class Strategy:
         self.placed_stations = {}
         self.used_stations = set()
         self.station_drops = {}
+        self.workbench_trail = None
+        self.workbench_retreat = False
+        self.mine_exit = MineExit()
+        self.mining_retreat_target = None
         self.shield_due = False
         self.scope = None
         self.tunnel_anchor = None
@@ -269,6 +276,10 @@ class Strategy:
             self.placed_stations.clear()
             self.used_stations.clear()
             self.station_drops.clear()
+            self.workbench_trail = None
+            self.workbench_retreat = False
+            self.mine_exit = MineExit()
+            self.mining_retreat_target = None
             self.shield_due = False
             self.tunnel_anchor = None
             self.detour_heading = None
@@ -318,7 +329,9 @@ class Strategy:
         self.mining_route_blocked = False
 
         bag = count_items(inventory)
-        if self.surface_crossing and (crossing := await self.continue_surface_crossing(snap)):
+        trail = self.workbench_trail
+        recovering_workbench = trail and (self.workbench_retreat or cell(snap.pos) not in trail.stands)
+        if not recovering_workbench and self.surface_crossing and (crossing := await self.continue_surface_crossing(snap)):
             return [Candidate("地表通行", crossing, 1000)]
         if snap.status.get("on_ground") is False and not snap.status.get("in_water"):
             self.blocked_reason = "等待落地后再选路"
@@ -339,6 +352,20 @@ class Strategy:
             self.climb_target = None
         if supply := await self.supplies(snap, inventory, bag):
             return [Candidate("补给", supply, 1000)]
+        if recovering_workbench:
+            action = await self.reclaim_station(snap, inventory, finishing=True, only=trail.table)
+            action = action or await self.workbench_return(snap)
+            if action:
+                return [Candidate("回收工作站", action, 1000)]
+            self.blocked_reason = "等待确认返回工作台的退路"
+            return []
+        if self.mining_retreat_target is not None:
+            target = self.mining_retreat_target
+            if action := await self.follow_mine_route(snap, target, retreat=True):
+                return [Candidate("矿道回退", action, 1000)]
+            self.mining_retreat_target = None
+            if cell(snap.pos) != target:
+                self.probe.defer("mine_retreat", target, 10)
         if pickup := await self.recover_stations(snap, inventory, bag):
             return [Candidate("回收工作站", pickup, 1000)]
         pickup, waiting = await self.recover_mined_drops(snap, bag)
@@ -414,6 +441,10 @@ class Strategy:
                 break
         bounded_request = goal is not None or advancement is not None
         if not result and available and self.mining_route_blocked and not self.waiting_for_furnace:
+            home = cell(snap.pos)
+            if home in self.passage_rooms and (action := await self.retreat_in_mine(snap)):
+                self.probe.defer("blocked_mining_pocket", home, 90)
+                return [Candidate("矿道回退", action, 0)]
             if action := await self.change_mining_stand(snap):
                 return [Candidate("换位置找矿", action, 0)]
             # A bounded request has no broader objective to recover, but a
@@ -962,6 +993,11 @@ class Strategy:
         for point in external:
             if await self.work_block_reachable(snap, point):
                 return point
+        if not nearby_only and self.workbench_trail and self.workbench_trail.table in owned:
+            if action := await self.workbench_return(snap):
+                return action
+            self.blocked_reason = "等待确认返回工作台的退路"
+            return None
         nearby = [point for point in external
                   if math.dist(snap.pos, point) <= 8 and abs(snap.pos[1] - point[1]) < 3]
         label = WORKSTATIONS[name]
@@ -1038,6 +1074,9 @@ class Strategy:
         self.placed_stations.pop(point, None)
         self.used_stations.discard(point)
         self.furnaces.pop(point, None)
+        if self.workbench_trail and self.workbench_trail.table == point:
+            self.workbench_trail = None
+            self.workbench_retreat = False
 
     def record_station_action(self, action, before_count=0):
         point = tuple(action.evidence)
@@ -1084,14 +1123,17 @@ class Strategy:
         return None
 
     async def reclaim_station(self, snap, inventory, destination=(), *, mining=False, crafting=False,
-                              finishing=False, departing=False):
+                              finishing=False, departing=False, only=None):
         if (not destination and not finishing) or inventory.get("empty_slots") == 0:
             return None
         x, y, z = stand_position(destination) if destination else snap.pos
         next_eye = x, y + 1.62, z
         stations = self.placed_stations if finishing else self.used_stations
+        if only is not None:
+            stations = (only,) if only in stations else ()
         def remembered(action):
-            self.reclaiming = destination, mining, crafting, finishing, departing
+            if only is None:
+                self.reclaiming = destination, mining, crafting, finishing, departing
             return action
         for point in sorted(stations, key=lambda point: eye_distance(snap, point)):
             name = self.placed_stations[point]
@@ -1144,6 +1186,142 @@ class Strategy:
                 continue
             return remembered(Action("dig", {"pos": list(point), "collect": True}, f"拆下自用{WORKSTATIONS[name]}",
                                      "break_block", name, block=name, evidence=point))
+        return None
+
+    def record_workbench_trail(self, data):
+        table = tuple(data["table"])
+        origin = tuple(data["origin"])
+        if not data["landings"]:
+            self.workbench_trail = WorkbenchTrail(table, (origin,))
+            self.workbench_retreat = False
+        elif self.workbench_trail and self.workbench_trail.table == table:
+            self.workbench_trail = self.workbench_trail.updated(origin, tuple(map(tuple, data["landings"])))
+
+    def return_walk_action(self, action):
+        if (not action.emergency and action.verify == "sprint" and action.route
+                and (self.workbench_trail or self.mine_exit.entrance
+                     or tuple(action.route["origin"]) in self.mine_exit.links)):
+            walking = move(action.evidence, action.summary, purpose=action.purpose)
+            return replace(action, name=walking.name, args=walking.args, verify=walking.verify)
+        return action
+
+    async def workbench_step_proof(self, snap, action):
+        if not self.enclosed_mining or action.emergency:
+            return None
+        origin = cell(snap.pos)
+        if action.name == "place" and action.item == "crafting_table":
+            if (snap.status.get("on_ground") is not True
+                    or not (await self.probe.floor_check(snap, origin, renewed=True)).safe):
+                return False
+            return {"table": action.evidence, "origin": origin, "landings": ()}
+        trail = self.workbench_trail
+        if not trail:
+            return None
+        if action.verify in {"pillar", "surface_hold", "surface_move", "sprint", "evade", "burst"} or (
+                action.name == "control" and action.verify == "move") or (
+                action.name == "attack" and action.args.get("chase")):
+            return False
+        if action.name != "move_to" or tuple(action.evidence) == origin:
+            return None
+        landing = tuple(action.evidence)
+        route = action.route or {}
+        landings = tuple(map(tuple, route.get("waypoints", ()))) or (landing,)
+        if (landings[-1] != landing or snap.status.get("on_ground") is not True
+                or (origin not in trail.stands and (len(landings) != 1 or landing not in trail.stands))):
+            return False
+        terrain = Terrain(self.probe, snap, renewed=True)
+        previous = origin
+        for point in landings:
+            if not await self.reversible_workbench_step(snap, terrain, previous, point):
+                return False
+            previous = point
+        return {"table": trail.table, "origin": origin, "landings": landings}
+
+    async def reversible_workbench_step(self, snap, terrain, origin, landing):
+        return (adjacent_stands(origin, landing) and self.probe.inside(snap, landing, 1)
+                and not unsafe_destination(snap, landing, probe=self.probe)
+                and await terrain.dry_step(origin, landing) and await terrain.dry_step(landing, origin))
+
+    async def workbench_return(self, snap):
+        trail = self.workbench_trail
+        origin = cell(snap.pos)
+        candidates = trail.return_stands(origin)
+        terrain = Terrain(self.probe, snap)
+        for stand in candidates:
+            if (self.probe.deferred("move_to", stand) or self.probe.edge_deferred(origin, stand)
+                    or not await self.reversible_workbench_step(snap, terrain, origin, stand)):
+                continue
+            edge = Edge(SearchState(stand), "walk", WALK_COST)
+            route = Route((edge,), edge.cost, "沿已核对的退路返回", stand, complete=stand == trail.stands[0])
+            return self.routed_action(move(stand, "沿已核对的退路返回工作台", purpose="workbench_return"),
+                                      origin, edge, route, trail.table)
+        if candidates and origin in trail.stands:
+            action = await self.resource_route(snap, trail.table, candidates, "绕过障碍返回工作台")
+            if action:
+                return replace(action, purpose="workbench_return")
+        return None
+
+    async def return_to_mine_entrance(self, snap):
+        return await self.follow_mine_route(snap, self.mine_exit.entrance)
+
+    def mine_retreat_blocked(self, stand):
+        return stand in self.blocked_mining_stands or self.probe.deferred("blocked_mining_pocket", stand)
+
+    async def retreat_in_mine(self, snap):
+        home = cell(snap.pos)
+        previous = [point for point in dict.fromkeys(reversed(self.probe.walked))
+                    if abs(point[1] - home[1]) <= 1 and 0 < math.dist(home, point) <= MINE_RETREAT_REACH
+                    and not self.mine_retreat_blocked(point)
+                    and not self.probe.deferred("mine_retreat", point)
+                    and not unsafe_destination(snap, point, probe=self.probe)]
+        if not previous:
+            return None
+        connected = self.mine_exit.distances(home)
+        recorded = [point for point in previous if point in connected]
+        if recorded:
+            for target in recorded:
+                if action := await self.follow_mine_route(snap, target, retreat=True):
+                    return action
+            return None
+        legacy = [point for point in previous if self.passage_walk_allowed(home, point)]
+        if stand := await self.probe.dry_destination(snap, legacy, returning=True):
+            return move(stand, "沿走过的路退出不明洞穴边缘")
+        return None
+
+    async def follow_mine_route(self, snap, target, *, retreat=False):
+        home = cell(snap.pos)
+        if (target is None or home == target or not snap.status.get("on_ground")
+                or snap.status.get("in_water") or snap.status.get("submerged")):
+            return None
+
+        def edge_blocked(origin, landing):
+            return (self.probe.edge_deferred(origin, landing)
+                    or (retreat and self.mine_retreat_blocked(landing)))
+
+        distances = self.mine_exit.distances(target, origin=home, edge_blocked=edge_blocked,
+                                             max_steps=MINE_RETREAT_REACH - 1 if retreat else None)
+        terrain = Terrain(self.probe, snap, renewed=True)
+        neighbors = self.mine_exit.links.get(home, ())
+        label = "沿已核对的矿道退回安全站位" if retreat else "沿走过的矿道返回地表"
+        purpose = "mine_retreat" if retreat else "mine_exit"
+        for stand in sorted(set(neighbors) & distances.keys(), key=lambda point: (distances[point], point)):
+            if (not self.probe.waypoint_available(snap, stand) or not self.probe.inside(snap, stand, 1)
+                    or edge_blocked(home, stand) or unsafe_destination(snap, stand, probe=self.probe)
+                    or not await terrain.dry_step(home, stand)):
+                continue
+            edge = Edge(SearchState(stand), "walk", WALK_COST)
+            route = Route((edge,), WALK_COST, label, target, complete=stand == target)
+            return self.routed_action(move(stand, label, purpose=purpose), home, edge, route, target)
+        if retreat:
+            return None
+        # After a retreat or a changed block, look for a checked connection to a still-linked stand.
+        nearby = {point for point in distances if math.dist(home, point) <= 5}
+        if nearby:
+            action = await self.resource_route(snap, target, nearby, "绕过障碍返回地表",
+                                               avoid=neighbors, uphill=True)
+            if action:
+                return replace(action, purpose=purpose, route={**action.route, "goal": target,
+                               "complete": action.evidence == target})
         return None
 
     async def work_block_reachable(self, snap, point, *, renewed=False, origin=None, terrain=None):
@@ -2008,8 +2186,9 @@ class Strategy:
         home = cell(snap.pos)
         self.blocked_mining_stands.add(home)
         if home in self.passage_rooms:
-            stands = (self.passage_rooms | set(self.probe.walked)) - self.blocked_mining_stands
-            return await self.resource_route(snap, None, stands, "沿已核对通道换位置找矿")
+            stands = self.passage_rooms | set(self.probe.walked)
+            avoid = {stand for stand in stands if self.mine_retreat_blocked(stand)}
+            return await self.resource_route(snap, None, stands, "沿已核对通道换位置找矿", avoid=avoid)
         if point := await self.probe.explore(snap, avoid=self.blocked_mining_stands):
             return await self.explore_action(snap, point, avoid=self.blocked_mining_stands)
         return None
@@ -2067,8 +2246,9 @@ class Strategy:
 
         safe_faces = await asyncio.gather(*(can_mine_from(stand) for stand in eligible))
         goals = [stand for stand, safe in zip(eligible, safe_faces) if safe]
-        return await self.resource_route(snap, point, goals, "直接前往可采矿面", avoid=avoid,
-                                         partial=partial, walk_span=HORIZONTAL_RANGE)
+        action = await self.resource_route(snap, point, goals, "直接前往可采矿面", avoid=avoid,
+                                           partial=partial, walk_span=HORIZONTAL_RANGE)
+        return replace(action, purpose="mine_approach") if action else None
 
     def mining_crowded(self, snap, point):
         return crowded_mining_area(snap, point, screened=self.probe.isolated_mobs(snap, point, work=True))
@@ -2442,7 +2622,7 @@ class Strategy:
                         return restore
                     return self.dig_action(point, name, "", "开凿短支巷")
             if (await self.probe.floor_check(snap, here)).safe and not self.probe.deferred("move_to", here):
-                return move(here, "沿已验明的巷道前进")
+                return move(here, "沿已验明的巷道前进", purpose="mine_approach")
         if toward and (bridge := await self.build_mining_passage(snap, inventory, bag, toward, cut_supported=False)):
             return bridge
         if self.enclosed_mining:
@@ -2455,7 +2635,8 @@ class Strategy:
     def passage_cell_protected(self, point, *, excavated=True):
         x, y, z = point
         below = (x, y - 1, z)
-        return (point in self.passage_air or (excavated and point in self.excavated_cells)
+        return (return_cell_protected(self, point) or point in self.passage_air
+                or (excavated and point in self.excavated_cells)
                 or self.excavated_cells.get(point) in {"passage_clearance", "stair_clearance"}
                 or point in self.probe.visited_stands or below in self.probe.visited_stands
                 or point in self.probe.walked or below in self.probe.walked)
@@ -2502,7 +2683,9 @@ class Strategy:
                for point, name in names.items()):
             return None
         cuttable = STAIR_OBSTRUCTIONS | MINE_ORES.keys() | FALLING_BLOCKS
-        if any(names[point] not in PASSABLE | WATER | cuttable for point in body):
+        if any(names[point] not in PASSABLE
+               and (names[point] not in WATER | cuttable or return_cell_protected(self, point))
+               for point in body):
             return None
         opened = self.passage_air | (state.opened if state else frozenset())
 
@@ -2635,6 +2818,8 @@ class Strategy:
                 self.mining_passage = None
         if point and (action.name in {"move_to", "control"} and action.verify == "move"
                       or action.name == "move_to" and action.verify == "gain" and action.route):
+            retreat_goal = tuple(action.route["goal"]) if action.purpose == "mine_retreat" and action.route else None
+            self.mining_retreat_target = retreat_goal if point != retreat_goal else None
             self.probe.visited_stands.add(point)
             if action.route and action.route.get("kind") != "pathfinder":
                 self.probe.visited_stands.update(map(tuple, action.route.get("waypoints", ())))
@@ -2658,11 +2843,15 @@ class Strategy:
     def passage_walk_allowed(self, home, point, *, building=False, climbing=False):
         return ((not building and home not in self.passage_rooms) or home == point
                 or point in self.passage_links.get(home, ())
+                or point in self.mine_exit.links.get(home, ())
+                or (adjacent_stands(home, point) and self.workbench_trail and point in self.workbench_trail.stands)
                 or (abs(point[0] - home[0]) + abs(point[2] - home[2]) == 1
                     and ((point in self.probe.walked and abs(point[1] - home[1]) <= 1)
                          or (climbing and not building and point[1] == home[1] + 1))))
 
     async def passage_cut_allowed(self, snap, point, block, *, renewed=False, step=None):
+        if return_cell_protected(self, point):
+            return False
         home = cell(snap.pos)
         if self.enclosed_mining and block in MINE_ORES:
             if step is None or step.origin != home or not step.contains_body(point):
@@ -2828,6 +3017,7 @@ class Strategy:
             for landing in sorted(possible, key=lambda p: (min(math.dist(p, goal) for goal in targets), p)):
                 if (max(abs(landing[0] - home[0]), abs(landing[2] - home[2])) > HORIZONTAL_RANGE
                         or abs(landing[1] - home[1]) > 8 or unsafe_destination(snap, landing, probe=self.probe)
+                        or self.probe.deferred("blocked_mining_pocket", landing)
                         or not self.probe.inside(snap, landing, 1)):
                     continue
                 cost = WALK_COST if landing[1] == y else STEP_COST
@@ -2911,7 +3101,8 @@ class Strategy:
         edge = route.steps[0]
         landing = edge.state.point
         if edge.kind == "walk":
-            return self.routed_action(move(landing, "沿已核对的矿道接近矿面"), home, edge, route, selected)
+            action = move(landing, "沿已核对的矿道接近矿面", purpose="mine_approach")
+            return self.routed_action(action, home, edge, route, selected)
         return await self.continue_mining_passage(snap, inventory, bag, step=MiningPassage(home, landing),
                                                   supply_target=selected)
 
@@ -3020,7 +3211,7 @@ class Strategy:
                     snap, inventory, bag, work=work, collect_stone=collect_stone,
                     dig_summary="开凿有支撑的下行台阶")
             elif block is None:
-                action = move(landing, "循有支撑的低处入口探路")
+                action = move(landing, "循有支撑的低处入口探路", purpose="mine_descent")
             else:
                 action = await self.dry_cut(snap, inventory, bag, point, block, "开凿有支撑的下行台阶",
                                             collect_stone=collect_stone, purpose="stair_clearance")
@@ -3076,21 +3267,15 @@ class Strategy:
                         detours.append((turn, priority, tile, block, heading))
                         break
             for _, _, point, block, heading in sorted(detours, key=lambda option: (option[0], option[1])):
-                action = (move(point, "沿干燥通道绕开下方空洞或水层") if block is None
+                action = (move(point, "沿干燥通道绕开下方空洞或水层", purpose="mine_approach") if block is None
                           else await self.dry_cut(snap, inventory, bag, point, block, "开凿干燥的绕行通道"))
                 if action:
                     self.detour_heading = heading
                     return action
         self.blocked_reason = "没有可确认的干燥下行或绕行路线"
         if self.enclosed_mining:
-            previous = [point for point in reversed(self.probe.walked)
-                        if abs(point[1] - y) <= 1 and 0 < math.dist((x, y, z), point) <= 4
-                        and point not in self.blocked_mining_stands
-                        and self.passage_walk_allowed(home, point)
-                        and not self.probe.deferred("blocked_mining_pocket", point)
-                        and not unsafe_destination(snap, point, probe=self.probe)]
-            if stand := await self.probe.dry_destination(snap, previous, returning=True):
-                return move(stand, "沿走过的路退出不明洞穴边缘")
+            if action := await self.retreat_in_mine(snap):
+                return action
             ground, overhead = await asyncio.gather(
                 self.probe.block(snap, (x, y - 1, z)), self.probe.block(snap, (x, y + 3, z)),
             )

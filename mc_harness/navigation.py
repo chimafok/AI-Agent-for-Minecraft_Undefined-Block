@@ -61,6 +61,23 @@ def lower_bound(start, goal):
     return dx + dy + dz
 
 
+def adjacent_stands(origin, landing):
+    dx, dy, dz = (abs(a - b) for a, b in zip(origin, landing))
+    return dx + dz == 1 and dy <= 1
+
+
+def protected_walk_cells(origin, landing):
+    return {(origin[0], origin[1] - 1, origin[2]), (landing[0], landing[1] - 1, landing[2]),
+            *opening_cells(origin, landing), *opening_cells(landing, origin)}
+
+
+def return_cell_protected(strategy, point):
+    workbench = getattr(strategy, "workbench_trail", None)
+    mine_exit = getattr(strategy, "mine_exit", None)
+    return ((workbench is not None and point in workbench.protected)
+            or (mine_exit is not None and point in mine_exit.protected))
+
+
 def walk_prefix(origin, steps, limit, can_stop, *, allow_turns=False):
     """Choose consecutive checked waypoints up to the next change of terrain."""
     previous = origin
@@ -79,12 +96,16 @@ def walk_prefix(origin, steps, limit, can_stop, *, allow_turns=False):
 
 def follows_walk(origin, waypoints, point, *, airborne):
     previous = origin
-    for stand in (origin, *waypoints):
+    for index, stand in enumerate((origin, *waypoints)):
         if point[::2] == tuple(stand)[::2]:
             # A step down can reach the destination column before gravity moves
-            # the feet; that grounded pre-drop sample is still on this edge.
+            # the feet. A step up can touch the higher block before the bot's
+            # center has crossed into the destination column.
             low, high = sorted((previous[1], stand[1]))
-            if low <= point[1] <= high + (1 if airborne else 0):
+            top = high + (1 if airborne else 0)
+            if index < len(waypoints) and waypoints[index][1] == stand[1] + 1:
+                top = max(top, stand[1] + 1)
+            if low <= point[1] <= top:
                 return True
         previous = stand
     return False
