@@ -1,14 +1,19 @@
 import asyncio
 import json
 import time
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
 from .api import GameError
-from .execution import Executor
-from .safety import HOSTILE_REASONS, RANGED_REASONS, danger
-from .strategy import DIAMOND_GOALS, RECIPES, Strategy, action_key, stock
-from .world import cell, count_items
+from .combat import BlazeGuard, Combat, RETREAT_MOVEMENT
+from .execution import Executor, same_world
+from .inventory import count_items, stock
+from .console import format_decision
+from .planning import HybridPlanner
+from .safety import HOSTILE_REASONS, INCOMING_ARROW, RANGED_DANGER, RANGED_REASONS, danger
+from .strategy import DIAMOND_GOALS, LABELS, RECIPES, ROUTES, STAIR_BLOCKS, Strategy, action_key
+from .world import cell
 
 SCORE_TABLE = json.loads(Path(__file__).with_name("score_v2.json").read_text(encoding="utf-8"))
 AUTH_ERRORS = {"invalid_credentials", "no_profile", "auth_error"}
@@ -28,9 +33,9 @@ def timestamp(value):
 
 
 class Runtime:
-    def __init__(self, api, observer, probe, journal, *, advisor=None, goal=None, advancement=None,
-                 conditional=(), logger=print, from_empty=False, require_empty=False,
-                 buried_routes=False, continuous_approach=False):
+    def __init__(self, api, observer, probe, journal, *, advisor=None, goal=None, advancement=None, goal_mob=None,
+                 conditional=(), logger=print, from_empty=False,
+                 buried_routes=True, continuous_approach=True):
         self.api = api
         self.observer = observer
         self.probe = probe
@@ -38,12 +43,14 @@ class Runtime:
         self.advisor = advisor
         self.goal = goal
         self.advancement = advancement
+        self.goal_mob = goal_mob
+        self.probe.mining_shelter_enabled = goal_mob is None
         self.from_empty = from_empty
-        self.require_empty = require_empty
         self.logger = logger
         self.strategy = Strategy(api, probe, allow_pickup=not from_empty, buried_routes=buried_routes,
                                  enclosed_mining=True, continuous_approach=continuous_approach)
-        self.executor = Executor(api, observer, probe, journal, self.strategy)
+        self.combat = Combat(observer, probe, self.strategy, goal_mob)
+        self.executor = Executor(api, observer, probe, journal, self.strategy, combat=self.combat)
         self.points = {name: row["点数"] for name, row in SCORE_TABLE.items()
                        if not row["条件"] or name in conditional}
         self.completed = set()
@@ -52,9 +59,35 @@ class Runtime:
         self.next_reconnect = 0
         self.last_danger = 0
         self.safety_scope = None
-        self.resume_after = 0
         self.wait_reason = None
         self.wait_logged_at = 0
+
+    async def report_decision(self, objective, action, source):
+        data = {"目标": objective, "来源": source, "动作": action.name, "说明": action.summary}
+        if action.route:
+            data["路线"] = action.route
+        if route := ROUTES.get(objective):
+            item = route[0]
+            data["成就名称"] = LABELS.get(item, item)
+        else:
+            data["目标名称"] = LABELS.get(objective, objective)
+        await self.journal.event("选定任务", **data)
+        if self.logger is not None:
+            self.logger(format_decision(data))
+
+    @staticmethod
+    def at_mine_entrance(snap, entrance):
+        return (cell(snap.pos) == tuple(entrance) and snap.status.get("on_ground")
+                and not snap.status.get("in_water") and not snap.status.get("submerged"))
+
+    async def begin_mine_return(self, snap, outcome):
+        entrance = self.strategy.mine_exit.entrance
+        if entrance is None or self.at_mine_entrance(snap, entrance):
+            return None
+        record = dict(zip(("server", "dimension", "death"), snap.scope[1:]))
+        record.update(entrance=entrance, outcome=outcome)
+        await self.journal.event("矿洞返程开始", **record)
+        return record
 
     async def report_wait(self, reason, snap=None, **details):
         now = time.monotonic()
@@ -82,12 +115,109 @@ class Runtime:
             stamp = timestamp(adv.get("completed_at"))
             if stamp is not None and start <= stamp <= finish and name in self.points:
                 rows.append((name, stamp, self.points[name]))
-        await self.journal.score(rows)
+        if rows:
+            awarded = await self.journal.score(rows)
+            if self.logger is not None:
+                for entry in awarded:
+                    name = entry["进度"]
+                    route = ROUTES.get(name)
+                    label = LABELS.get(route[0], name) if route else name
+                    self.logger(f"成就完成 {label}（{name}，{entry['点数']} 分）")
+
+    async def perform_retreat(self, action, snap, inventory, deadline, *, reuse=False):
+        combat = self.combat
+        if reuse:
+            self.observer.wake_status.set()
+            observed_after = self.observer.clock() + 0.30
+            status = await self.observer.status_after(snap.scope, observed_after)
+            after = self.observer.latest if status else None
+            result = "success"
+        else:
+            result = await self.executor.perform(action, snap, inventory, deadline)
+            after = self.executor.retreat_sample
+        if result in {"blocked", "skipped"}:
+            return
+        if action.verify == "defensive_hit":
+            combat.countered = True
+        if action.verify == "burst":
+            combat.tried_unchecked = True
+        if action.verify not in RETREAT_MOVEMENT or not action.evidence:
+            return
+        if not self.observer.usable(after) or after.scope != snap.scope:
+            await self.executor.interrupt()
+            return
+        progress = combat.retreat_progress(snap, after, action)
+        if progress is None:
+            return
+        moved, separation, switched = progress
+        await self.journal.event("撤离进度", 起点=snap.pos, 坐标=after.pos, 目标=action.evidence, 位移=moved,
+                                 威胁距离变化=separation, 改道=switched, 续跑=reuse,
+                                 速度=after.status.get("velocity"), 血量=after.status.get("health"))
+        if switched:
+            await self.executor.interrupt()
+
+    async def perform_bow_defense(self, shot, snap, inventory, deadline):
+        combat, executor = self.combat, self.executor
+        action = await combat.defend_bow(snap, inventory, shot)
+        if not action:
+            combat.bow_handled = shot
+            return
+        remaining = round((shot.release_at - self.observer.clock()) * 1000)
+        result = await executor.perform(action, snap, inventory, deadline)
+        if result == "skipped":
+            await asyncio.sleep(0.02)
+            return
+        if action.verify == "shield" and result in {"failed", "blocked"}:
+            fresh = self.observer.latest
+            if (self.observer.usable(fresh) and fresh.scope == snap.scope and combat.bow_shot(fresh, shooter=shot.shooter)
+                    and not combat.interrupted_by(fresh, waiting_for_damage=True)
+                    and (fallback := await combat.dodge_bow(fresh, shot))):
+                snap, action = fresh, fallback
+                remaining = round((shot.release_at - self.observer.clock()) * 1000)
+                result = await executor.perform(action, snap, inventory, deadline)
+        combat.bow_handled = shot
+        held = executor.held_movement
+        if held and held.action is action:
+            combat.bow_moving_until = held.expires
+        guarding = action.verify == "shield"
+        after = self.observer.latest if guarding else executor.retreat_sample
+        if not self.observer.usable(after) or after.scope != snap.scope:
+            after = None
+        await self.journal.event("放箭前举盾" if guarding else "放箭前横移",
+                                 射手=shot.shooter, 来源=shot.source, 预计毫秒=remaining,
+                                 发射间隔毫秒=round(shot.interval * 1000) if shot.interval is not None else None,
+                                 动作毫秒=action.args["ms"], 目标=action.evidence, 起点=snap.pos,
+                                 坐标=after.pos if after else None, 动作确认=result == "success",
+                                 血量=snap.status.get("health"), 动作后血量=after.status.get("health") if after else None)
+
+    async def perform_blaze_guard(self, guard, snap, inventory, deadline):
+        action = self.combat.defend_blaze(inventory, guard)
+        if not action:
+            return False
+        remaining = round((guard.release_at - self.observer.clock()) * 1000)
+        result = await self.executor.perform(action, snap, inventory, deadline)
+        if result == "skipped":
+            await asyncio.sleep(0.02)
+            return True
+        after = self.observer.latest
+        observed = after.blazes.get(guard.shooter) if self.observer.usable(after) and after.scope == snap.scope else None
+        await self.journal.event("烈焰人挡火球", 目标=guard.shooter, 预计首发毫秒=remaining,
+                                 举盾毫秒=action.args["ms"], 已发火球=observed.shots if observed else guard.shots,
+                                 动作确认=result == "success", 血量=snap.status.get("health"),
+                                 动作后血量=after.status.get("health") if observed else None)
+        if result == "success":
+            self.combat.blaze_guarded_until = guard.until
+        return result in {"success", "pending"}
 
     async def run(self, start, finish):
         observer = self.observer
         executor = self.executor
+        combat = self.combat
+        observer.poll_combat(self.goal_mob is not None)
+        if self.goal_mob == "ghast":
+            observer.hostile_radius = 24
         await executor.load()
+        mine_return = await self.journal.pending_mine_return()
         while time.time() < start:
             await asyncio.sleep(min(start - time.time(), 5))
         deadline = time.monotonic() + max(0, finish - time.time())
@@ -98,20 +228,22 @@ class Runtime:
             asyncio.create_task(self.probe.scan_cover(observer)),
             asyncio.create_task(executor.safety_loop()),
         ]
-        if self.probe.cube_batch:
+        if self.probe.cube_batch and not self.goal_mob:
             tasks.append(asyncio.create_task(self.probe.scan_cube(observer)))
         outcome = "时间到"
-        checked_inventory = not self.from_empty and (
-            not self.require_empty or await self.journal.has_event("空背包开局"))
+        checked_inventory = not self.from_empty
         noticed_diamonds = set()
         boots_diamonds_needed = RECIPES["diamond_boots"][1]["diamond"] if self.goal == "diamond_boots" else 0
         last_diamond_count = None
-        cover_deadline = 0
+        planner = None
+        if self.advisor and not self.goal_mob:
+            planner = HybridPlanner(self.advisor, self.strategy, observer, self.journal, self.points,
+                                    goal=self.goal, logger=self.logger)
         try:
-            await self.journal.event("启动", 模式="定向" if self.goal or self.advancement else "计分")
-            if self.probe.cube_batch:
+            await self.journal.event("启动", 模式="定向" if self.goal or self.advancement or self.goal_mob else "计分")
+            if self.probe.cube_batch and not self.goal_mob:
                 await self.journal.event("矿物扫描", 接口="get_block", 范围="25×25×25",
-                                         每批上限=self.probe.cube_batch)
+                                         模式="按需", 每批上限=self.probe.cube_batch)
             while time.monotonic() < deadline:
                 for task in tasks:
                     if task.done():
@@ -132,15 +264,7 @@ class Runtime:
                             for _ in range(observer.deaths - changed):
                                 await self.journal.event("死亡", 坐标=details.get("pos"), 原因=details.get("cause"))
                             self._reported_deaths = observer.deaths
-                    urgent_reason = danger(snap, self.probe)
-                    if urgent_reason is None and snap.scope == self.safety_scope and observer.danger != self.last_danger:
-                        urgent_reason = "受伤"
-                    burst = None
-                    inventory = {}
-                    if (checked_inventory and snap.status.get("busy") is None
-                            and urgent_reason in HOSTILE_REASONS):
-                        burst = self.strategy.urgent_escape(snap)
-                    if checked_inventory and not burst and not executor.held_movement:
+                    if checked_inventory and not executor.held_movement:
                         await executor.reconcile(snap)
                     current = observer.latest
                     if (not observer.usable(current) or current.scope != snap.scope
@@ -148,79 +272,197 @@ class Runtime:
                         await self.report_wait("等待空闲或刷新状态", current, 忙碌=current.status.get("busy") if current else None)
                         await asyncio.sleep(0.15)
                         continue
-                    if not burst:
-                        inventory = await observer.inventory(current)
+                    inventory = await observer.inventory(current)
+                    latest = observer.latest
+                    if (not observer.usable(latest) or latest.scope != current.scope
+                            or latest.status.get("busy") is not None):
+                        continue
+                    current = latest
+                    nearest = current.status.get("nearest_hostile") or {}
+                    distance = nearest.get("dist")
+                    if (type(nearest.get("id")) is int and type(distance) in (int, float) and distance <= 14
+                            and all(mob.get("id") != nearest["id"] for mob in current.hostiles)):
+                        try:
+                            async with asyncio.timeout(0.25):
+                                await observer.refresh_hostiles(current)
+                        except TimeoutError:
+                            pass
                         latest = observer.latest
                         if (not observer.usable(latest) or latest.scope != current.scope
                                 or latest.status.get("busy") is not None):
                             continue
                         current = latest
+                    if observer.danger == self.last_danger or self.safety_scope != current.scope:
+                        await self.probe.refresh_mining_shelter(current)
+                        latest = observer.latest
+                        if (not observer.usable(latest) or latest.scope != current.scope
+                                or latest.status.get("busy") is not None):
+                            continue
+                        current = latest
+                    combat.enter(current)
                     bag = count_items(inventory)
                     if not checked_inventory:
                         if (bag or inventory.get("held") or inventory.get("offhand")
                                 or any((inventory.get("armor") or {}).values())):
-                            if self.require_empty:
-                                await self.report_wait("等待清空背包和装备后开始", current)
-                                await asyncio.sleep(0.5)
-                                continue
                             outcome = "起始背包非空，请清空背包和装备后再测试"
                             break
                         checked_inventory = True
                         await self.journal.event("空背包开局")
                         await executor.reconcile(current)
-                    if self.goal and (quantity := stock(bag, self.goal)) > 0:
-                        if self.from_empty and not executor.confirmed_iron:
-                            outcome = "粗铁来源未确认"
-                        else:
-                            outcome = "目标完成"
-                            await self.journal.event("目标入包", 物品=self.goal, 数量=quantity)
-                        break
                     # 生存优先于进度查询和模型。
                     serial = observer.danger
                     if self.safety_scope != current.scope:
                         self.safety_scope = current.scope
                         self.last_danger = serial
-                        self.resume_after = 0
-                        cover_deadline = 0
-                    emergency = (urgent_reason if burst else
-                                 danger(current, self.probe) or ("受伤" if serial != self.last_danger else None))
-                    if emergency:
+                    planned_attack = None
+                    if combat.active(current):
+                        emergency = combat.interrupted_by(current, waiting_for_damage=True)
+                    else:
+                        emergency = danger(current, self.probe) or ("受伤" if serial != self.last_danger else None)
+                    if emergency is None and combat.still_pursued(current):
+                        emergency = "附近有敌对生物"
+                    if (emergency == "附近有敌对生物" and serial == self.last_danger
+                            and self.probe.waiting_for_mining_shelter(current)):
+                        await self.report_wait("确认附近敌对生物能否接近", current)
+                        await asyncio.sleep(0.1)
+                        continue
+                    if emergency is None and combat.active(current) and observer.clock() < combat.bow_moving_until:
+                        await asyncio.sleep(0.04)
+                        continue
+                    defense = combat.timed_defense(current) if emergency is None else None
+                    if (self.goal_mob and not combat.retreating and not combat.kill and defense is None
+                            and emergency != INCOMING_ARROW
+                            and (combat.active(current) and not emergency
+                                 or emergency is None or emergency in HOSTILE_REASONS and serial == self.last_danger)):
+                        planned_attack = await combat.engage(current, inventory)
+                        if combat.active(current):
+                            emergency = combat.interrupted_by(current, waiting_for_damage=True)
+                        else:
+                            emergency = danger(current, self.probe) or emergency
+                    if combat.active(current) and emergency is None:
                         self.last_danger = serial
-                        self.resume_after = time.monotonic() + 2
-                        if emergency in RANGED_REASONS:
-                            cover_deadline = time.monotonic() + 5
+                        defense = defense or combat.timed_defense(current)
+                        if isinstance(defense, BlazeGuard):
+                            if await self.perform_blaze_guard(defense, current, inventory, deadline):
+                                continue
+                            emergency = RANGED_DANGER
+                        elif defense:
+                            await self.perform_bow_defense(defense, current, inventory, deadline)
+                            continue
+                    if not combat.active(current) and (emergency is None or emergency in RANGED_REASONS):
+                        if shot := combat.exposed_bow(current, inventory):
+                            await self.perform_bow_defense(shot, current, inventory, deadline)
+                            continue
+                    if emergency is None and (flight := combat.ghast_flight(current)):
+                        own_ghast = self.goal_mob == "ghast" and combat.active(current) and combat.target == flight.shooter
+                        if not own_ghast and (dodge := await combat.dodge_fireball(current, flight)):
+                            if not executor.can_keep_moving(dodge):
+                                await executor.perform(dodge, current, inventory, deadline)
+                            else:
+                                await asyncio.sleep(0.05)
+                            continue
+                    if emergency == INCOMING_ARROW:
+                        observer.poll_combat(True)
+                        arrow = self.probe.incoming_arrow(current)
+                        if arrow is None:
+                            continue
+                        guard = combat.guard_arrow(current, inventory, arrow)
+                        if guard:
+                            result = await executor.perform(guard, current, inventory, deadline)
+                            if result == "success":
+                                await self.journal.event("来箭举盾", 箭=arrow.ident, 预计毫秒=round(arrow.seconds * 1000),
+                                                         血量=current.status.get("health"))
+                                continue
+                            fresh = observer.latest
+                            if not observer.usable(fresh) or fresh.scope != current.scope:
+                                continue
+                            current = fresh
+                            arrow = self.probe.incoming_arrow(current)
+                            if arrow is None:
+                                continue
+                        action = await combat.dodge_arrow(current, arrow)
+                        if action:
+                            if not executor.can_keep_moving(action):
+                                result = await executor.perform(action, current, inventory, deadline)
+                                if result not in {"blocked", "skipped"}:
+                                    after = executor.retreat_sample
+                                    if not observer.usable(after) or after.scope != current.scope:
+                                        after = None
+                                    await self.journal.event("躲避来箭", 箭=arrow.ident, 交会点=arrow.point,
+                                                             预计毫秒=round(arrow.seconds * 1000), 目标=action.evidence,
+                                                             起点=current.pos, 血量=current.status.get("health"),
+                                                             坐标=after.pos if after else None,
+                                                             移动确认=result == "success",
+                                                             移动后血量=after.status.get("health") if after else None)
+                            else:
+                                await asyncio.sleep(0.05)
+                            continue
+                        emergency = RANGED_DANGER
+                    if emergency:
+                        if planner:
+                            planner.recent_steps.clear()
+                        observer.poll_combat(True)
+                        self.last_danger = serial
+                        combat.start_retreat(current, emergency)
                         if emergency in HOSTILE_REASONS:
                             self.probe.defer("avoid_return", cell(current.pos), 35)
-                        action = burst or await self.strategy.recover(current, inventory, emergency)
+                        action = await combat.retreat_action(current, inventory, emergency)
                         if action and not self.probe.deferred(action.name, action_key(action)):
                             if executor.can_keep_moving(action):
-                                await asyncio.sleep(0.07)
+                                await self.perform_retreat(action, current, inventory, deadline, reuse=True)
                                 continue
                             await self.journal.event("生存接管", 原因=emergency, 坐标=current.pos,
                                                      血量=current.status.get("health"),
                                                      敌情=[{"名称": entity.get("name"), "坐标": entity.get("pos")}
                                                            for entity in current.hostiles[:5]])
-                            if await executor.perform(action, current, inventory, deadline) != "success":
-                                await asyncio.sleep(0.15)
+                            await self.report_decision(f"生存（{emergency}）", action, "规则")
+                            await self.perform_retreat(action, current, inventory, deadline)
                         else:
                             await self.report_wait("危险尚未解除，暂无可执行的撤离动作", current,
                                                    危险=emergency, 血量=current.status.get("health"))
                             cooling = self.probe.defer_remaining("defensive_hit", ())
-                            await asyncio.sleep(min(0.1, cooling) if cooling else 0.35)
+                            await asyncio.sleep(min(0.1, cooling) if cooling else 0.1)
                         continue
-                    if (time.monotonic() < cover_deadline and current.status.get("on_ground")
-                            and not current.status.get("in_water")):
+                    if combat.kill:
+                        result = await combat.kill_result(current)
+                        if result:
+                            outcome = result
+                            await self.journal.event("指定击杀结果", 怪物=self.goal_mob, 目标=combat.kill[1],
+                                                     结果=outcome, 掉落=combat.kill_drop)
+                            break
+                    if combat.seeking_cover and not combat.in_cover and current.status.get("on_ground"):
                         lanes = self.probe.archer_lanes(current)
                         if lanes and all(exposed is False for _, _, exposed in lanes):
-                            cover_deadline = 0
+                            combat.in_cover = True
                             if executor.held_movement:
                                 await executor.interrupt()
                             await self.journal.event("到达掩体", 坐标=current.pos, 射手=[ident for ident, _, _ in lanes])
-                    if time.monotonic() < self.resume_after:
+                    if combat.retreating and executor.held_movement:
+                        await executor.interrupt()
+                    if combat.retreating and not combat.safe_to_resume(current):
                         await self.report_wait("确认威胁解除后再继续任务", current)
-                        await asyncio.sleep(0.2)
+                        await asyncio.sleep(0.09)
                         continue
+                    observer.poll_combat(self.goal_mob is not None)
                     self.probe.remember_stand(current)
+                    if self.goal_mob:
+                        if planned_attack and not combat.kill and not executor.can_keep_moving(planned_attack):
+                            result = await executor.perform(planned_attack, current, inventory, deadline)
+                            if result == "skipped":
+                                await asyncio.sleep(0.1)
+                        else:
+                            await self.report_wait("等待可安全接战的目标或击杀证据", current, 目标=self.goal_mob)
+                            try:
+                                async with asyncio.timeout(0.15):
+                                    await observer.wait_until_unsafe(
+                                        current.scope, serial,
+                                        lambda snap: (self.probe.incoming_arrow(snap) or combat.timed_defense(snap)
+                                                      or (self.goal_mob == "ghast" and snap.revision > current.revision
+                                                          and combat.ghast_flight(snap))),
+                                    )
+                            except TimeoutError:
+                                pass
+                        continue
                     if executor.pending:
                         await self.report_wait("等待上一条动作核对", current)
                         await asyncio.sleep(0.3)
@@ -228,8 +470,29 @@ class Runtime:
                     try:
                         await self.sync_progress(current, start, finish)
                     except GameError as exc:
-                        await self.journal.event("进度观察失败", 原因=exc.code)
-                    if boots_diamonds_needed and bag["diamond"] != last_diamond_count:
+                        await self.journal.event("进度观察失败", **exc.log_fields())
+                    quantity = stock(bag, self.goal) if self.goal else 0
+                    if mine_return and not same_world(mine_return, current.scope):
+                        mine_return = None
+                    if mine_return:
+                        entrance = mine_return["entrance"]
+                        if self.at_mine_entrance(current, entrance):
+                            outcome = mine_return["outcome"]
+                            await self.journal.event("返回矿洞入口", 坐标=entrance)
+                            if outcome == "目标完成" and quantity:
+                                await self.journal.event("目标入包", 物品=self.goal, 数量=quantity)
+                            break
+                        if action := await self.strategy.return_to_mine_entrance(current):
+                            await self.report_decision("返回矿洞入口", action, "规则")
+                            await executor.perform(action, current, inventory, deadline, expected_danger=serial)
+                        else:
+                            await self.report_wait("暂无可确认的返程路段", current, 入口=entrance)
+                            await asyncio.sleep(0.5)
+                        continue
+                    preparing_shield = self.strategy.shield_preparation_pending(inventory, bag)
+                    all_goals_done = not (self.goal or self.advancement) and set(ROUTES) <= self.completed
+                    if (boots_diamonds_needed and (not quantity or self.strategy.has_vein_work(current))
+                            and bag["diamond"] != last_diamond_count):
                         last_diamond_count = bag["diamond"]
                         await self.journal.event("合成材料进度", 物品="diamond", 数量=last_diamond_count,
                                                  需求=boots_diamonds_needed)
@@ -240,59 +503,117 @@ class Runtime:
                         if new:
                             noticed_diamonds.update((current.scope, point) for _, point in new)
                             await self.journal.event("发现钻石矿", 数量=len(new), 最近坐标=new[0][1])
-                    if self.advancement and self.advancement in self.completed:
-                        outcome = "目标完成"
+                    directed_goal_done = (not self.strategy.has_vein_work(current)
+                                          and (quantity or self.advancement in self.completed))
+                    if (not preparing_shield and not self.strategy.mine_exit.floor_repair
+                            and (all_goals_done or directed_goal_done)):
+                        pickup = await self.strategy.recover_stations(current, inventory, bag)
+                        reclaim = pickup or await self.strategy.reclaim_station(current, inventory, finishing=True)
+                        if reclaim:
+                            await self.report_decision("回收工作站", reclaim, "规则")
+                            await executor.perform(reclaim, current, inventory, deadline, expected_danger=serial)
+                            continue
+                        if all_goals_done:
+                            completion = "全部计分路线完成"
+                        elif self.from_empty and self.goal not in executor.confirmed_ore_breaks:
+                            completion = "采集来源未确认"
+                        else:
+                            completion = "目标完成"
+                        mine_return = await self.begin_mine_return(current, completion)
+                        if mine_return:
+                            continue
+                        outcome = completion
+                        if outcome == "目标完成" and quantity:
+                            await self.journal.event("目标入包", 物品=self.goal, 数量=quantity)
                         break
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
+                    if planner:
+                        await planner.refresh(current, self.completed, remaining, bag)
+                        if planner.loop and executor.held_movement:
+                            await executor.interrupt()
+                            continue
+                    compare_advancements = (planner is not None and not (self.goal or self.advancement)
+                                            and self.progress_scope == current.scope)
                     candidates = await self.strategy.candidates(
                         current, inventory, self.completed, self.points, goal=self.goal,
-                        advancement=self.advancement, elapsed=time.time() - start,
-                        remaining=remaining, compare_mining_targets=self.goal is not None and self.advisor is not None)
-                    if not candidates:
+                        advancement=self.advancement, elapsed=time.time() - start, remaining=remaining,
+                        compare_mining_targets=self.goal is not None and self.advisor is not None,
+                        preferred_advancement=planner.preferred_advancement if planner else None,
+                        compare_advancements=compare_advancements, shared_iron=planner.shared_iron if planner else 0)
+                    if planner:
+                        decision = await planner.select(
+                            current, inventory, bag, candidates, compare_advancements, serial, deadline)
+                        if decision is None:
+                            continue
+                        selected, source = decision
+                    else:
+                        selected, source = next(iter(candidates), None), "规则"
+                    if selected is None:
+                        if not preparing_shield and not self.strategy.has_vein_work(current) and (
+                                (self.goal and stock(bag, self.goal)) or self.advancement in self.completed):
+                            continue
+                        if self.strategy.mining_route_blocked and not self.strategy.waiting_for_furnace:
+                            if observer.danger != serial:
+                                continue
+                            reason = self.strategy.blocked_reason or "没有可安全执行的开挖或移动"
+                            completion = f"采矿停止：{reason}"
+                            mine_return = await self.begin_mine_return(current, completion)
+                            if mine_return:
+                                continue
+                            outcome = completion
+                            break
                         await self.report_wait(self.strategy.blocked_reason or "当前没有可执行的采集或探路动作", current)
                         await asyncio.sleep(0.5)
                         continue
-                    choice = None
-                    if (self.advisor and len(candidates) > 1 and candidates[1].rank >= candidates[0].rank / 2
-                            and observer.usable(observer.latest) and observer.latest.scope == current.scope
-                            and observer.danger == serial and not danger(observer.latest, self.probe)):
-                        choice = await self.advisor.choose(
-                            current.status, candidates, remaining=deadline - time.monotonic(),
-                            abort=lambda: observer.wait_until_unsafe(
-                                current.scope, serial, lambda snap: danger(snap, self.probe)),
-                        )
-                        latest = observer.latest
-                        if (not observer.usable(latest) or latest.scope != current.scope
-                                or observer.danger != serial or danger(latest, self.probe)):
-                            continue
-                    selected = candidates[0 if choice is None else choice]
+                    departure = selected.action
+                    mining = departure.name == "dig" and departure.block in STAIR_BLOCKS
+                    crafting = departure.name == "craft"
+                    if (not departure.emergency and departure.purpose != "recover_station"
+                            and departure.purpose != "workbench_return"
+                            and (mining or crafting or departure.verify in {"move", "sprint", "evade"})
+                            and (reclaim := await self.strategy.reclaim_station(
+                                current, inventory, departure.destination, mining=mining, crafting=crafting,
+                                departing=departure.name != "craft"))):
+                        selected = replace(selected, action=reclaim)
+                    walking = self.strategy.return_walk_action(selected.action)
+                    if walking is not selected.action:
+                        selected = replace(selected, action=walking)
                     if executor.can_keep_moving(selected.action):
                         await asyncio.sleep(0.07)
                         continue
-                    source = "规则" if choice is None else "模型"
-                    await self.journal.event("选定任务", 目标=selected.objective, 来源=source,
-                                             动作=selected.action.name, 说明=selected.action.summary)
-                    if self.logger is not None:
-                        self.logger(f"[{source}] {selected.objective} · {selected.action.summary}")
+                    await self.report_decision(selected.objective, selected.action, source)
                     result = await executor.perform(selected.action, current, inventory, deadline,
                                                     expected_danger=serial)
+                    if planner:
+                        planner.record_result(selected, result, current, bag)
                     if result == "success":
                         self.wait_reason = None
+                        item = selected.action.item
+                        if (item and selected.action.verify in {"gain", "dig", "move"}
+                                and any(aid not in self.completed and (item == target or stock({item: 1}, target))
+                                        for aid, (target, _, _) in ROUTES.items())):
+                            self.last_progress = 0
                     if (selected.objective == "探路" and result == "success"):
                         self.probe.defer("explore", selected.action.evidence, 120)
                     if result != "success":
                         await asyncio.sleep(0.2)
                 except GameError as exc:
-                    await self.journal.event("接口异常", 原因=exc.code)
+                    await self.journal.event("接口异常", **exc.log_fields())
                     if exc.code in AUTH_ERRORS:
                         outcome = "需要检查登录配置"
                         break
                     await asyncio.sleep(0.5)
             # 取最后一份进度，计分仍限于原场次时间窗。
             snap = observer.latest
-            if observer.usable(snap):
+            if mine_return and outcome == "时间到":
+                outcome = "时间到：尚未返回矿洞入口"
+            if self.strategy.mine_exit.floor_repair and outcome == "时间到":
+                outcome = "时间到：矿道底板尚未恢复"
+            if self.goal_mob and combat.kill and outcome == "时间到":
+                outcome = "击杀待确认"
+            if observer.usable(snap) and not self.goal_mob:
                 self.last_progress = 0
                 try:
                     await self.sync_progress(snap, start, finish)
@@ -314,8 +635,8 @@ class Runtime:
             await self.journal.event("结束", 原因=outcome)
             try:
                 await self.api.logout()
-            except GameError:
-                await self.journal.event("注销结果未知")
+            except GameError as exc:
+                await self.journal.event("注销结果未知", **exc.log_fields())
 
     async def ready(self):
         now = time.monotonic()
@@ -327,7 +648,13 @@ class Runtime:
             return False
         self.next_reconnect = now + 30
         if not self.api.token or self.observer.error in TOKEN_ERRORS:
-            await self.api.login()
+            try:
+                await self.api.login()
+            except GameError as error:
+                retry_after = error.details.get("retry_after_s")
+                if error.code == "rate_limited" and type(retry_after) is int and retry_after > 0:
+                    self.next_reconnect = max(self.next_reconnect, time.monotonic() + retry_after)
+                raise
         else:
             await self.api.connect()
         return False

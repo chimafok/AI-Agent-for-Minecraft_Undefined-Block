@@ -8,18 +8,15 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from .api import GameClient, GameError
+from .combat import MOB_DROPS
 from .config import game_credentials, load_settings
-from .journal import Journal, LiveTestLog, lease
-from .lan import lan_bridge
+from .journal import Journal, LiveTestLog, lease, print_live_event
+from .lan import lan_bot_name, lan_bridge
 from .model import Advisor
 from .probe import Boundary, Probe
 from .runtime import Runtime, SCORE_TABLE, timestamp
 from .strategy import ROUTES
 from .world import Observer, dimension_name
-
-
-DIAMOND_TESTS = {"mine-diamond", "mine-diamond-boots"}
-RECORDED_TESTS = DIAMOND_TESTS | {"mine-iron"}
 
 
 def boundary(value):
@@ -44,11 +41,11 @@ def options(argv=None):
     parser.add_argument("--lan-host", default="127.0.0.1", help="局域网游戏主机地址，默认是本机")
     parser.add_argument("--mc-api-dir", type=Path, help="已安装依赖的 mc-agent-api 本地目录")
     parser.add_argument("--lan-auth", choices=["microsoft", "offline"], default="microsoft", help="Bot 的局域网认证方式")
-    parser.add_argument("--lan-bot-name", default="HarnessBot", help="局域网缓存名称，离线模式下也是游戏角色名")
+    parser.add_argument("--lan-bot-name", help="局域网角色名。离线模式默认读取 MC_AGENT_USERNAME，未设置时用 HarnessBot")
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run", help="连接获授权的 Minecraft API")
     run.add_argument("--mode", choices=["rules", "hybrid"], default="rules", help="规划模式")
-    run.add_argument("--duration", type=int, default=8 * 3600, help="场次时长，单位为秒")
+    run.add_argument("--duration", type=int, help="场次时长，单位为秒。默认 8 小时，空背包验收默认 20 分钟")
     run.add_argument("--start-at", help="裁判公布的起点，ISO 8601 格式，包含时区")
     run.add_argument("--boundary", action="append", type=boundary, default=[], help="维度,中心X,中心Z,半径")
     run.add_argument("--conditional", action="append", default=[], help="本场适用的条件计分进度 ID")
@@ -56,27 +53,27 @@ def options(argv=None):
     goals = run.add_mutually_exclusive_group()
     goals.add_argument("--goal-item", help="按背包实物确认的调试目标")
     goals.add_argument("--goal-advancement", choices=ROUTES, help="已实现路线的调试进度")
+    goals.add_argument("--goal-mob", choices=MOB_DROPS, help="接战并核对一只指定种类的怪物")
+    goals.add_argument("--from-empty", action="store_true", help="从空背包自主开采第一块粗铁并记录测试日志")
     sub.add_parser("demo", help="在离线模拟世界完成铁镐")
-    mining = sub.add_parser("mine-iron", help="在测试服从空背包自行采集第一块粗铁")
+    mining = sub.add_parser("mine-iron", help="兼容旧脚本的空背包挖铁入口")
     mining.add_argument("--duration", type=int, default=1200, help="测试时限，单位为秒")
     mining.add_argument("--mode", choices=["rules", "hybrid"], default="hybrid", help="规划模式，默认启用模型")
-    mining.set_defaults(practice=True, goal_item="raw_iron", goal_advancement=None,
+    mining.set_defaults(from_empty=True, practice=True, goal_item="raw_iron", goal_advancement=None, goal_mob=None,
                         start_at=None, boundary=(), conditional=())
-    diamond = sub.add_parser("mine-diamond", help="持续测试，确认钻石入包后结束")
-    diamond.add_argument("--mode", choices=["rules", "hybrid"], default="hybrid", help="规划模式，默认启用模型")
-    diamond.add_argument("--from-empty", action="store_true", help="首轮确认背包和装备为空后才开始")
-    diamond.set_defaults(practice=True, goal_item="diamond", goal_advancement=None, duration=math.inf,
-                         start_at=None, boundary=(), conditional=())
-    boots = sub.add_parser("mine-diamond-boots", help="持续测试，确认钻石靴入包后结束")
-    boots.add_argument("--mode", choices=["rules", "hybrid"], default="hybrid", help="规划模式，默认启用模型")
-    boots.set_defaults(practice=True, goal_item="diamond_boots", goal_advancement=None, duration=math.inf,
-                       start_at=None, boundary=(), conditional=())
     check = sub.add_parser("check-connection", help="确认 Bot 能进世界，只读取状态")
     check.add_argument("--timeout", type=int, default=120, help="等待 Bot 就绪的秒数")
     sub.add_parser("report", help="读取场次报告")
     export = sub.add_parser("export", help="导出 JSONL 日志")
     export.add_argument("output", type=Path, help="输出文件路径")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.command == "run":
+        if args.from_empty:
+            args.goal_item = "raw_iron"
+            args.practice = True
+        if args.duration is None:
+            args.duration = 1200 if args.from_empty else 8 * 3600
+    return args
 
 
 @asynccontextmanager
@@ -87,7 +84,7 @@ async def game_connection(args, settings):
     else:
         if not 1 <= args.lan_port <= 65535:
             raise ValueError("局域网端口须在 1 至 65535 之间")
-        async with lan_bridge(args) as credentials:
+        async with lan_bridge(args, lan_bot_name(args, settings)) as credentials:
             async with GameClient(*credentials, trust_env=False) as api:
                 yield api
 
@@ -123,11 +120,12 @@ async def check_connection(args):
 
 
 async def run_live(args, journal):
-    from_empty = args.command == "mine-iron"
-    require_empty = args.command == "mine-diamond" and args.from_empty
+    goal_mob = args.goal_mob
+    from_empty = args.from_empty
     lan = args.lan_port is not None
     practice = args.practice or lan
-    settings = load_settings(args.env_file, hybrid=args.mode == "hybrid", lan=lan)
+    hybrid = args.mode == "hybrid" and goal_mob is None
+    settings = load_settings(args.env_file, hybrid=hybrid, lan=lan)
     if args.duration <= 0:
         raise ValueError("场次时长须大于零")
     bounds = dict(args.boundary)
@@ -141,7 +139,7 @@ async def run_live(args, journal):
     if any(name not in SCORE_TABLE or not SCORE_TABLE[name]["条件"] for name in args.conditional):
         raise ValueError("条件进度须来自草案 v2 的条件计分表")
     advisor = None
-    if args.mode == "hybrid":
+    if hybrid:
         token = settings["LLM_API_KEY"]
         if not token:
             raise ValueError("混合模式需要 LLM_API_KEY")
@@ -149,7 +147,8 @@ async def run_live(args, journal):
                           token, settings["LLM_MODEL"] or "qwen3.6-35b-a3b", journal)
     try:
         if lan:
-            target, username = f"lan://{args.lan_host}:{args.lan_port}", args.lan_bot_name
+            target = f"lan://{args.lan_host}:{args.lan_port}"
+            username = lan_bot_name(args, settings)
         else:
             target, username, _ = game_credentials(settings)
         profile = {
@@ -158,21 +157,17 @@ async def run_live(args, journal):
             "边界": sorted((k, b.x, b.z, b.radius) for k, b in bounds.items()),
             "条件": sorted(args.conditional), "练习": practice,
         }
+        if goal_mob:
+            profile["击杀目标"] = goal_mob
         if lan:
             profile["认证"] = args.lan_auth
         if from_empty:
             profile["空背包挖铁"] = True
-        if require_empty:
-            profile["空背包挖钻石"] = True
-        if math.isinf(args.duration):
-            profile["无时限"] = True
         start, finish = await journal.open_run(start, args.duration, profile)
         async with game_connection(args, settings) as api:
-            result = await Runtime(api, Observer(api), Probe(api, bounds, cube_batch=16 if lan else 4), journal, advisor=advisor,
-                                   goal=args.goal_item, advancement=args.goal_advancement,
-                                   conditional=args.conditional, from_empty=from_empty, require_empty=require_empty,
-                                   buried_routes=lan,
-                                   continuous_approach=args.command in DIAMOND_TESTS,
+            result = await Runtime(api, Observer(api), Probe(api, bounds, cube_batch=4), journal, advisor=advisor,
+                                   goal=args.goal_item, advancement=args.goal_advancement, goal_mob=goal_mob,
+                                   conditional=args.conditional, from_empty=from_empty,
                                    logger=None if journal.live_log is not None else print).run(start, finish)
             print(f"{result}（场次 {journal.run_id}）" if journal.live_log is not None else result)
             return result
@@ -192,8 +187,7 @@ async def run_recorded_test(args):
         journal = Journal(args.state_dir / "runtime.sqlite3", run_id, live_log=LiveTestLog(stream, run_id))
         try:
             await journal.initialize()
-            duration = args.duration if math.isfinite(args.duration) else None
-            await journal.event("测试开始", 模式=args.mode, 目标=args.goal_item, 时限秒数=duration,
+            await journal.event("测试开始", 模式=args.mode, 目标=args.goal_item, 时限秒数=args.duration,
                                 连接="局域网" if args.lan_port is not None else "官方 API")
             return await run_live(args, journal)
         except asyncio.CancelledError:
@@ -210,23 +204,25 @@ async def main(args):
             await check_connection(args)
         return 0
 
-    if args.command in RECORDED_TESTS:
-        with lease(args.state_dir / "session.lock"):
-            result = await run_recorded_test(args)
-        return 0 if result == "目标完成" else 1
-
-    journal = Journal(args.state_dir / "runtime.sqlite3", args.run_id or "competition")
-    await journal.initialize()
-    if args.command == "run":
-        with lease(args.state_dir / "session.lock"):
-            await run_live(args, journal)
-    elif args.command == "demo":
+    if args.command == "demo":
         from .demo import run_demo
         outcome = await run_demo()
         print(json.dumps(outcome, ensure_ascii=False, indent=2))
-        if outcome["结果"] != "目标完成":
-            return 1
-    elif args.command == "report":
+        return 0 if outcome["结果"] == "目标完成" else 1
+
+    if args.command in {"run", "mine-iron"}:
+        with lease(args.state_dir / "session.lock"):
+            if args.from_empty:
+                result = await run_recorded_test(args)
+                return 0 if result == "目标完成" else 1
+            journal = Journal(args.state_dir / "runtime.sqlite3", args.run_id or "competition", live_log=print_live_event)
+            await journal.initialize()
+            await run_live(args, journal)
+        return 0
+
+    journal = Journal(args.state_dir / "runtime.sqlite3", args.run_id or "competition")
+    await journal.initialize()
+    if args.command == "report":
         print(json.dumps(await journal.report(), ensure_ascii=False, indent=2))
     else:
         with args.output.open("x", encoding="utf-8") as file:

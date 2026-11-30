@@ -20,7 +20,7 @@ class Advisor:
         self.active = None
         self.retry_at = 0
 
-    async def infer(self, status, candidates, started):
+    async def infer(self, status, candidates, started, *, remaining, scores, bag, prompt, details):
         expires_at = time.time() + MODEL_UNKNOWN_GRACE
         if not await self.journal.reserve_model(self.slot, expires_at):
             return None
@@ -28,14 +28,23 @@ class Advisor:
             await self.journal.release_model(self.slot, expires_at)
             return None
         labels = tuple("ABCDE"[:len(candidates)])
-        inputs = "\n".join(f"{label} {candidate.objective}，下一步：{candidate.action.summary}"
-                           for label, candidate in zip(labels, candidates))
+        prompt = prompt or "选择一个有利于安全比赛得分的候选。"
+        context = f"血量={status.get('health')}，饱食度={status.get('food')}"
+        if bag is not None:
+            inventory = "、".join(f"{item}×{count}" for item, count in sorted(bag.items()) if count)
+            context += f"，剩余 {int(remaining)} 秒\n背包：{inventory or '空'}"
+        inputs = []
+        for index, (label, candidate) in enumerate(zip(labels, candidates)):
+            option = f"{label} {candidate.objective}"
+            if scores is not None and candidate.objective in scores:
+                option += f"，{scores[candidate.objective]} 分，规则优先级 {candidate.rank:.3g}"
+            note = f"，{details[index]}" if details and details[index] else ""
+            inputs.append(f"{option}{note}，下一步：{candidate.action.summary}")
         payload = {"model": self.model, "stream": False, "max_tokens": 9, "temperature": 0,
                    "chat_template_kwargs": {"enable_thinking": False},
                    "messages": [
-                       {"role": "system", "content": "选择一个有利于安全比赛得分的候选。只输出候选的单个字母。"},
-                       {"role": "user", "content": (
-                           f"血量={status.get('health')}，饱食度={status.get('food')}\n{inputs}")},
+                       {"role": "system", "content": prompt + "只输出候选的单个字母。"},
+                       {"role": "user", "content": "\n".join([context, *inputs])},
                    ]}
         try:
             await self.journal.event("模型请求", 候选数=len(candidates))
@@ -70,14 +79,17 @@ class Advisor:
                                  三秒内=index is not None and elapsed <= MODEL_WAIT_LIMIT)
         return index if elapsed <= self.limit else None
 
-    async def choose(self, status, candidates, *, remaining, abort=None):
+    async def choose(self, status, candidates, *, remaining, abort=None, scores=None, bag=None,
+                     prompt=None, details=()):
         if (len(candidates) < 2 or remaining <= 0 or time.monotonic() < self.retry_at
                 or (self.active is not None and not self.active.done())):
             return None
         if self.active is not None:
             self.active.result()
         started = time.monotonic()
-        self.active = asyncio.create_task(self.infer(status, candidates, started))
+        self.active = asyncio.create_task(
+            self.infer(status, candidates, started, remaining=remaining, scores=scores, bag=bag,
+                       prompt=prompt, details=details))
         safety = asyncio.create_task(abort()) if abort else None
         watching = {self.active, safety} if safety is not None else {self.active}
         # 只停止等待。HTTP 请求自然结束前仍独占同一槽位。

@@ -3,9 +3,13 @@ import json
 import os
 import sqlite3
 import time
+from collections import Counter
 from contextlib import contextmanager
-from datetime import datetime
 from pathlib import Path
+
+from .console import print_live_event
+from .mine_exit import MINE_FLOOR_REPLACEMENT
+from .world import cell
 
 
 def encode(value):
@@ -20,23 +24,7 @@ class LiveTestLog:
     def __call__(self, at, kind, data):
         self.stream.write(encode({"时间": at, "场次": self.run_id, "类型": kind, "数据": data}) + "\n")
         self.stream.flush()
-        if kind == "动作准备":
-            return
-        if kind == "动作执行":
-            action = data["动作"]
-            detail = f"#{data['编号']} {action['summary']} ({action['name']}) {encode(action['args'])}"
-        elif kind == "动作结果":
-            detail = f"#{data['编号']} {data['状态']}"
-            if data.get("原因"):
-                detail += f" · {data['原因']}"
-            if data.get("耗时") is not None:
-                detail += f" · {data['耗时']:.2f} 秒"
-        elif kind == "选定任务":
-            detail = f"[{data['来源']}] {data['说明']}"
-        else:
-            detail = encode(data) if data else ""
-        clock = datetime.fromtimestamp(at).strftime("%H:%M:%S")
-        print(f"[{clock}] [{kind}] {detail}".rstrip(), flush=True)
+        print_live_event(at, kind, data)
 
 
 @contextmanager
@@ -126,10 +114,6 @@ class Journal:
             (self.run_id, time.time(), kind, encode(data))))
         self.trace(kind, **data)
 
-    async def has_event(self, kind):
-        return await self._run(lambda db: db.execute(
-            "SELECT 1 FROM events WHERE run=? AND kind=? LIMIT 1", (self.run_id, kind)).fetchone() is not None)
-
     def trace(self, kind, **data):
         if self.live_log is not None:
             self.live_log(time.time(), kind, data)
@@ -153,29 +137,90 @@ class Journal:
             return [(row["id"], json.loads(row["action"])) for row in rows]
         return await self._run(work)
 
-    async def confirmed_station_actions(self):
+    async def confirmed_station_actions(self, names):
+        station_names = json.dumps(sorted(names))
+
         def work(db):
             rows = db.execute("""
                 SELECT action FROM actions WHERE run=? AND json_extract(result, '$.状态')='已确认'
                 AND (
                     json_extract(action, '$.action.name') IN ('craft', 'window/act')
                     OR (json_extract(action, '$.action.name')='place'
-                        AND json_extract(action, '$.action.item') IN ('crafting_table', 'furnace'))
+                        AND json_extract(action, '$.action.item') IN (SELECT value FROM json_each(?)))
                     OR (json_extract(action, '$.action.name')='dig'
-                        AND json_extract(action, '$.action.block') IN ('crafting_table', 'furnace'))
+                        AND json_extract(action, '$.action.block') IN (SELECT value FROM json_each(?)))
                 ) ORDER BY id
-            """, (self.run_id,))
+            """, (self.run_id, station_names, station_names))
             return [json.loads(row['action']) for row in rows]
         return await self._run(work)
 
     async def recent_confirmed_walks(self):
         def work(db):
             rows = db.execute("""
-                SELECT action FROM actions WHERE run=? AND json_extract(result, '$.状态')='已确认'
-                AND json_extract(action, '$.action.name')='move_to'
-                AND json_extract(action, '$.action.emergency')=0 ORDER BY id DESC LIMIT 24
+                WITH latest_stops AS (
+                    SELECT id, action, row_number() OVER (
+                        PARTITION BY json_extract(action, '$.before.server'),
+                                     json_extract(action, '$.before.dimension'),
+                                     json_extract(action, '$.before.death'),
+                                     json_extract(action, '$.action.evidence')
+                        ORDER BY id DESC
+                    ) AS occurrence
+                    FROM actions WHERE run=? AND json_extract(result, '$.状态')='已确认'
+                    AND json_extract(action, '$.action.name')='move_to'
+                    AND json_extract(action, '$.action.emergency')=0
+                )
+                SELECT action FROM latest_stops WHERE occurrence=1 ORDER BY id DESC LIMIT 24
             """, (self.run_id,))
             return [json.loads(row["action"]) for row in rows][::-1]
+        return await self._run(work)
+
+    async def workbench_trail_records(self):
+        def work(db):
+            rows = db.execute("""
+                SELECT action, json_extract(result, '$.workbench_trail') AS trail
+                FROM actions WHERE run=? AND json_type(result, '$.workbench_trail')='object' ORDER BY id
+            """, (self.run_id,))
+            return [(json.loads(row["action"])["before"], json.loads(row["trail"])) for row in rows]
+        return await self._run(work)
+
+    async def confirmed_mining_actions(self, legacy_passage_summary):
+        def work(db):
+            rows = db.execute("""
+                SELECT action,result FROM actions WHERE run=? AND json_extract(result, '$.状态')='已确认'
+                AND (
+                    json_extract(action, '$.action.purpose')='passage_entry'
+                    OR (json_extract(action, '$.action.name')='move_to'
+                        AND COALESCE(json_extract(action, '$.action.purpose'), '')=''
+                        AND json_extract(action, '$.action.summary')=?)
+                    OR json_extract(action, '$.action.name')='dig'
+                    OR (json_extract(action, '$.action.name')='place'
+                        AND json_extract(action, '$.action.purpose')=?)
+                    OR (json_extract(action, '$.action.name') IN ('move_to', 'control')
+                        AND json_extract(action, '$.action.verify')='move')
+                    OR (json_extract(action, '$.action.name')='move_to'
+                        AND json_extract(action, '$.action.verify')='gain'
+                        AND json_type(action, '$.action.route')='object')
+                ) ORDER BY id
+            """, (self.run_id, legacy_passage_summary, MINE_FLOOR_REPLACEMENT))
+            records = []
+            for row in rows:
+                entry = json.loads(row["action"])
+                outcome = json.loads(row["result"])
+                if vein := outcome.get("矿脉"):
+                    entry["vein"] = vein
+                if outcome.get("mine_walk"):
+                    entry["mine_walk"] = True
+                records.append(entry)
+            return records
+        return await self._run(work)
+
+    async def pending_mine_return(self):
+        def work(db):
+            row = db.execute("""
+                SELECT kind, data FROM events WHERE run=? AND kind IN ('矿洞返程开始', '返回矿洞入口')
+                ORDER BY id DESC LIMIT 1
+            """, (self.run_id,)).fetchone()
+            return json.loads(row["data"]) if row and row["kind"] == "矿洞返程开始" else None
         return await self._run(work)
 
     async def reserve_model(self, slot, expires_at):
@@ -190,9 +235,24 @@ class Journal:
             "DELETE FROM model_requests WHERE slot=? AND expires_at=?", (slot, expires_at)))
 
     async def score(self, rows):
-        await self._run(lambda db: db.executemany(
-            "INSERT OR IGNORE INTO scores VALUES (?,?,?,?)",
-            [(self.run_id, name, stamp, points) for name, stamp, points in rows]))
+        observed_at = time.time()
+
+        def work(db):
+            added = []
+            for name, stamp, points in rows:
+                recorded = db.execute("INSERT OR IGNORE INTO scores VALUES (?,?,?,?)",
+                                      (self.run_id, name, stamp, points))
+                if recorded.rowcount:
+                    data = {"进度": name, "点数": points}
+                    db.execute("INSERT INTO events(run,at,kind,data) VALUES (?,?,?,?)",
+                               (self.run_id, observed_at, "成就完成", encode(data)))
+                    added.append(data)
+            return added
+
+        added = await self._run(work)
+        for data in added:
+            self.trace("成就完成", **data)
+        return added
 
     async def report(self):
         def work(db):
@@ -203,9 +263,28 @@ class Journal:
                                      (self.run_id,)))
             elapsed = max(0, min(time.time(), run["finish"]) - run["start"]) if run else 0
             total = sum(score["points"] for score in scores)
+            visits = Counter()
+            actions = Counter()
+            travel = 0.0
+            for row in db.execute("""
+                SELECT action,result FROM actions WHERE run=? AND json_extract(result, '$.状态')='已确认'
+            """, (self.run_id,)):
+                entry = json.loads(row["action"])
+                action = entry["action"]
+                name = action["name"]
+                actions[name] += 1
+                if name == "move_to":
+                    travel += json.loads(row["result"]).get("耗时") or 0
+                    origin = entry.get("before", {}).get("pos")
+                    if origin and action.get("evidence"):
+                        key = tuple(sorted((cell(origin), tuple(action["evidence"]))))
+                        visits[key] += 1
+            navigation = {"到站次数": actions["move_to"], "移动耗时秒": round(travel, 2),
+                          "挖掘次数": actions["dig"], "放置次数": actions["place"],
+                          "重复移动段": sum(n - 1 for n in visits.values())}
             return {"场次": self.run_id, "运行秒数": round(elapsed, 1), "草案原始分": total,
                     "每小时原始分": round(total * 3600 / elapsed, 2) if elapsed > 0 else 0,
-                    "进度": scores, "事件统计": events}
+                    "进度": scores, "事件统计": events, "移动与施工": navigation}
         return await self._run(work)
 
     async def export(self):

@@ -1,0 +1,133 @@
+import asyncio
+from collections import deque
+
+from .navigation import Terrain, adjacent_stands, dry_air, protected_walk_cells
+from .probe import FLOORS, opening_cells, wet_block
+from .world import cell
+
+OVERWORLD_BUILD_LIMIT = 320
+MINE_ENTRY_STEPS = {"mine_descent", "mine_approach", "passage_entry"}
+MINE_RETURN_STEPS = {"mine_exit", "mine_retreat"}
+MINE_FLOOR_REPLACEMENT = "mine_floor_replacement"
+
+
+class MineExit:
+    """Remember the dry steps of a mining trip and its entrance when known."""
+
+    def __init__(self):
+        self.entrance = None
+        self.links = {}
+        self.protected = set()
+        self.openings = set()
+        self.floor_repair = None
+
+    @staticmethod
+    def supported_stand(floor):
+        x, y, z = floor
+        return x, y + 1, z
+
+    def is_floor(self, point):
+        return (point in self.protected and point not in self.openings
+                and self.supported_stand(point) in self.links)
+
+    def repair_stands(self, point):
+        stand = self.supported_stand(point)
+        if not self.is_floor(point) or self.entrance in (None, stand):
+            return ()
+        connected = self.distances(self.entrance, edge_blocked=lambda a, b: stand in (a, b))
+        return self.links[stand] & connected.keys()
+
+    async def floor_walkable(self, terrain, point, stand, *, material=None):
+        supported = self.supported_stand(point)
+        edits = {point: material} if material else None
+        return (await terrain.dry_step(stand, supported, edits)
+                and await terrain.dry_step(supported, stand, edits))
+
+    async def entrance_for(self, probe, snap, action):
+        if (snap.scope[2] != "overworld" or action.emergency or action.name != "move_to"
+                or action.purpose not in MINE_ENTRY_STEPS
+                or not snap.status.get("on_ground") or snap.status.get("in_water")
+                or snap.status.get("submerged")):
+            return None
+        origin = cell(snap.pos)
+        steps = self.walk_steps(origin, action)
+        if not steps or (self.entrance and (origin == self.entrance or origin[1] < self.entrance[1])):
+            return None
+        terrain = Terrain(probe, snap, renewed=True)
+        for previous, landing in zip((origin, *steps), steps):
+            x, y, z = landing
+            if y > previous[1]:
+                continue
+            if action.purpose != "mine_descent":
+                roofs = await terrain.read(((x, y + 2, z), (x, y + 3, z)), {})
+                if not any(roof.get("name") in FLOORS and not wet_block(roof) for roof in roofs):
+                    continue
+            if (await terrain.dry_step(previous, landing) and await terrain.dry_step(landing, previous)
+                    and await self.open_to_sky(probe, snap, previous)):
+                return previous
+        return None
+
+    @staticmethod
+    async def open_to_sky(probe, snap, stand):
+        x, y, z = stand
+        # Check the whole column because a tall cave can have several blocks of clear headroom.
+        for bottom in range(y + 2, OVERWORLD_BUILD_LIMIT, 32):
+            blocks = await asyncio.gather(*(probe.block(snap, (x, level, z))
+                                            for level in range(bottom, min(bottom + 32, OVERWORLD_BUILD_LIMIT))))
+            if any(not dry_air(block) and not (not wet_block(block)
+                   and (block.get("name") or "").endswith("_leaves")) for block in blocks):
+                return False
+        return True
+
+    @staticmethod
+    def walk_steps(origin, action):
+        if (action.name != "move_to" or action.emergency or action.verify not in {"move", "gain"}
+                or (action.verify == "gain" and not action.route)):
+            return ()
+        landing = tuple(action.evidence)
+        route = action.route or {}
+        steps = tuple(map(tuple, route.get("waypoints", ()))) or (landing,)
+        if (steps[-1] == landing
+                and all(adjacent_stands(a, b) for a, b in zip((origin, *steps), steps))):
+            return steps
+        return ()
+
+    def tracked_steps(self, origin, action):
+        if (self.entrance is not None or origin in self.links
+                or action.purpose in MINE_ENTRY_STEPS or action.purpose in MINE_RETURN_STEPS):
+            return self.walk_steps(origin, action)
+        return ()
+
+    def record(self, action, origin, entrance=None):
+        steps = self.walk_steps(origin, action) if entrance is not None else self.tracked_steps(origin, action)
+        if not steps:
+            return
+        if entrance:
+            self.entrance = tuple(entrance)
+            self.links.clear()
+            self.protected.clear()
+            self.openings.clear()
+            steps = steps[(origin, *steps).index(self.entrance):]
+            origin = self.entrance
+        for previous, step in zip((origin, *steps), steps):
+            self.links.setdefault(previous, set()).add(step)
+            self.links.setdefault(step, set()).add(previous)
+            if self.entrance is not None:
+                self.protected.update(protected_walk_cells(previous, step))
+                self.openings.update((*opening_cells(previous, step), *opening_cells(step, previous)))
+
+    def distances(self, target, *, origin=None, edge_blocked=None, max_steps=None):
+        """Count known steps back to a target."""
+        distances = {target: 0}
+        pending = deque(distances)
+        while pending:
+            toward = pending.popleft()
+            distance = distances[toward] + 1
+            if max_steps is not None and distance > max_steps:
+                continue
+            for stand in self.links.get(toward, ()):
+                if (stand != origin and stand not in distances
+                        and (edge_blocked is None or not edge_blocked(stand, toward))):
+                    distances[stand] = distance
+                    pending.append(stand)
+        return distances

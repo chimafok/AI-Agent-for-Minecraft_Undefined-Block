@@ -1,13 +1,13 @@
 import math
 from collections.abc import Mapping
 
-from .world import position, stand_position
+from .world import ARCHERS, position, stand_position
 
 NEUTRAL = {"enderman", "piglin", "zombified_piglin"}
 URGENT_DISTANCE = {"creeper": 6.0, "warden": 12.0, "wither": 12.0}
 NIGHT_APPROACH_RANGE = {"creeper": (9.0, 2), "spider": (6.5, 2), "skeleton": (8.0, 6)}
-ARCHERS = {"skeleton", "stray", "bogged", "pillager", "parched"}
 ARCHER_RANGE = 14
+INCOMING_ARROW = "检测到来箭"
 RANGED_DANGER = "正在遭受远程射击"
 ARCHER_EXPOSURE = "进入射手视线"
 RANGED_REASONS = {RANGED_DANGER, ARCHER_EXPOSURE}
@@ -29,7 +29,7 @@ def threat_reach(snap, name, coord=None):
     return reach
 
 
-def nearby_threats(snap, *, screened=()):
+def nearby_threats(snap, *, screened=(), pursuing=()):
     status = snap.status
     nearest = status.get("nearest_hostile")
     nearest_id = nearest.get("id") if isinstance(nearest, Mapping) else None
@@ -52,7 +52,8 @@ def nearby_threats(snap, *, screened=()):
             continue
         reach = threat_reach(snap, name, coord)
         pressure = 1.0 + (reach - dist) / 2.0
-        if pressure >= GROUP_MINIMUM:
+        if (pressure >= GROUP_MINIMUM or
+                (ident in pursuing and dist < 10 and coord and home and abs(coord[1] - home[1]) <= 3)):
             ranked.append((pressure, -dist, ident, mob))
     return sorted(ranked, key=lambda row: row[:3], reverse=True)
 
@@ -78,13 +79,13 @@ def nearby_archers(snap):
     return tuple(sorted(archers, key=lambda archer: (archer[0] != attacker, math.dist(snap.pos, archer[1]))))
 
 
-def crowded_mining_area(snap, point):
+def crowded_mining_area(snap, point, *, ignore=None, screened=()):
     seen = set()
     for mob in getattr(snap, "hostiles", ()):
         name = mob.get("name")
         coord = position(mob.get("pos"))
         ident = mob.get("id")
-        if name in NEUTRAL or name == "ender_dragon" or not coord or ident is None:
+        if name in NEUTRAL or name == "ender_dragon" or not coord or ident is None or ident == ignore or ident in screened:
             continue
         distance = math.dist(point, coord)
         if name in URGENT_DISTANCE and distance <= URGENT_DISTANCE[name]:
@@ -96,15 +97,20 @@ def crowded_mining_area(snap, point):
     return False
 
 
-def unsafe_destination(snap, point):
+def unsafe_destination(snap, point, *, ignore=None, probe=None):
     target = stand_position(point)
-    return crowded_mining_area(snap, target) or approaching_hostile(snap, target)
+    screened = probe.isolated_mobs(snap, point) if probe is not None else ()
+    return (crowded_mining_area(snap, target, ignore=ignore, screened=screened)
+            or approaching_hostile(snap, target, ignore=ignore, screened=screened))
 
 
-def approaching_hostile(snap, target, *, ignore_archers=False):
+def approaching_hostile(snap, target, *, ignore_archers=False, ignore=None, screened=()):
     if not snap.pos:
         return True
     for mob in snap.hostiles:
+        ident = mob.get("id")
+        if ident in screened or (ignore is not None and ident == ignore):
+            continue
         name = mob.get("name")
         coord = position(mob.get("pos"))
         if name in NEUTRAL or name == "ender_dragon" or not coord or (ignore_archers and name in ARCHERS):
@@ -115,20 +121,31 @@ def approaching_hostile(snap, target, *, ignore_archers=False):
     return False
 
 
-def danger(snap, probe):
+def low_oxygen(status, threshold=8):
+    oxygen = status.get("oxygen")
+    return (bool(status.get("in_water") or status.get("submerged"))
+            and isinstance(oxygen, (int, float)) and oxygen <= threshold)
+
+
+def danger(snap, probe, *, ignore=None, protected_burn=False):
     status = snap.status
-    if status.get("in_lava") or status.get("on_fire"):
+    if status.get("in_lava") or (status.get("on_fire") and not protected_burn):
         return "岩浆或着火"
-    if status.get("submerged") and status.get("oxygen", 20) <= 8:
+    if low_oxygen(status):
         return "缺氧"
     if snap.pos and not probe.inside(snap, snap.pos, 1):
         return "接近活动边界"
-    lanes = probe.archer_lanes(snap)
+    if snap.arrows and probe.incoming_arrow(snap):
+        return INCOMING_ARROW
+    lanes = [lane for lane in probe.archer_lanes(snap) if lane[0] != ignore]
     screened = {ident for ident, _, exposed in lanes if exposed is False}
+    if ignore is not None:
+        screened.add(ignore)
     if snap.arrow_hit and snap.arrow_hit[0] not in screened:
         return RANGED_DANGER
     if snap.scope[2] == "overworld" and any(exposed is True for _, _, exposed in lanes):
         return ARCHER_EXPOSURE
+    screened.update(probe.isolated_mobs(snap))
     if urgent_hostile(snap, screened=screened):
         return "附近有敌对生物"
     return None

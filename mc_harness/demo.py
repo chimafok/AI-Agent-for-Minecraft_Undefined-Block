@@ -8,11 +8,13 @@ from pathlib import Path
 import httpx
 
 from .api import GameClient
+from .inventory import pick_choices, stock
 from .journal import Journal
+from .minerals import MINE_ORES
 from .model import Advisor
 from .probe import Boundary, Probe
 from .runtime import Runtime
-from .strategy import RECIPES, stock
+from .strategy import RECIPES, STAIR_ROCK, MiningPassage
 from .world import Observer
 
 
@@ -34,11 +36,18 @@ class DemoWorld:
             (-1, 64, 0): "oak_log", (-1, 65, 0): "oak_log",
             (0, 64, -2): "oak_log", (0, 65, -2): "oak_log",
             (0, 66, -2): "oak_log", (-1, 66, 0): "oak_log",
-            **{(x, y, z): "stone" for x, z in ((0, 2), (-2, 0), (2, 0), (0, -3))
+            **{(x, y, z): "stone"
+               for x, z in ((0, 2), (-2, 0), (2, 0), (0, -3), (2, 1), (2, 2), (3, 2))
                for y in (64, 65, 66)},
-            (-1, 64, 1): "iron_ore", (-1, 65, 1): "iron_ore",
-            (1, 64, -1): "iron_ore", (1, 65, -1): "iron_ore",
+            **{(1, y, z): "iron_ore" for y in (64, 65) for z in (3, 4)},
         }
+        self.add_mining_face((1, 64, 2), (1, 64, 3))
+        self.add_mining_face((1, 64, 3), (1, 64, 4))
+
+    def add_mining_face(self, stand, ore):
+        _, floor, walls, roofs, cap = MiningPassage.for_ore(stand, ore).layout()
+        for point in (floor, *walls, *roofs, *cap):
+            self.blocks.setdefault(point, "andesite")
 
     def block(self, pos):
         return self.blocks.get(tuple(pos), "grass_block" if pos[1] == 63 else "air")
@@ -112,6 +121,9 @@ class DemoWorld:
             block = self.blocks.pop(point, None)
             if block is None:
                 return self.error("nothing_to_dig")
+            _, tier = MINE_ORES.get(block, ("", int(block in STAIR_ROCK)))
+            if tier:
+                self.held = next((pick for pick in reversed(pick_choices(tier)) if self.bag[pick]), None)
             output = {"stone": "cobblestone", "iron_ore": "raw_iron"}.get(block, block)
             self.bag[output] += 1
             if output == "cobblestone":
@@ -133,6 +145,8 @@ class DemoWorld:
                 self.complete("upgrade_tools")
             if item == "iron_pickaxe":
                 self.complete("iron_tools")
+            if item in {"diamond_boots", "diamond_chestplate"}:
+                self.complete("shiny_gear")
             if self.lose_craft_reply and item == "crafting_table":
                 self.lose_craft_reply = False
                 raise httpx.ReadTimeout("模拟回执丢失", request=request)
@@ -170,7 +184,8 @@ async def run_demo(*, lost_reply=False, goal="iron_pickaxe", from_empty=False, w
         world.lose_craft_reply = lost_reply
         journal = Journal(Path(directory) / "demo.sqlite3", "demo")
         await journal.initialize()
-        start, finish = await journal.open_run(time.time(), 22, {"离线": True})
+        # The iron route includes gathering for the shield and returning to the mine entrance.
+        start, finish = await journal.open_run(time.time(), 90 if goal == "iron_pickaxe" else 40, {"离线": True})
         transport = httpx.MockTransport(world)
         advisor = None
         if model_transport is not None:

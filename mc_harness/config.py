@@ -73,7 +73,7 @@ def decrypt_dpapi(value):
 def load_settings(path, *, hybrid, lan=False):
     settings = read_env_file(path) if path is not None else {}
     result = {}
-    keys = (() if lan else GAME_KEYS) + (MODEL_KEYS if hybrid else ())
+    keys = (("MC_AGENT_USERNAME",) if lan else GAME_KEYS) + (MODEL_KEYS if hybrid else ())
     for key in keys:
         value = os.environ.get(key)
         if value is None:
