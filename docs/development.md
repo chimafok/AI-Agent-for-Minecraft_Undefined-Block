@@ -48,7 +48,8 @@
 
 ### 矿道返程与工作台回收
 
-- **保留退路。** 矿道选路和动作执行共用返程保护。若候选路线必须挖掉上一阶底板，Bot 会排除该路线。已挖通的空间可继续通行，符合支撑与保护条件的采空格可以回填。
+- **保留退路。** 矿道记录通行空间和支撑底板。旁边的开口通往已确认的干燥退路时，侧面采矿保留该开口。普通开路继续保护返程底板。
+- **更换矿石底板。** Bot 先到靠入口一侧的安全站位，确认有材料、挖空后可以原位放置、放置后能双向通行。每次只挖一格，然后回填并核对，再继续采矿或返程。同场次中断后，恢复日志里的未完成回填。
 - **短退再找路。** 找不到安全施工路线时，Bot 从最近的干燥落脚记录中选退回目标，沿已确认的矿道逐步复查。目标在 4 格以内、高差至多 1 格。因矿路受阻启动短退时，找矿路线会在 90 秒内避开卡点。没有新式路段记录的场次仍可复查旧落脚点。
 - **返回地表。** 矿道移动在入口确认前就开始记录。主世界确认从露天站位进入矿道时，记下该站位作为入口。完成目标或因采矿受阻而准备停止时，Bot 会将已记录的入口设为返程目标，沿走过的路回去。某段受阻时，可改走仍连通的路。到达并站稳后才确认返程完成。
 - **返回工作台。** Bot 放下工作台后，会沿途记录可双向通行的站位。需要回收工作台时，沿这条路逐步返回。工作台退路的支撑和通行空间同样受到施工保护。
@@ -155,6 +156,7 @@ $returnTests = @(
     '-k', 'diamond_route_preserves_previous_step_and_retreats_if_blocked',
     '-k', 'short_mine_retreat_uses_recorded_steps_without_an_entrance_and_resumes_after_reconnect',
     '-k', 'mine_return_can_take_another_confirmed_branch_when_the_shortest_step_is_blocked',
+    '-k', 'finishes_the_vein_across_a_dry_return_opening_and_replaces_each_floor',
     '-k', 'goal_in_mine_finishes_at_the_recorded_entrance_after_restart',
     '-k', 'workbench_return_replays_long_stair_trail_and_crafts_after_reconnect'
 )

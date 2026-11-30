@@ -505,7 +505,8 @@ class Runtime:
                             await self.journal.event("发现钻石矿", 数量=len(new), 最近坐标=new[0][1])
                     directed_goal_done = (not self.strategy.has_vein_work(current)
                                           and (quantity or self.advancement in self.completed))
-                    if not preparing_shield and (all_goals_done or directed_goal_done):
+                    if (not preparing_shield and not self.strategy.mine_exit.floor_repair
+                            and (all_goals_done or directed_goal_done)):
                         pickup = await self.strategy.recover_stations(current, inventory, bag)
                         reclaim = pickup or await self.strategy.reclaim_station(current, inventory, finishing=True)
                         if reclaim:
@@ -608,6 +609,8 @@ class Runtime:
             snap = observer.latest
             if mine_return and outcome == "时间到":
                 outcome = "时间到：尚未返回矿洞入口"
+            if self.strategy.mine_exit.floor_repair and outcome == "时间到":
+                outcome = "时间到：矿道底板尚未恢复"
             if self.goal_mob and combat.kill and outcome == "时间到":
                 outcome = "击杀待确认"
             if observer.usable(snap) and not self.goal_mob:

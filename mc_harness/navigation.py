@@ -149,8 +149,8 @@ class Terrain:
             return None
         return await self.read(opening_cells(origin, landing), edits)
 
-    async def dry_step(self, origin, landing):
-        body = await self.step(origin, landing, {})
+    async def dry_step(self, origin, landing, edits=None):
+        body = await self.step(origin, landing, edits or {})
         return body is not None and all(map(dry_air, body))
 
     async def surface_lane(self, start, end, water_y, *, drift=0):

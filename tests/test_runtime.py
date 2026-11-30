@@ -21,6 +21,7 @@ from mc_harness.api import TERRAIN_CONNECTIONS, GameClient, GameError
 from mc_harness.demo import DemoWorld, run_demo
 from mc_harness.execution import LEGACY_PASSAGE_SUMMARY, Executor
 from mc_harness.journal import Journal
+from mc_harness.mine_exit import MINE_FLOOR_REPLACEMENT
 from mc_harness.minerals import follows_vein
 from mc_harness.model import Advisor
 from mc_harness.navigation import Terrain
@@ -1394,6 +1395,72 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         strategy.record_passage_action(move(upper, "进入矿道", purpose="passage_entry"), stand_position(home))
         cut = Action("dig", {"pos": list(lower)}, "开凿矿道", "dig", block="stone", evidence=lower)
         self.assertFalse(await Executor(api, observer, probe, None, strategy).precheck(cut, snap))
+
+    async def test_finishes_the_vein_across_a_dry_return_opening_and_replaces_each_floor(self):
+        entrance, first, second, home = (-79, 111, 56), (-79, 111, 57), (-80, 111, 57), (-80, 110, 58)
+        path = (entrance, first, second, home)
+        side = (-79, 110, 58)
+        floors = {(-79, 110, 57), (-80, 110, 57)}
+        world = DemoWorld()
+        world.blocks = {(x, y, z): "stone" for x in range(-83, -75) for y in range(108, 115)
+                        for z in range(54, 62)}
+        for x, y, z in (*path, side):
+            world.blocks[(x, y, z)] = world.blocks[(x, y + 1, z)] = "air"
+        world.blocks[(-80, 112, 58)] = "air"
+        world.blocks.update(dict.fromkeys({side, *floors}, "iron_ore"))
+        world.pos = list(stand_position(home))
+        world.bag.update(raw_iron=3, stone_pickaxe=1, cobblestone=2)
+        with tempfile.TemporaryDirectory() as folder:
+            journal = Journal(Path(folder) / "runtime.sqlite3", "floor-replacement")
+            await journal.initialize()
+            for origin, landing in zip(path, path[1:]):
+                move_entry = {"action": move(landing, "下矿").serialize(),
+                              "before": {"pos": stand_position(origin), "dimension": "overworld"}}
+                if origin == entrance:
+                    move_entry["mine_exit_entrance"] = entrance
+                ident = await journal.start_action(move_entry)
+                await journal.finish_action(ident, {"状态": "已确认", "mine_walk": True})
+            dig = Action("dig", {"pos": list(home)}, "采铁", "break_block", "raw_iron",
+                         block="iron_ore", evidence=home, purpose="vein_collection")
+            ident = await journal.start_action({"action": dig.serialize(), "before": {
+                "pos": stand_position(second), "count": 2, "dimension": "overworld"}})
+            await journal.finish_action(ident, {"状态": "已确认", "矿脉": {"item": "raw_iron", "points": sorted({side, *floors})}})
+
+            async with GameClient("http://demo/api/v1", "demo", "demo", transport=httpx.MockTransport(world)) as api:
+                runtime = Runtime(api, Observer(api, interval=0.01), Probe(api), journal, goal="raw_iron", logger=None)
+                first_cut = asyncio.Event()
+                perform = runtime.executor.perform
+
+                async def pause_between_cut_and_fill(action, *args, **kwargs):
+                    result = await perform(action, *args, **kwargs)
+                    if result == "success" and action.name == "dig" and action.purpose == MINE_FLOOR_REPLACEMENT:
+                        first_cut.set()
+                        await asyncio.Future()
+                    return result
+
+                start, finish = time.time(), time.time() + 90
+                with patch.object(runtime.executor, "perform", side_effect=pause_between_cut_and_fill):
+                    run = asyncio.create_task(runtime.run(start, finish))
+                    try:
+                        await asyncio.wait_for(first_cut.wait(), 15)
+                        self.assertEqual(world.block(side), "air")
+                        self.assertEqual(sum(world.block(point) == "air" for point in floors), 1)
+                        self.assertEqual(world.bag["cobblestone"], 2)
+                    finally:
+                        run.cancel()
+                        await asyncio.gather(run, return_exceptions=True)
+
+                resumed = Runtime(api, Observer(api, interval=0.01), Probe(api), journal, goal="raw_iron", logger=None)
+                self.assertEqual(await asyncio.wait_for(resumed.run(start, finish), 20), "目标完成")
+                self.assertEqual(cell(world.pos), entrance)
+                self.assertEqual(world.bag["raw_iron"], 6)
+                self.assertTrue(all(world.block(point) == "cobblestone" for point in floors))
+                self.assertEqual(world.block(first), "air")
+                actions = [(name, tuple(args["pos"])) for name, args in world.calls if name in {"dig", "place"}]
+                self.assertEqual(actions[0], ("dig", side))
+                self.assertEqual({point for name, point in actions[1:] if name == "dig"}, floors)
+                self.assertEqual(actions[1:], [(name, point) for point in (actions[1][1], actions[3][1])
+                                               for name in ("dig", "place")])
 
     async def test_diamond_route_preserves_previous_step_and_retreats_if_blocked(self):
         previous, home = (57, -11, -24), (57, -12, -23)

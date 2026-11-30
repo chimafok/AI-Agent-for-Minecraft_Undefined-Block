@@ -16,7 +16,7 @@ from .minerals import (
     MINERAL_COMPANION_ITEMS, MINERAL_DROPS, MINERAL_FACE_REACH, MINERAL_FUEL_RESERVE, MINERAL_SEARCH_LEVEL,
     MINERAL_TARGETS, MINE_ORES, follows_vein, vein_neighbors,
 )
-from .mine_exit import MineExit
+from .mine_exit import MINE_FLOOR_REPLACEMENT, MineExit
 from .navigation import (
     DIG_COST, HORIZONTAL_RANGE, PLACE_COST, STEP_COST, SURFACE_RANGE, SURFACE_SWIM_DRIFT, WALK_COST,
     Edge, Route, SearchState, SurfaceCrossing, Terrain, adjacent_stands, dry_air, find_walk_route, follows_surface,
@@ -329,6 +329,12 @@ class Strategy:
         self.mining_route_blocked = False
 
         bag = count_items(inventory)
+        if self.mine_exit.floor_repair:
+            if action := await self.restore_mine_floor(snap, bag):
+                return [Candidate("恢复矿道底板", action, 1000)]
+            if self.mine_exit.floor_repair:
+                self.blocked_reason = "等待确认矿道底板已恢复"
+                return []
         trail = self.workbench_trail
         recovering_workbench = trail and (self.workbench_retreat or cell(snap.pos) not in trail.stands)
         if not recovering_workbench and self.surface_crossing and (crossing := await self.continue_surface_crossing(snap)):
@@ -2014,10 +2020,15 @@ class Strategy:
         confined = home in self.passage_rooms
         targets = []
         vein = []
+        floors = []
         for block, point in hits:
             drop, tier = MINE_ORES[block]
             if (any(self.probe.deferred(kind, point) for kind in ("dig", "approach", "mining_target"))
                     or (self.enclosed_mining and self.mining_crowded(snap, point))):
+                continue
+            if return_cell_protected(self, point):
+                if self.enclosed_mining and drop == item and self.mine_exit.is_floor(point):
+                    floors.append((block, point, tier))
                 continue
             if purpose == "vein_collection" and drop == item:
                 vein.append((block, point, tier))
@@ -2068,7 +2079,7 @@ class Strategy:
                     if action := await self.revisit_ore_face(snap, point, block, stands):
                         return action, point
         if not targets:
-            return None, None
+            return await self.plan_mine_floor(snap, inventory, bag, floors)
         if not confined:
             avoid = tuple(self.probe.walked)[-4:]
             materials = sum(bag[block] for block in BRIDGE_BLOCKS) if self.enclosed_mining else None
@@ -2099,7 +2110,7 @@ class Strategy:
             if self.mining_supply:
                 return action, self.mining_supply[1]
             return action, tuple(action.route["target"]) if action.route else None
-        return None, None
+        return await self.plan_mine_floor(snap, inventory, bag, floors)
 
     async def gather_wood(self, snap, inventory, bag, item, types, *, pick_up, local_only, remaining):
         home = cell(snap.pos)
@@ -2268,6 +2279,73 @@ class Strategy:
                 goals.append(stand)
         return await self.resource_route(snap, point, goals, "沿已走过的矿道换站继续采矿")
 
+    async def mine_floor_site(self, snap, point, material, *, ore=None, renewed=False):
+        home = cell(snap.pos)
+        if (home not in self.mine_exit.repair_stands(point) or material not in BRIDGE_BLOCKS
+                or not snap.status.get("on_ground") or snap.status.get("in_water") or snap.status.get("submerged")
+                or not self.probe.inside(snap, point, 1) or unsafe_destination(snap, home, probe=self.probe)
+                or math.dist(snap.pos, point) > 3.5 or eye_distance(snap, point) > 4.1):
+            return False
+        terrain = Terrain(self.probe, snap, renewed=renewed)
+        block = await terrain.block(point, {})
+        if ore:
+            if (ore not in MINE_ORES or block.get("name") != ore or block.get("diggable") is False
+                    or not await self.safe_ore_face(snap, point, exposed=False, renewed=renewed)):
+                return False
+        elif not dry_air(block) or block.get("name") not in AIR:
+            return False
+        x, y, z = snap.pos
+        eye = x, y + 1.62, z
+        center = tuple(axis + 0.5 for axis in point)
+        return (all(map(dry_air, await terrain.read(tuple(ray_cells(eye, center)), {})))
+                and await terrain.anchor(point, {}, solid_wall)
+                and await self.mine_exit.floor_walkable(terrain, point, home, material=material))
+
+    async def plan_mine_floor(self, snap, inventory, bag, floors):
+        home = cell(snap.pos)
+        material = next((name for name in BRIDGE_BLOCKS if bag[name]), None)
+        for block, point, tier in floors:
+            ready, restore = self.mining_pick(inventory, bag, tier)
+            if not ready and (not restore or self.probe.deferred(restore.name, action_key(restore))):
+                continue
+            if self.probe.deferred("place", point):
+                continue
+            stands = self.mine_exit.repair_stands(point)
+            for stand in sorted(stands, key=lambda p: (p != home, math.dist(home, p), p)):
+                projected = snap if stand == home else replace(snap, status={**snap.status, "pos": stand_position(stand)})
+                if not await self.mine_floor_site(projected, point, material or BRIDGE_BLOCKS[0], ore=block):
+                    continue
+                if stand != home:
+                    if action := await self.follow_mine_route(snap, stand):
+                        return replace(action, summary="沿已核对的矿道前往更换底板的站位"), point
+                    continue
+                if not material:
+                    if action := await self.replenish_passage_materials(snap, inventory, bag, 1, target=point):
+                        return action, point
+                    break
+                if not ready:
+                    return restore, point
+                return self.dig_action(point, block, MINE_ORES[block][0], "采矿并更换退路底板",
+                                       stationary=True, purpose=MINE_FLOOR_REPLACEMENT), point
+        return None, None
+
+    async def restore_mine_floor(self, snap, bag):
+        point, stand = self.mine_exit.floor_repair
+        terrain = Terrain(self.probe, snap, renewed=True)
+        if await self.mine_exit.floor_walkable(terrain, point, stand):
+            self.mine_exit.floor_repair = None
+            self.excavated_cells.pop(point, None)
+            return None
+        home = cell(snap.pos)
+        material = next((name for name in BRIDGE_BLOCKS if bag[name]), None)
+        if material and not self.probe.deferred("place", point) and await self.mine_floor_site(
+                snap, point, material, renewed=True):
+            return Action("place", {"item": material, "pos": list(point)}, "回填刚开采的退路底板", "place",
+                          material, evidence=point, purpose=MINE_FLOOR_REPLACEMENT)
+        if home != stand:
+            return await self.follow_mine_route(snap, stand)
+        return None
+
     async def safe_ore_face(self, snap, point, *, exposed=True, renewed=False, origin=None):
         x, y, z = point
         home = cell(snap.pos if origin is None else origin)
@@ -2289,7 +2367,7 @@ class Strategy:
             not self.probe.cube_batch or await self.probe.clear_mining_face(snap, point, origin=origin))
 
     def has_vein_work(self, snap):
-        return bool(self.vein_frontier or self.pending_veins
+        return bool(self.mine_exit.floor_repair or self.vein_frontier or self.pending_veins
                     or (self.passage_sides and self.passage_sides.get(cell(snap.pos))))
 
     def queue_vein(self, item, points):
@@ -2687,7 +2765,7 @@ class Strategy:
                and (names[point] not in WATER | cuttable or return_cell_protected(self, point))
                for point in body):
             return None
-        opened = self.passage_air | (state.opened if state else frozenset())
+        opened = self.passage_air | self.mine_exit.openings | (state.opened if state else frozenset())
 
         def protected(point):
             return point in opened or self.passage_cell_protected(point, excavated=point != floor)
@@ -2811,6 +2889,12 @@ class Strategy:
 
     def record_passage_action(self, action, start):
         point = tuple(action.evidence)
+        if action.purpose == MINE_FLOOR_REPLACEMENT:
+            if action.name == "dig":
+                self.mine_exit.floor_repair = point, cell(start)
+            elif action.name == "place":
+                self.mine_exit.floor_repair = None
+                self.excavated_cells.pop(point, None)
         if action.name == "dig" and point:
             self.excavated_cells[point] = action.purpose
             if (action.block in MINE_ORES and action.purpose != "passage_clearance"
@@ -2877,7 +2961,8 @@ class Strategy:
 
         def enclosed(position, block):
             name = block.get("name")
-            return not wet_block(block) and (solid_wall(name) or (position in self.passage_air and name in PASSABLE))
+            return not wet_block(block) and (solid_wall(name) or (name in PASSABLE
+                       and (position in self.passage_air or position in self.mine_exit.openings)))
 
         sides = [(x + dx, feet + 2, z + dz) for dx, dz in CARDINAL] + [above]
         blocks = await asyncio.gather(*(self.probe.block(snap, p, renewed=renewed) for p in sides))
@@ -2917,7 +3002,7 @@ class Strategy:
         faces = [(x + dx, y, z + dz) for dx, dz in CARDINAL] + [(x, y - 1, z), (x, y + 1, z)]
         blocks = await asyncio.gather(*(self.probe.block(snap, p, renewed=renewed) for p in faces))
         return all(not wet_block(block) and (solid_ground(block.get("name"))
-                   or (block.get("name") in PASSABLE and p in self.passage_air))
+                   or (block.get("name") in PASSABLE and (p in self.passage_air or p in self.mine_exit.openings)))
                    for p, block in zip(faces, blocks))
 
     def routed_action(self, action, origin, edge, route, target):

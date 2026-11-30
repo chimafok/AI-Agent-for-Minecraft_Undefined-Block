@@ -2,12 +2,13 @@ import asyncio
 from collections import deque
 
 from .navigation import Terrain, adjacent_stands, dry_air, protected_walk_cells
-from .probe import FLOORS, wet_block
+from .probe import FLOORS, opening_cells, wet_block
 from .world import cell
 
 OVERWORLD_BUILD_LIMIT = 320
 MINE_ENTRY_STEPS = {"mine_descent", "mine_approach", "passage_entry"}
 MINE_RETURN_STEPS = {"mine_exit", "mine_retreat"}
+MINE_FLOOR_REPLACEMENT = "mine_floor_replacement"
 
 
 class MineExit:
@@ -17,6 +18,30 @@ class MineExit:
         self.entrance = None
         self.links = {}
         self.protected = set()
+        self.openings = set()
+        self.floor_repair = None
+
+    @staticmethod
+    def supported_stand(floor):
+        x, y, z = floor
+        return x, y + 1, z
+
+    def is_floor(self, point):
+        return (point in self.protected and point not in self.openings
+                and self.supported_stand(point) in self.links)
+
+    def repair_stands(self, point):
+        stand = self.supported_stand(point)
+        if not self.is_floor(point) or self.entrance in (None, stand):
+            return ()
+        connected = self.distances(self.entrance, edge_blocked=lambda a, b: stand in (a, b))
+        return self.links[stand] & connected.keys()
+
+    async def floor_walkable(self, terrain, point, stand, *, material=None):
+        supported = self.supported_stand(point)
+        edits = {point: material} if material else None
+        return (await terrain.dry_step(stand, supported, edits)
+                and await terrain.dry_step(supported, stand, edits))
 
     async def entrance_for(self, probe, snap, action):
         if (snap.scope[2] != "overworld" or action.emergency or action.name != "move_to"
@@ -81,6 +106,7 @@ class MineExit:
             self.entrance = tuple(entrance)
             self.links.clear()
             self.protected.clear()
+            self.openings.clear()
             steps = steps[(origin, *steps).index(self.entrance):]
             origin = self.entrance
         for previous, step in zip((origin, *steps), steps):
@@ -88,6 +114,7 @@ class MineExit:
             self.links.setdefault(step, set()).add(previous)
             if self.entrance is not None:
                 self.protected.update(protected_walk_cells(previous, step))
+                self.openings.update((*opening_cells(previous, step), *opening_cells(step, previous)))
 
     def distances(self, target, *, origin=None, edge_blocked=None, max_steps=None):
         """Count known steps back to a target."""

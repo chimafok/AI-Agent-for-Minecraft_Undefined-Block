@@ -6,8 +6,8 @@ from dataclasses import dataclass, replace
 from .actions import LEGACY_PASSAGE_SUMMARY, Action, recorded_action
 from .api import GameError, action_wait_seconds
 from .furnace import remember_view
-from .inventory import LOGS, PLANKS, count_items, stock, worn_pick
-from .mine_exit import MINE_RETURN_STEPS
+from .inventory import BRIDGE_BLOCKS, LOGS, PLANKS, count_items, stock, worn_pick
+from .mine_exit import MINE_FLOOR_REPLACEMENT, MINE_RETURN_STEPS
 from .navigation import Terrain, dry_air, follows_surface, follows_walk, return_cell_protected
 from .probe import AIR, HAZARDS, WATER, pillar_site_safe, wet_block
 from .safety import danger, low_oxygen, unsafe_destination
@@ -372,7 +372,8 @@ class Executor:
         point = tuple(action.evidence)
         if point and not self.probe.inside(snap, point):
             return False
-        if action.name in {"dig", "place"} and return_cell_protected(self.strategy, point):
+        replacing_floor = action.purpose == MINE_FLOOR_REPLACEMENT
+        if not replacing_floor and action.name in {"dig", "place"} and return_cell_protected(self.strategy, point):
             return False
         if (point and not action.emergency
                 and (action.name == "move_to" or action.verify in HELD_MOVEMENT | {"move", "surface_move"})
@@ -433,6 +434,10 @@ class Executor:
             return (bool(point) and (await self.probe.floor_check(snap, point)).safe
                     and await self.probe.step_up_clearance(snap, point))
         if action.name == "place":
+            if replacing_floor:
+                repair = self.strategy.mine_exit.floor_repair
+                return bool(repair and repair[0] == point and await self.strategy.mine_floor_site(
+                    snap, point, action.item, renewed=True))
             if action.verify == "pillar":
                 x, y, z = point
                 floor, feet, head = await asyncio.gather(
@@ -464,6 +469,11 @@ class Executor:
                 await self.probe.refresh_mining_shelter(snap)
                 if not await self.probe.preserves_mining_shelter(snap, point):
                     return False
+            if replacing_floor:
+                return (self.strategy.mine_exit.floor_repair is None
+                        and action.verify in BLOCK_BREAKS
+                        and await self.strategy.mine_floor_site(snap, point, BRIDGE_BLOCKS[0],
+                                                                ore=action.block, renewed=True))
             if action.block in LOGS and not log_in_reach(snap.pos, point):
                 return False
             if action.block.endswith("_leaves") and not wood_dig_in_reach(snap.pos, point):
@@ -506,12 +516,16 @@ class Executor:
             return "skipped"
         if self.held_movement and action.name != "control" and not await self.interrupt():
             return "skipped"
+        bag = count_items(inventory)
         before = {
-            "count": stock(count_items(inventory), action.item), "food": snap.status.get("food"),
+            "count": stock(bag, action.item), "food": snap.status.get("food"),
             "pos": snap.pos, "submerged": snap.status.get("submerged"), "oxygen": snap.status.get("oxygen", 20),
             "server": snap.scope[1], "dimension": snap.scope[2], "death": snap.scope[3],
         }
-        if not await self.precheck(action, snap):
+        floor_cut = action.name == "dig" and action.purpose == MINE_FLOOR_REPLACEMENT
+        repair_budget = action_wait_seconds("dig", {}) + action_wait_seconds("place", {})
+        if ((floor_cut and (not stock(bag, "@bridge_blocks") or deadline - time.monotonic() < repair_budget))
+                or not await self.precheck(action, snap)):
             if action.verify == "sprint" and not retreat_hold:
                 self.probe.defer("sprint", (), 1)
             if action.route:
@@ -747,6 +761,10 @@ class Executor:
                 return after - before["count"] >= action.amount
             if kind in {"place", "pillar", "scaffold", "mining_passage", "mining_seal"}:
                 block = await self.probe.block(snap, tuple(action.evidence), renewed=True)
+                if block.get("name") == action.item and action.purpose == MINE_FLOOR_REPLACEMENT:
+                    terrain = Terrain(self.probe, snap, renewed=True)
+                    return await self.strategy.mine_exit.floor_walkable(
+                        terrain, tuple(action.evidence), cell(before["pos"]))
                 return block.get("name") == action.item if block else None
             if kind == "combat":
                 return receipt.get("killed") is True

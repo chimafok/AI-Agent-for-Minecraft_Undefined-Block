@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .console import print_live_event
+from .mine_exit import MINE_FLOOR_REPLACEMENT
 from .world import cell
 
 
@@ -192,13 +193,15 @@ class Journal:
                         AND COALESCE(json_extract(action, '$.action.purpose'), '')=''
                         AND json_extract(action, '$.action.summary')=?)
                     OR json_extract(action, '$.action.name')='dig'
+                    OR (json_extract(action, '$.action.name')='place'
+                        AND json_extract(action, '$.action.purpose')=?)
                     OR (json_extract(action, '$.action.name') IN ('move_to', 'control')
                         AND json_extract(action, '$.action.verify')='move')
                     OR (json_extract(action, '$.action.name')='move_to'
                         AND json_extract(action, '$.action.verify')='gain'
                         AND json_type(action, '$.action.route')='object')
                 ) ORDER BY id
-            """, (self.run_id, legacy_passage_summary))
+            """, (self.run_id, legacy_passage_summary, MINE_FLOOR_REPLACEMENT))
             records = []
             for row in rows:
                 entry = json.loads(row["action"])
