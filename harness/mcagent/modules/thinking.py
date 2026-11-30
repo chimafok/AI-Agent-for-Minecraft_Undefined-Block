@@ -64,6 +64,16 @@ def step_count(counts: dict, step: str) -> int:
                 total = 1
         return total
     total = int(counts.get(step, 0) or 0)
+    # crafting_table / furnace are placed into the world and stay there: an
+    # empty bag does NOT mean the step is unfinished (that caused infinite
+    # "craft crafting_table -> place -> craft again" loops).  Once the tool/
+    # product they gate exists, the station step is behind us.
+    if step == "crafting_table" and total == 0:
+        if any(counts.get(t) for t in _PICKAXES):
+            total = 1
+    if step == "furnace" and total == 0:
+        if counts.get("iron_ingot"):
+            total = 1
     if step == "wooden_pickaxe":
         total += sum(int(counts.get(p, 0) or 0) for p in
                      ("stone_pickaxe", "iron_pickaxe", "diamond_pickaxe"))
