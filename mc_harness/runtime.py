@@ -13,7 +13,7 @@ from .inventory import count_items, stock
 from .console import format_decision
 from .planning import HybridPlanner
 from .safety import HOSTILE_REASONS, INCOMING_ARROW, PURSUIT_DANGER, RANGED_DANGER, danger
-from .mine_exit import MINE_SUPPLY_RETURN
+from .mine_exit import MINE_EXIT_FLOOR_REPAIR, MINE_SUPPLY_RETURN
 from .strategy import DIAMOND_GOALS, LABELS, RECIPES, ROUTES, STAIR_BLOCKS, Strategy, action_key, retreat_edge
 from .world import cell
 
@@ -602,9 +602,18 @@ class Runtime:
                             if outcome == "目标完成" and quantity:
                                 await self.journal.event("目标入包", 物品=self.goal, 数量=quantity)
                             break
-                        if action := await self.strategy.return_to_mine_entrance(current, bag):
-                            await self.report_decision("返回矿洞入口", action, "规则")
-                            await executor.perform(action, current, inventory, deadline, expected_danger=serial)
+                        action = await self.strategy.return_to_mine_entrance(current, bag)
+                        if (action and action.purpose != MINE_EXIT_FLOOR_REPAIR
+                                and not self.strategy.mine_exit.floor_repair and executor.can_start_supply(current)
+                                and (supply := await self.plan_while_safe(
+                                    current, serial, self.strategy.supplies(current, inventory, bag)))):
+                            action = supply
+                        if action:
+                            objective = "补给" if action.food_supply else "返回矿洞入口"
+                            await self.report_decision(objective, action, "规则")
+                            result = await executor.perform(action, current, inventory, deadline, expected_danger=serial)
+                            if result != "success":
+                                await asyncio.sleep(0.15)
                         else:
                             await self.report_wait("暂无可确认的返程路段", current, 入口=entrance)
                             await asyncio.sleep(0.5)
@@ -662,7 +671,7 @@ class Runtime:
                         compare_mining_targets=self.goal is not None and self.advisor is not None,
                         preferred_advancement=planner.preferred_advancement if planner else None,
                         compare_advancements=compare_advancements, shared_iron=planner.shared_iron if planner else 0,
-                        achievement_route=self.route))
+                        achievement_route=self.route, allow_supplies=executor.can_start_supply(current)))
                     if candidates is None:
                         continue
                     if self.route:

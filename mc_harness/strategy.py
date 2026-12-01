@@ -4,13 +4,13 @@ import time
 from collections import Counter
 from dataclasses import dataclass, replace
 
-from .actions import Action
+from .actions import FOOD_SUPPLY, Action
 from .api import GameError
 from .drops import collectible_drops
-from .furnace import take_action, view_action, view_is_current, view_sections
+from .furnace import FURNACE_COOK_SECONDS, take_action, view_action, view_is_current, view_sections
 from .inventory import (
-    ANIMALS, BRIDGE_BLOCKS, LOGS, PICK_DURABILITY, PICK_GROUPS, PICK_TIERS, PICKS, PLANKS, WOODS,
-    count_items, pick_choices, stock, worn_pick,
+    ANIMALS, BRIDGE_BLOCKS, FOOD_PRIORITY, FOOD_RESTOCK, LOGS, PICK_DURABILITY, PICK_GROUPS, PICK_TIERS,
+    LOW_FOOD_HEALTH, PICKS, PLANKS, RAW_MEAT, WOODS, can_eat, count_items, needs_food, pick_choices, stock, worn_pick,
 )
 from .minerals import (
     MINERAL_COMPANION_ITEMS, MINERAL_DROPS, MINERAL_FACE_REACH, MINERAL_FUEL_RESERVE, MINERAL_SEARCH_LEVEL,
@@ -66,13 +66,11 @@ BLOCK_BREAKS = {"break_block", "break_ore", "break_log", "break_workbench"}
 DIAMOND_GOALS = {"diamond", "diamond_pickaxe", "diamond_sword", "diamond_helmet", "diamond_chestplate",
                  "diamond_leggings", "diamond_boots"}
 FUELS = {"coal": 8, "charcoal": 8, **{wood + "_planks": 1.5 for wood in WOODS}}
-FOOD = ("cooked_beef", "cooked_porkchop", "cooked_mutton", "cooked_chicken",
-        "baked_potato", "bread", "cooked_cod", "cooked_salmon", "apple", "carrot",
-        "potato", "beef", "porkchop", "mutton", "cod", "salmon", "sweet_berries")
 DEFENSE_WEAPONS = tuple(f"{material}_{tool}" for tool in ("sword", "axe")
                         for material in ("netherite", "diamond", "iron", "stone", "copper", "wooden", "golden"))
 SMELTS = {"iron_ingot": "raw_iron", "charcoal": "@log", "cooked_beef": "beef",
           "cooked_porkchop": "porkchop", "cooked_mutton": "mutton"}
+COOKED_MEAT = {raw: cooked for cooked, raw in SMELTS.items() if raw in RAW_MEAT}
 PICK_SWAP_MATERIALS = ("cobblestone", "cobbled_deepslate", "dirt", "stick")
 RECIPES = {
     **{wood + "_planks": (4, {wood + "_log": 1}, False) for wood in WOODS},
@@ -259,6 +257,7 @@ class Strategy:
         self.continuous_approach = continuous_approach
         self.controlled_collection = allow_pickup and enclosed_mining
         self.furnaces = {}
+        self.food_batches = {}
         self.placed_stations = {}
         self.station_stands = {}
         self.used_stations = set()
@@ -309,6 +308,7 @@ class Strategy:
         if self.scope != snap.scope:
             self.scope = snap.scope
             self.furnaces.clear()
+            self.food_batches.clear()
             self.placed_stations.clear()
             self.station_stands.clear()
             self.used_stations.clear()
@@ -362,7 +362,7 @@ class Strategy:
     async def candidates(self, snap, inventory, completed, scores, *, goal=None, advancement=None,
                          elapsed=0, remaining=28800, compare_mining_targets=False,
                          preferred_advancement=None, compare_advancements=False, shared_iron=0,
-                         achievement_route=None):
+                          achievement_route=None, allow_supplies=True):
         self.enter(snap)
         self.blocked_reason = None
         self.waiting_for_furnace = False
@@ -396,8 +396,6 @@ class Strategy:
                 self.blocked_reason = "等待上行施工面刷新"
                 return []
             self.climb_target = None
-        if supply := await self.supplies(snap, inventory, bag):
-            return [Candidate("补给", supply, 1000)]
         if recovering_workbench:
             action = await self.reclaim_station(snap, inventory, finishing=True, only=trail.table)
             action = action or await self.workbench_return(snap)
@@ -405,6 +403,8 @@ class Strategy:
                 return [Candidate("回收工作站", action, 1000)]
             self.blocked_reason = "等待确认返回工作台的退路"
             return []
+        if allow_supplies and (supply := await self.supplies(snap, inventory, bag)):
+            return [Candidate("补给", supply, 1000)]
         if self.mining_retreat_target is not None:
             target = self.mining_retreat_target
             if action := await self.follow_mine_route(snap, target, retreat=True):
@@ -655,22 +655,63 @@ class Strategy:
         )) for point in points]
 
     async def supplies(self, snap, inventory, bag):
-        food = snap.status.get("food", 20)
-        health = snap.status.get("health", 20)
-        if food <= 16 or (food < 20 and health <= 12):
-            for name in FOOD:
-                if bag[name]:
-                    return Action("use_item", {"item": name, "timeout": 2500}, "进食恢复", "food", name)
-        if food <= 11 and not any(bag[item] for item in FOOD):
-            if self.allow_pickup and (pickup := await self.pickup(snap, "@meat")):
-                return pickup
-            if bag["wheat"] >= 3:
-                return await self.need(snap, inventory, bag, "bread", 1)
-            action = await self.gather(snap, inventory, bag, "wheat")
-            if action:
+        def available(action):
+            if action and not self.probe.deferred(action.name, action_key(action)):
+                return replace(action, food_supply=True)
+            return None
+
+        eligible = [name for name in FOOD_PRIORITY if bag[name] and can_eat(name, snap.status)]
+        for name in sorted(eligible, key=RAW_MEAT.__contains__):
+            if action := available(Action("use_item", {"item": name, "timeout": 2500},
+                                          "进食恢复", "food", name)):
                 return action
-            return await self.hunt(snap)
-        return None
+
+        cooking_here = False
+        for point, product in tuple(self.food_batches.items()):
+            if math.dist(snap.pos, point) > 3.5:
+                continue
+            view = self.furnaces.get(point)
+            if self.probe.deferred(FOOD_SUPPLY, point):
+                cooking_here |= view is None or (view[1].get("info") or {}).get("burning") is True
+                continue
+            if not await self.work_block_reachable(snap, point):
+                continue
+            block = (await self.probe.block(snap, point, renewed=True)).get("name")
+            if block and block != "furnace":
+                self.forget_station(point)
+                continue
+            action = await self.smelt(snap, inventory, bag, product, 1, (), local_only=True, furnace=point)
+            if action := available(action):
+                return action
+            if view_is_current(view):
+                sections = view_sections(view)
+                inputs = sections.get("input") or ()
+                outputs = sections.get("output") or ()
+                has_input = any(stack.get("name") == SMELTS[product] for stack in inputs)
+                if not has_input and not any(stack.get("name") == product for stack in outputs):
+                    self.food_batches.pop(point, None)
+                else:
+                    self.probe.defer(FOOD_SUPPLY, point, FURNACE_COOK_SECONDS / 2)
+                    cooking_here |= has_input and (view[1].get("info") or {}).get("burning") is True
+
+        if (eligible or not needs_food(snap.status)
+                or (cooking_here and snap.status.get("health", 20) > LOW_FOOD_HEALTH)):
+            return None
+        raw = next((name for name in FOOD_PRIORITY if name in COOKED_MEAT and bag[name]), None)
+        if raw:
+            action = await self.smelt(snap, inventory, bag, COOKED_MEAT[raw], 1, (), local_only=True)
+            if action := available(action):
+                return action
+        if snap.status.get("food", 20) > FOOD_RESTOCK:
+            return None
+        if not raw:
+            if self.allow_pickup and (action := available(await self.pickup(snap, "@meat"))):
+                return action
+            if action := available(await self.hunt(snap)):
+                return action
+        if bag["wheat"] >= 3:
+            return available(await self.need(snap, inventory, bag, "bread", 1))
+        return available(await self.gather(snap, inventory, bag, "wheat"))
 
     async def recover(self, snap, inventory, reason, *, combat=None):
         status = snap.status
@@ -1115,6 +1156,7 @@ class Strategy:
         self.station_stands.pop(point, None)
         self.used_stations.discard(point)
         self.furnaces.pop(point, None)
+        self.food_batches.pop(point, None)
         if self.workbench_trail and self.workbench_trail.table == point:
             self.workbench_trail = None
             self.workbench_retreat = False
@@ -1123,6 +1165,14 @@ class Strategy:
         point = tuple(action.evidence)
         if not point:
             return
+        if action.name == "window/act":
+            for operation in action.args.get("ops", ()):
+                if (action.food_supply and operation.get("op") == "put"
+                        and operation.get("to") == "input" and action.item in COOKED_MEAT):
+                    self.food_batches[point] = COOKED_MEAT[action.item]
+                    self.probe.defer(FOOD_SUPPLY, point, FURNACE_COOK_SECONDS)
+                elif operation.get("op") == "take" and operation.get("from") in {"input", "output"}:
+                    self.food_batches.pop(point, None)
         if action.name == "place" and action.item in WORKSTATIONS:
             self.placed_stations[point] = action.item
             if origin is not None:
@@ -1181,6 +1231,8 @@ class Strategy:
         for point in sorted(stations, key=lambda point: eye_distance(snap, point)):
             name = self.placed_stations[point]
             if name in self.station_drops or (crafting and point == tuple(destination)):
+                continue
+            if not finishing and point in self.food_batches:
                 continue
             center = tuple(axis + 0.5 for axis in point)
             current_distance = eye_distance(snap, point)
@@ -3591,12 +3643,17 @@ class Strategy:
         return Action("dig", {"pos": list(point), "collect": bool(item) and verify == "dig" and not stationary},
                       summary, verify, item, block=block, evidence=point, purpose=purpose)
 
-    async def smelt(self, snap, inventory, bag, item, need, chain):
+    async def smelt(self, snap, inventory, bag, item, need, chain, *, local_only=False, furnace=None):
         material = SMELTS[item]
         wanted = max(sorted(LOGS), key=lambda name: bag[name]) if material == "@log" else material
         batch = min(need, 8) if item == "iron_ingot" else 1
         fuel = next((name for name in FUELS if bag[name] and name != wanted), None)
-        furnace = await self.station(snap, inventory, bag, "furnace")
+        if furnace is None:
+            furnace = await self.station(snap, inventory, bag, "furnace", nearby_only=local_only)
+        if local_only and (furnace is None or isinstance(furnace, Action)):
+            return furnace if fuel and bag[wanted] >= batch else None
+        if local_only and furnace in self.food_batches and self.probe.deferred(FOOD_SUPPLY, furnace):
+            return None
         if isinstance(furnace, Action) or furnace is None:
             if bag[wanted] < batch:
                 return await self.need(snap, inventory, bag, material, batch, chain)
@@ -3611,12 +3668,15 @@ class Strategy:
         view = self.furnaces.get(furnace)
         sections = view_sections(view)
         far = not await self.work_block_reachable(snap, furnace)
+        if far and local_only:
+            return None
         if far and furnace in self.station_stands:
             if action := await self.move_toward(snap, furnace, "沿已核对的矿道返回熔炉", detour=True, work_block=True):
                 return action
-        if (view or far) and bag[wanted] < batch and not (sections.get("input") or sections.get("output")):
+        if (not local_only and (view or far) and bag[wanted] < batch
+                and not (sections.get("input") or sections.get("output"))):
             return await self.need(snap, inventory, bag, material, batch, chain)
-        if (view and not fuel and not any(sections.get(slot) for slot in ("input", "fuel", "output"))
+        if (not local_only and view and not fuel and not any(sections.get(slot) for slot in ("input", "fuel", "output"))
                 and (view[1].get("info") or {}).get("burning") is not True):
             return await self.smelting_fuel(snap, inventory, bag, chain)
         if far:
@@ -3628,7 +3688,8 @@ class Strategy:
         output = sections.get("output") or []
         if output:
             product = output[0].get("name")
-            if product == item or (item == "iron_ingot" and product == "charcoal"):
+            if product and (product == item or self.food_batches.get(furnace) == product
+                            or (item == "iron_ingot" and product == "charcoal")):
                 return take_action(furnace, "output", product, "取出熔炼产物")
             return None
         inputs = sections.get("input") or ()
@@ -3641,14 +3702,14 @@ class Strategy:
             return None
         amount = sum(entry.get("count", 0) for entry in inputs)
         if not amount and not bag[wanted]:
-            return await self.need(snap, inventory, bag, material, need, chain)
+            return None if local_only else await self.need(snap, inventory, bag, material, need, chain)
         burning = (data.get("info") or {}).get("burning") is True
         if not burning and not sections.get("fuel"):
-            if fuel and fuel not in {"coal", "charcoal"}:
+            if not local_only and fuel and fuel not in {"coal", "charcoal"}:
                 if coal := await self.gather(snap, inventory, bag, "coal", local_only=True):
                     return coal
             if not fuel:
-                return await self.smelting_fuel(snap, inventory, bag, chain)
+                return None if local_only else await self.smelting_fuel(snap, inventory, bag, chain)
             fuel_count = min(bag[fuel], max(1, math.ceil(min(need, 8) / FUELS[fuel])))
             return Action("window/act", {"target": target, "ops": [
                 {"op": "put", "item": fuel, "count": fuel_count, "to": "fuel"}]},
@@ -3659,10 +3720,11 @@ class Strategy:
                 {"op": "put", "item": wanted, "count": count, "to": "input"}]},
                 "投入熔炼原料", "spend", wanted, count, evidence=furnace)
         if amount:
-            self.waiting_for_furnace = True
-            self.blocked_reason = "等待熔炉完成熔炼"
+            if not local_only:
+                self.waiting_for_furnace = True
+                self.blocked_reason = "等待熔炉完成熔炼"
             return None
-        return await self.need(snap, inventory, bag, material, need, chain)
+        return None if local_only else await self.need(snap, inventory, bag, material, need, chain)
 
     async def smelting_fuel(self, snap, inventory, bag, chain):
         if supply := await self.gather(snap, inventory, bag, "coal", local_only=True):

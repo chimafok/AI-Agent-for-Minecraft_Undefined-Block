@@ -1,6 +1,7 @@
 from dataclasses import asdict, dataclass, field
 
 LEGACY_PASSAGE_SUMMARY = "进入已确认干燥的贯通矿道"
+FOOD_SUPPLY = "food_supply"
 
 
 @dataclass(frozen=True)
@@ -19,6 +20,7 @@ class Action:
     projectile: int | None = None
     purpose: str = ""
     drop_entity: int | None = None
+    food_supply: bool = False
 
     def serialize(self):
         return asdict(self)

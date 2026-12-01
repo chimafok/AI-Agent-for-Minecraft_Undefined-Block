@@ -3,6 +3,7 @@ import time
 from .actions import Action
 
 FURNACE_VIEW_SECONDS = 3
+FURNACE_COOK_SECONDS = 10
 
 
 def remember_view(views, point, receipt):

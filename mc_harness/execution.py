@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass, replace
 from .actions import LEGACY_PASSAGE_SUMMARY, Action, recorded_action
 from .api import GameError, action_wait_seconds
 from .furnace import remember_view
-from .inventory import BRIDGE_BLOCKS, LOGS, PLANKS, count_items, stock, worn_pick
+from .inventory import BRIDGE_BLOCKS, LOGS, PLANKS, can_eat, count_items, stock, worn_pick
 from .mine_exit import MINE_EXIT_FLOOR_REPAIR, MINE_FLOOR_REPLACEMENT, MINE_RETURN_STEPS
 from .navigation import Terrain, dry_air, follows_surface, follows_walk, return_cell_protected
 from .probe import AIR, HAZARDS, WATER, pillar_site_safe, wet_block
@@ -239,7 +239,8 @@ class Executor:
         await self.journal.event("重新规划", 目标=route["target"], 起点=origin, 下一站=landing, 原因=reason)
 
     def intentional(self, action):
-        return (self.combat is not None and not action.emergency and action.target_entity is not None
+        return (self.combat is not None and not action.emergency and not action.food_supply
+                and action.target_entity is not None
                 and action.purpose != "route_item_frame")
 
     def threatened(self, action, snap, serial, *, in_flight=False):
@@ -358,10 +359,25 @@ class Executor:
             return progress(snap.pos, action.evidence, latest.status)
         return None
 
+    def can_start_supply(self, snap):
+        latest = self.observer.latest
+        if (self.active or self.pending or self.held_movement or self.shield_scope is not None
+                or not self.observer.usable(latest) or latest.scope != snap.scope or self._stop_lock.locked()):
+            return False
+        status = latest.status
+        return (status.get("busy") is None and "held_controls" in status
+                and status["held_controls"] is None and status.get("blocking") is False
+                and "using_item" in status and status["using_item"] is None
+                and status.get("on_ground") is True and not status.get("in_water")
+                and not status.get("submerged"))
+
     def can_send(self, action, snap, serial):
         latest = self.observer.latest
         if (not self.observer.usable(latest) or latest.scope != snap.scope
                 or latest.status.get("busy") is not None or self._stop_lock.locked()):
+            return False
+        if action.food_supply and (not self.can_start_supply(snap)
+                                   or (action.verify == "food" and not can_eat(action.item, latest.status))):
             return False
         if action.verify == "surface_hold":
             within_path = latest.status.get("in_water") and self.on_surface_path(action, latest)
@@ -618,10 +634,39 @@ class Executor:
         return True
 
     async def perform(self, action, snap, inventory, deadline, *, expected_danger=None):
+        serial = self.observer.danger if expected_danger is None else expected_danger
+        result = await self._perform(action, snap, inventory, deadline, expected_danger=serial)
+        if action.food_supply and action.verify == "food" and result in {"success", "failed"}:
+            await self.restore_food_hand(action, snap, inventory, result, deadline, serial)
+        return result
+
+    async def restore_food_hand(self, action, snap, inventory, result, deadline, serial):
+        original = (inventory.get("held") or {}).get("name")
+        latest = self.observer.latest
+        if (not original or original == action.item or not self.can_start_supply(snap)
+                or self.observer.danger != serial):
+            return
+        held = (latest.status.get("held") or {}).get("name")
+        last_food = result == "success" and stock(count_items(inventory), action.item) == 1
+        if held != action.item and not (last_food and "held" in latest.status and held is None):
+            return
+        try:
+            current = await self.observer.inventory(latest)
+        except GameError:
+            return
+        if ((current.get("held") or {}).get("name") != held
+                or sum(item.get("name") == original for item in current.get("items") or ()) != 1
+                or self.probe.deferred("equip", original)):
+            return
+        restore = Action("equip", {"item": original, "slot": "hand"}, "恢复进食前主手物品",
+                         "held", original, food_supply=True)
+        await self._perform(restore, latest, current, deadline, expected_danger=serial)
+
+    async def _perform(self, action, snap, inventory, deadline, *, expected_danger):
         self.retreat_sample = None
         self.retreat_origin = None
         fast_press = action.verify in HELD_MOVEMENT and (action.emergency or action.purpose == "combat_movement")
-        serial = self.observer.danger if expected_danger is None else expected_danger
+        serial = expected_danger
         independent_defense = action.emergency
         if (self.active or (self.pending and not independent_defense)
                 or not self.can_send(action, snap, serial)):
@@ -630,7 +675,8 @@ class Executor:
             return "skipped"
         bag = count_items(inventory)
         before = {
-            "count": stock(bag, action.item), "food": snap.status.get("food"),
+            "count": stock(bag, action.item),
+            "food": (self.observer.latest if action.verify == "food" else snap).status.get("food"),
             "pos": snap.pos, "submerged": snap.status.get("submerged"), "oxygen": snap.status.get("oxygen", 20),
             "server": snap.scope[1], "dimension": snap.scope[2], "death": snap.scope[3],
         }
@@ -687,7 +733,8 @@ class Executor:
             entry["workbench_trail"] = trail
             before["observed_at"] = snap.at
         ident = await self.journal.start_action(entry)
-        if (deadline <= time.monotonic() or not self.can_send(action, snap, serial)
+        if (deadline <= time.monotonic() or self.active or (self.pending and not independent_defense)
+                or not self.can_send(action, snap, serial)
                 or (action.retreat_press
                     and self.retreat_press_advance(action, snap, self.observer.latest) > RETREAT_HANDOFF_MARGIN)):
             await self.journal.finish_action(ident, {"状态": "派发前取消"})
@@ -978,7 +1025,12 @@ class Executor:
                             and cell(pos) in landings
                             and (not through_passage or not (status.get("in_water") or status.get("submerged"))))
                 if kind == "food":
-                    return (type(before["food"]) is int and status.get("food", 0) > before["food"])
+                    if type(before["food"]) is int and status.get("food", 0) > before["food"]:
+                        return True
+                    if action.food_supply and not receipt:
+                        inventory = await self.observer.inventory(snap)
+                        return stock(count_items(inventory), action.item) < before["count"]
+                    return False
                 pos = position(status.get("pos"))
                 return (before["submerged"] and status.get("submerged") is False
                         or bool(pos and before["pos"] and math.dist(pos, before["pos"]) > 0.15))
@@ -1075,10 +1127,15 @@ class Executor:
             if not same_world(entry["before"], snap.scope):
                 await self.finish(ident, action, "世界变化后重新规划")
                 continue
-            if snap.status.get("busy") is not None:
+            if action.food_supply:
+                if (snap.status.get("busy") is not None or snap.status.get("held_controls")
+                        or snap.status.get("using_item") is not None):
+                    return
+                self.recovery_started.setdefault(ident, time.monotonic())
+            elif snap.status.get("busy") is not None:
                 await self.interrupt()
                 return
-            if ident not in self.recovery_started:
+            elif ident not in self.recovery_started:
                 if not await self.interrupt():
                     return
                 self.recovery_started[ident] = time.monotonic()

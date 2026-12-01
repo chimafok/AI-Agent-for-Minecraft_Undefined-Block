@@ -6,6 +6,17 @@ PLANKS = {wood + "_planks" for wood in WOODS}
 BRIDGE_BLOCKS = ("cobblestone", "cobbled_deepslate", "andesite", "diorite", "granite", "tuff",
                  "stone", "deepslate", "blackstone", "netherrack", "dirt", "coarse_dirt", "rooted_dirt")
 ANIMALS = {"cow": "beef", "pig": "porkchop", "sheep": "mutton"}
+RAW_MEAT = frozenset(ANIMALS.values())
+LOW_FOOD_HEALTH = 12
+FOOD_RESTOCK = 11
+# Minecraft Java 1.21.11 food points, in the existing preference order for ties.
+FOOD_POINTS = {
+    "cooked_beef": 8, "cooked_porkchop": 8, "cooked_mutton": 6, "cooked_chicken": 6,
+    "baked_potato": 5, "bread": 5, "cooked_cod": 5, "cooked_salmon": 6,
+    "apple": 4, "carrot": 3, "potato": 1, "beef": 3, "porkchop": 3, "mutton": 2,
+    "cod": 2, "salmon": 2, "sweet_berries": 2,
+}
+FOOD_PRIORITY = tuple(sorted(FOOD_POINTS, key=FOOD_POINTS.__getitem__, reverse=True))
 PICK_GROUPS = (("wooden_pickaxe", "golden_pickaxe"), ("stone_pickaxe", "copper_pickaxe"),
                ("iron_pickaxe",), ("diamond_pickaxe", "netherite_pickaxe"))
 PICK_TIERS = {name: tier for tier, group in enumerate(PICK_GROUPS, 1) for name in group}
@@ -20,6 +31,16 @@ def count_items(inventory):
         if isinstance(name, str) and type(count) is int and count > 0:
             result[name] += count
     return result
+
+
+def needs_food(status):
+    food = status.get("food", 20)
+    return food < 20 and (food <= 16 or status.get("health", 20) <= LOW_FOOD_HEALTH)
+
+
+def can_eat(item, status):
+    return (item in FOOD_POINTS and needs_food(status)
+            and (item not in RAW_MEAT or status.get("health", 20) <= LOW_FOOD_HEALTH))
 
 
 def stock(bag, item):

@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 
 from mc_harness.__main__ import main, options
+from mc_harness.actions import FOOD_SUPPLY
 from mc_harness.api import TERRAIN_CONNECTIONS, GameClient, GameError
 from mc_harness.demo import DemoWorld, run_demo
 from mc_harness.execution import LEGACY_PASSAGE_SUMMARY, Executor
@@ -4882,7 +4883,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         api = SimpleNamespace(session=1, observe=observe)
         observer = Observer(api)
-        status = {"pos": (0.5, 64, 0.5), "dimension": "overworld", "on_ground": True, "food": 10}
+        status = {"pos": (0.5, 64, 0.5), "dimension": "overworld", "on_ground": True, "food": 10,
+                  "ready": True, "alive": True, "held_controls": None, "using_item": None, "blocking": False}
         observer.publish(status)
         snap = observer.latest
         probe = Probe(api)
@@ -4898,12 +4900,178 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await executor.verify(attack, {}, swing, snap))
         self.assertTrue(await executor.verify(attack, {}, {**swing, "killed": True}, snap))
 
+        first = await strategy.supplies(snap, {}, Counter(wheat=3))
+        self.assertEqual((first.name, first.target_entity, first.food_supply), ("attack", 7, True))
+        runtime = Runtime(api, observer, probe, None)
+        self.assertTrue(runtime.executor.can_send(first, snap, observer.danger))
         drops.append({"item": "beefx1", "pos": [1.5, 64.1, 0.5]})
         observer.publish(status)
         pickup = await strategy.supplies(observer.latest, {}, Counter())
         self.assertEqual((pickup.name, pickup.evidence, pickup.item), ("move_to", (1, 64, 0), "beef"))
         direct_collection = await Strategy(api, probe, allow_pickup=False).hunt(snap)
         self.assertEqual((direct_collection.verify, direct_collection.args["chase"]), ("gain", True))
+
+    async def test_food_selection_checks_health_and_skips_deferred_foods(self):
+        api = SimpleNamespace(session=1)
+        probe = Probe(api)
+        strategy = Strategy(api, probe)
+        snap = SimpleNamespace(status={"food": 11, "health": 13})
+        bag = Counter(beef=1, bread=1, cooked_salmon=1)
+        self.assertEqual((await strategy.supplies(snap, {}, bag)).item, "cooked_salmon")
+        probe.defer("use_item", "cooked_salmon", 10)
+        self.assertEqual((await strategy.supplies(snap, {}, bag)).item, "bread")
+
+        with patch.object(strategy, "smelt", new=AsyncMock(return_value=None)) as smelt, patch.object(
+            strategy, "gather", new=AsyncMock(return_value=None),
+        ):
+            raw = Counter(beef=1)
+            self.assertIsNone(await strategy.supplies(snap, {}, raw))
+            self.assertEqual(smelt.await_args.args[3], "cooked_beef")
+            snap.status["health"] = 12
+            self.assertEqual((await strategy.supplies(snap, {}, raw)).item, "beef")
+            self.assertEqual((await strategy.supplies(snap, {}, raw + Counter(potato=1))).item, "potato")
+            snap.status["food"] = 20
+            self.assertIsNone(await strategy.supplies(snap, {}, raw))
+
+    async def test_food_supply_waits_for_controls_and_rechecks_health_at_dispatch(self):
+        api = SimpleNamespace(session=1, act=AsyncMock())
+        observer = Observer(api)
+        status = {"ready": True, "alive": True, "pos": [0.5, 64, 0.5], "on_ground": True,
+                  "food": 11, "health": 12, "busy": None, "blocking": False, "using_item": None,
+                  "held_controls": {"keys": ["forward"], "release_in_ms": 200}}
+        observer.publish(status)
+        probe = Probe(api)
+        probe.enter(observer.latest)
+        strategy = Strategy(api, probe)
+        action = Action("use_item", {"item": "beef"}, "进食恢复", "food", "beef", food_supply=True)
+        inventory = {"items": [{"name": "beef", "count": 1}]}
+        deadline = time.monotonic() + 2
+        journal = SimpleNamespace(start_action=AsyncMock(), finish_action=AsyncMock())
+        executor = Executor(api, observer, probe, journal, strategy)
+        self.assertEqual(await executor.perform(action, observer.latest, inventory, deadline), "skipped")
+        journal.start_action.assert_not_awaited()
+
+        status = {**status, "held_controls": None}
+        observer.publish(status)
+
+        async def start(_):
+            observer.publish({**status, "health": 13})
+            return 1
+
+        journal.start_action.side_effect = start
+        self.assertEqual(await executor.perform(action, observer.latest, inventory, deadline), "skipped")
+        journal.finish_action.assert_awaited_once()
+        api.act.assert_not_awaited()
+
+        snap = observer.latest
+        strategy.enter(snap)
+        strategy.mine_exit.floor_repair = (1, 63, 0), (0, 64, 0)
+        repair = Action("place", {}, "回填矿道底板", "place", "cobblestone")
+        food_inventory = {"items": [{"name": "bread", "count": 1}]}
+        with patch.object(strategy, "restore_mine_floor", new=AsyncMock(return_value=repair)):
+            candidate, = await strategy.candidates(snap, food_inventory, set(), {})
+        self.assertEqual(candidate.action, repair)
+        strategy.mine_exit.floor_repair = None
+        candidate, = await strategy.candidates(snap, food_inventory, set(), {})
+        self.assertEqual((candidate.action.verify, candidate.action.item), ("food", "bread"))
+
+    async def test_food_supply_uses_furnace_without_blocking_other_work_or_reclaiming_early(self):
+        point = (1, 64, 0)
+        api = SimpleNamespace(session=1, observe=AsyncMock(return_value={"name": "furnace"}))
+        observer = Observer(api)
+        observer.publish({"pos": [0.5, 64, 0.5], "on_ground": True, "food": 15, "health": 18})
+        snap = observer.latest
+        probe = Probe(api)
+        probe.enter(snap)
+        strategy = Strategy(api, probe)
+        strategy.enter(snap)
+        strategy.placed_stations[point] = "furnace"
+        strategy.used_stations.add(point)
+
+        def view(sections):
+            strategy.furnaces[point] = time.monotonic(), {"sections": sections, "info": {"burning": True}}
+
+        with patch.object(strategy, "station", new=AsyncMock(return_value=point)), patch.object(
+            strategy, "work_block_reachable", new=AsyncMock(return_value=True),
+        ):
+            view({"input": [{"name": "raw_iron", "count": 1}]})
+            self.assertIsNone(await strategy.supplies(snap, {}, Counter(beef=1)))
+
+            view({})
+            load = await strategy.supplies(snap, {}, Counter(beef=1))
+            self.assertEqual(load.args["ops"], [{"op": "put", "item": "beef", "count": 1, "to": "input"}])
+            strategy.record_station_action(load)
+            view({"input": [{"name": "beef", "count": 1}]})
+            self.assertIsNone(await strategy.supplies(snap, {}, Counter()))
+            self.assertFalse(strategy.waiting_for_furnace)
+            self.assertIsNone(await strategy.reclaim_station(snap, {}, (4, 64, 0), departing=True))
+
+            probe.defer(FOOD_SUPPLY, point, 0)
+            view({"output": [{"name": "cooked_beef", "count": 1}]})
+            take = await strategy.supplies(snap, {}, Counter())
+            self.assertEqual((take.name, take.item, take.verify), ("window/act", "cooked_beef", "gain"))
+            strategy.record_station_action(take)
+            self.assertNotIn(point, strategy.food_batches)
+
+    async def test_eating_restores_unique_main_hand_and_preserves_offhand(self):
+        status = {"ready": True, "alive": True, "pos": [0.5, 64, 0.5], "on_ground": True,
+                  "food": 15, "health": 20, "busy": None, "blocking": False, "using_item": None,
+                  "held_controls": None, "held": {"name": "iron_pickaxe"}, "offhand": {"name": "shield"}}
+        original = {"items": [{"name": "iron_pickaxe", "count": 1}, {"name": "bread", "count": 1}],
+                    "held": status["held"], "offhand": status["offhand"]}
+        current = {**original, "items": original["items"][:1]}
+        calls = []
+
+        async def act(name, args):
+            calls.append((name, args))
+            if name == "use_item":
+                status.update(food=20, held=None)
+                current["held"] = None
+            elif name == "equip":
+                current["held"] = status["held"] = {"name": args["item"]}
+            observer.publish(dict(status))
+            return {"ok": True}
+
+        api = SimpleNamespace(session=1, act=act, observe=AsyncMock(side_effect=lambda _: current.copy()))
+        observer = Observer(api)
+        observer.publish(dict(status))
+        observer.status_after = AsyncMock(side_effect=lambda *_: observer.latest.status)
+        probe = Probe(api)
+        probe.enter(observer.latest)
+        strategy = Strategy(api, probe)
+        with tempfile.TemporaryDirectory() as directory:
+            journal = Journal(Path(directory) / "actions.sqlite3", "food")
+            await journal.initialize()
+            executor = Executor(api, observer, probe, journal, strategy)
+            food = await strategy.supplies(observer.latest, original, Counter(bread=1))
+            result = await executor.perform(food, observer.latest, original, time.monotonic() + 5)
+        self.assertEqual(result, "success")
+        self.assertEqual(calls, [("use_item", {"item": "bread", "timeout": 2500}),
+                                 ("equip", {"item": "iron_pickaxe", "slot": "hand"})])
+        self.assertEqual(current["offhand"], {"name": "shield"})
+
+    async def test_timed_out_food_waits_without_stop_and_reconciles_consumption(self):
+        status = {"ready": True, "alive": True, "pos": [0.5, 64, 0.5], "food": 15,
+                  "busy": "use_item", "held_controls": None, "using_item": {"name": "bread"}}
+        api = SimpleNamespace(session=1, act=AsyncMock(), observe=AsyncMock(return_value={"items": []}))
+        observer = Observer(api)
+        observer.publish(status)
+        observer.status_after = AsyncMock(side_effect=lambda *_: observer.latest.status)
+        probe = Probe(api)
+        probe.enter(observer.latest)
+        journal = SimpleNamespace(finish_action=AsyncMock())
+        executor = Executor(api, observer, probe, journal, Strategy(api, probe))
+        action = Action("use_item", {"item": "bread"}, "进食恢复", "food", "bread", food_supply=True)
+        executor.pending[1] = {"action": action.serialize(), "before": {"food": 15, "count": 1}}
+
+        await executor.reconcile(observer.latest)
+        self.assertIn(1, executor.pending)
+        journal.finish_action.assert_not_awaited()
+        observer.publish({**status, "busy": None, "using_item": None})
+        await executor.reconcile(observer.latest)
+        self.assertNotIn(1, executor.pending)
+        self.assertEqual(journal.finish_action.await_args.args[1]["状态"], "已确认")
+        api.act.assert_not_awaited()
 
     async def test_attack_replans_quickly_after_reaching_the_swing_limit(self):
         for reason, cooldown in (("max_hits", 1), ("out_of_reach", 1), ("blocked_by_wall", 30)):
