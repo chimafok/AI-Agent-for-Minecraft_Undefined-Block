@@ -9,6 +9,7 @@ ANIMALS = {"cow": "beef", "pig": "porkchop", "sheep": "mutton"}
 RAW_MEAT = frozenset(ANIMALS.values())
 LOW_FOOD_HEALTH = 12
 FOOD_RESTOCK = 11
+MEAT_RESERVE = 8
 # Minecraft Java 1.21.11 food points, in the existing preference order for ties.
 FOOD_POINTS = {
     "cooked_beef": 8, "cooked_porkchop": 8, "cooked_mutton": 6, "cooked_chicken": 6,

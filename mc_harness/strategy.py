@@ -10,7 +10,8 @@ from .drops import collectible_drops
 from .furnace import FURNACE_COOK_SECONDS, take_action, view_action, view_is_current, view_sections
 from .inventory import (
     ANIMALS, BRIDGE_BLOCKS, FOOD_PRIORITY, FOOD_RESTOCK, LOGS, PICK_DURABILITY, PICK_GROUPS, PICK_TIERS,
-    LOW_FOOD_HEALTH, PICKS, PLANKS, RAW_MEAT, WOODS, can_eat, count_items, needs_food, pick_choices, stock, worn_pick,
+    LOW_FOOD_HEALTH, MEAT_RESERVE, PICKS, PLANKS, RAW_MEAT, WOODS, can_eat, count_items, needs_food,
+    pick_choices, stock, worn_pick,
 )
 from .minerals import (
     MINERAL_COMPANION_ITEMS, MINERAL_DROPS, MINERAL_FACE_REACH, MINERAL_FUEL_RESERVE, MINERAL_SEARCH_LEVEL,
@@ -58,6 +59,7 @@ MINED_DROP_RECOVERY_SECONDS = 8
 MINED_DROP_SETTLE_SECONDS = 0.6
 SURFACE_CLIMB_RETRY_SECONDS = 90
 ORE_APPROACH_RADIUS = 24
+HUNT_SEARCH_RADII = (10, 20, 40, 64)
 SOIL_DROPS = {"grass_block": "dirt", "podzol": "dirt", "dirt": "dirt",
               "coarse_dirt": "coarse_dirt", "rooted_dirt": "rooted_dirt"}
 WORKSTATIONS = {"crafting_table": "工作台", "furnace": "熔炉"}
@@ -258,6 +260,7 @@ class Strategy:
         self.controlled_collection = allow_pickup and enclosed_mining
         self.furnaces = {}
         self.food_batches = {}
+        self.restocking_meat = False
         self.placed_stations = {}
         self.station_stands = {}
         self.used_stations = set()
@@ -309,6 +312,7 @@ class Strategy:
             self.scope = snap.scope
             self.furnaces.clear()
             self.food_batches.clear()
+            self.restocking_meat = False
             self.placed_stations.clear()
             self.station_stands.clear()
             self.used_stations.clear()
@@ -660,6 +664,9 @@ class Strategy:
                 return replace(action, food_supply=True)
             return None
 
+        meat_count = sum(bag[raw] + bag[cooked] for raw, cooked in COOKED_MEAT.items())
+        if meat_count >= MEAT_RESERVE:
+            self.restocking_meat = False
         eligible = [name for name in FOOD_PRIORITY if bag[name] and can_eat(name, snap.status)]
         for name in sorted(eligible, key=RAW_MEAT.__contains__):
             if action := available(Action("use_item", {"item": name, "timeout": 2500},
@@ -694,21 +701,23 @@ class Strategy:
                     self.probe.defer(FOOD_SUPPLY, point, FURNACE_COOK_SECONDS / 2)
                     cooking_here |= has_input and (view[1].get("info") or {}).get("burning") is True
 
-        if (eligible or not needs_food(snap.status)
-                or (cooking_here and snap.status.get("health", 20) > LOW_FOOD_HEALTH)):
+        if eligible or (cooking_here and snap.status.get("health", 20) > LOW_FOOD_HEALTH):
             return None
         raw = next((name for name in FOOD_PRIORITY if name in COOKED_MEAT and bag[name]), None)
-        if raw:
+        if raw and needs_food(snap.status):
             action = await self.smelt(snap, inventory, bag, COOKED_MEAT[raw], 1, (), local_only=True)
             if action := available(action):
                 return action
-        if snap.status.get("food", 20) > FOOD_RESTOCK:
+        needs_supplies = snap.status.get("food", 20) <= FOOD_RESTOCK
+        if meat_count < MEAT_RESERVE and (self.restocking_meat or needs_supplies):
+            action = available(await self.pickup(snap, "@meat")) if self.allow_pickup else None
+            if action is None:
+                action = available(await self.hunt(snap))
+            self.restocking_meat = action is not None
+            if action:
+                return action
+        if not needs_supplies:
             return None
-        if not raw:
-            if self.allow_pickup and (action := available(await self.pickup(snap, "@meat"))):
-                return action
-            if action := available(await self.hunt(snap)):
-                return action
         if bag["wheat"] >= 3:
             return available(await self.need(snap, inventory, bag, "bread", 1))
         return available(await self.gather(snap, inventory, bag, "wheat"))
@@ -3737,22 +3746,26 @@ class Strategy:
         return None
 
     async def hunt(self, snap):
-        result = await self.api.observe("get_entities", {"types": list(ANIMALS), "radius": 10})
-        for animal in result.get("entities", ()):
-            name, ident = animal.get("name"), animal.get("id")
-            pos = position(animal.get("pos"))
-            if (name not in ANIMALS or type(ident) is not int or not pos
-                    or not self.probe.inside(snap, pos, 2) or self.probe.deferred("attack", ident)):
-                continue
-            if math.dist(snap.pos, pos) > 3:
-                if action := await self.move_toward(snap, cell(pos), "沿安全路点靠近食物来源"):
-                    return action
-                continue
-            chase = not self.allow_pickup
-            return Action("attack", {"entity_id": ident, "max_hits": 4, "timeout": 3500,
-                                     "stop_on": ["hurt", "death"], "chase": chase, "feedback": True},
-                          "补充食物", "gain" if chase else "combat", ANIMALS[name],
-                          evidence=cell(pos), target_entity=ident)
+        checked = set()
+        chase = not self.allow_pickup
+        for radius in HUNT_SEARCH_RADII:
+            result = await self.api.observe("get_entities", {"types": list(ANIMALS), "radius": radius})
+            for animal in result.get("entities", ()):
+                name, ident = animal.get("name"), animal.get("id")
+                pos = position(animal.get("pos"))
+                if (name not in ANIMALS or type(ident) is not int or ident in checked or not pos
+                        or not self.probe.inside(snap, pos, 2) or self.probe.deferred("attack", ident)):
+                    continue
+                checked.add(ident)
+                if math.dist(snap.pos, pos) > 3:
+                    action = await self.move_toward(snap, cell(pos), "沿安全路点靠近食物来源")
+                    if action and not self.probe.deferred(action.name, action_key(action)):
+                        return action
+                    continue
+                return Action("attack", {"entity_id": ident, "max_hits": 4, "timeout": 3500,
+                                         "stop_on": ["hurt", "death"], "chase": chase, "feedback": True},
+                              "补充食物", "gain" if chase else "combat", ANIMALS[name],
+                              evidence=cell(pos), target_entity=ident)
         return None
 
 

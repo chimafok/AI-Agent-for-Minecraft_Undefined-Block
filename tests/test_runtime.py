@@ -4911,6 +4911,44 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         direct_collection = await Strategy(api, probe, allow_pickup=False).hunt(snap)
         self.assertEqual((direct_collection.verify, direct_collection.args["chase"]), ("gain", True))
 
+    async def test_hunting_widens_past_unreachable_targets_and_uses_checked_local_steps(self):
+        radii = []
+        near = {"name": "cow", "id": 7, "pos": [7.5, 64, 0.5]}
+        distant = {"name": "pig", "id": 9, "pos": [53.5, 64, 0.5]}
+
+        async def observe(name, args):
+            if name == "get_entities":
+                radii.append(args["radius"])
+                return {"entities": [near] if args["radius"] < 53 else [near, distant]}
+            self.assertEqual(name, "get_block")
+            return {"name": "stone" if args["pos"][1] == 63 else "air"}
+
+        api = SimpleNamespace(session=1, observe=observe)
+        observer = Observer(api)
+        observer.publish({"pos": [0.5, 64, 0.5], "dimension": "overworld", "on_ground": True})
+        snap = observer.latest
+        probe = Probe(api)
+        probe.enter(snap)
+        strategy = Strategy(api, probe)
+        approach = strategy.move_toward
+
+        async def walk(snapshot, point, label):
+            return None if point[0] == 7 else await approach(snapshot, point, label)
+
+        with patch.object(strategy, "move_toward", side_effect=walk) as planned:
+            action = await strategy.hunt(snap)
+        self.assertEqual(radii, [10, 20, 40, 64])
+        self.assertEqual([call.args[1] for call in planned.await_args_list], [(7, 64, 0), (53, 64, 0)])
+        self.assertEqual(action.route["target"], (53, 64, 0))
+        self.assertFalse(action.route["complete"])
+        self.assertEqual(action.evidence, (1, 64, 0))
+
+    async def test_hunting_stops_expanding_at_the_radius_limit(self):
+        api = SimpleNamespace(session=1, observe=AsyncMock(return_value={"entities": []}))
+        strategy = Strategy(api, Probe(api))
+        self.assertIsNone(await strategy.hunt(SimpleNamespace()))
+        self.assertEqual([call.args[1]["radius"] for call in api.observe.await_args_list], [10, 20, 40, 64])
+
     async def test_food_selection_checks_health_and_skips_deferred_foods(self):
         api = SimpleNamespace(session=1)
         probe = Probe(api)
@@ -4923,6 +4961,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(strategy, "smelt", new=AsyncMock(return_value=None)) as smelt, patch.object(
             strategy, "gather", new=AsyncMock(return_value=None),
+        ), patch.object(strategy, "pickup", new=AsyncMock(return_value=None)), patch.object(
+            strategy, "hunt", new=AsyncMock(return_value=None),
         ):
             raw = Counter(beef=1)
             self.assertIsNone(await strategy.supplies(snap, {}, raw))
@@ -4932,6 +4972,33 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await strategy.supplies(snap, {}, raw + Counter(potato=1))).item, "potato")
             snap.status["food"] = 20
             self.assertIsNone(await strategy.supplies(snap, {}, raw))
+
+    async def test_each_food_shortage_rebuilds_the_meat_reserve_from_inventory(self):
+        api = SimpleNamespace(session=1)
+        strategy = Strategy(api, Probe(api), allow_pickup=False)
+        snap = SimpleNamespace(status={"food": 20, "health": 20})
+        hunt_action = Action("attack", {"entity_id": 7}, "补充食物", "gain", "beef")
+        with patch.object(strategy, "hunt", new=AsyncMock(return_value=hunt_action)) as hunt, patch.object(
+            strategy, "smelt", new=AsyncMock(return_value=None),
+        ), patch.object(strategy, "gather", new=AsyncMock(return_value=None)):
+            for _ in range(2):
+                self.assertIsNone(await strategy.supplies(snap, {}, Counter(beef=3)))
+                hunt.assert_not_awaited()
+                snap.status["food"] = 11
+                self.assertEqual((await strategy.supplies(snap, {}, Counter(beef=3))).name, "attack")
+                snap.status["food"] = 20
+                self.assertEqual((await strategy.supplies(snap, {}, Counter(beef=6, cooked_porkchop=1))).name, "attack")
+                self.assertIsNone(await strategy.supplies(snap, {}, Counter(beef=6, cooked_porkchop=2)))
+                self.assertEqual(hunt.await_count, 2)
+                hunt.reset_mock()
+
+            snap.status["food"] = 11
+            self.assertEqual((await strategy.supplies(snap, {}, Counter(beef=3))).name, "attack")
+            hunt.return_value = None
+            snap.status["food"] = 20
+            self.assertIsNone(await strategy.supplies(snap, {}, Counter(beef=4)))
+            self.assertIsNone(await strategy.supplies(snap, {}, Counter(beef=4)))
+            self.assertEqual(hunt.await_count, 2)
 
     async def test_food_supply_waits_for_controls_and_rechecks_health_at_dispatch(self):
         api = SimpleNamespace(session=1, act=AsyncMock())
