@@ -10,9 +10,10 @@ from mc_harness.__main__ import options
 from mc_harness.combat import ATTACK_WINDOW_MS, Combat
 from mc_harness.execution import Executor, HeldMovement, evade_progress, sprint_progress
 from mc_harness.probe import ArrowThreat, Probe, ray_cells
-from mc_harness.safety import ARCHER_EXPOSURE, INCOMING_ARROW, crowded_mining_area, danger, unsafe_destination, urgent_hostile
+from mc_harness.safety import (ARCHER_EXPOSURE, INCOMING_ARROW, counted_threats, crowded_mining_area, danger,
+                               threat_reach, unsafe_destination)
 from mc_harness.strategy import Action, Strategy
-from mc_harness.world import BlazeVolley, BowTiming, Observer, Snapshot
+from mc_harness.world import BlazeVolley, BowTiming, GhastFlight, Observer, Snapshot
 
 
 def mob(ident, distance, name="zombie"):
@@ -63,46 +64,44 @@ class ThreatTests(unittest.TestCase):
         self.assertFalse(unsafe_destination(state, (-2, 64, 0)))
 
     def test_many_distant_mobs_do_not_trigger_emergency(self):
-        self.assertIsNone(urgent_hostile(snapshot(*(mob(i, 10 + i / 10) for i in range(40)))))
+        self.assertFalse(counted_threats(snapshot(*(mob(i, 10 + i / 10) for i in range(40))), Probe(None)))
 
-    def test_many_borderline_mobs_cannot_raise_the_group_bonus_indefinitely(self):
-        self.assertIsNone(urgent_hostile(snapshot(*(mob(i, 4.3) for i in range(40)))))
+    def test_group_size_does_not_extend_individual_threat_range(self):
+        self.assertFalse(counted_threats(snapshot(mob(1, 4), mob(2, 4), mob(3, 4)), Probe(None)))
+        self.assertEqual(len(counted_threats(snapshot(mob(1, 3.4), mob(2, 3.4), mob(3, 3.4)), Probe(None))), 3)
 
-    def test_close_group_can_change_the_decision(self):
-        self.assertIsNone(urgent_hostile(snapshot(mob(1, 4), mob(2, 4))))
-        self.assertIsNotNone(urgent_hostile(snapshot(mob(1, 4), mob(2, 4), mob(3, 4))))
-
-    def test_highest_pressure_can_come_from_farther_mob(self):
+    def test_farther_creeper_can_still_be_in_threat_range(self):
         zombie = mob(1, 4)
         creeper = mob(2, 5.5, "creeper")
-        self.assertEqual(urgent_hostile(snapshot(zombie, creeper, nearest_hostile=zombie)), creeper)
+        ranked = counted_threats(snapshot(zombie, creeper, nearest_hostile=zombie), Probe(None))
+        self.assertEqual([row[3] for row in ranked], [creeper])
 
-    def test_neutral_mobs_and_duplicate_ids_do_not_raise_pressure(self):
-        zombie = mob(1, 3.75)
+    def test_neutral_mobs_and_duplicate_ids_do_not_increase_count(self):
+        zombie = mob(1, 3.25)
         state = snapshot(zombie, mob(2, 1, "enderman"), mob(3, 1, "piglin"), nearest_hostile=zombie)
-        self.assertIsNone(urgent_hostile(state))
+        self.assertEqual([row[2] for row in counted_threats(state, Probe(None))], [1])
 
-    def test_low_health_and_environment_still_trigger_emergency(self):
-        self.assertIsNotNone(urgent_hostile(snapshot(mob(1, 5), health=8)))
+    def test_low_health_does_not_expand_threat_range_and_environment_still_triggers(self):
+        self.assertFalse(counted_threats(snapshot(mob(1, 5), health=8), Probe(None)))
         self.assertEqual(danger(snapshot(in_lava=True), Probe(None)), "岩浆或着火")
         self.assertEqual(danger(snapshot(submerged=True, oxygen=8), Probe(None)), "缺氧")
 
     def test_immediate_threat_from_status_without_entity_scan(self):
         current = {"id": 7, "name": "creeper", "dist": 0}
-        self.assertEqual(urgent_hostile(snapshot(nearest_hostile=current)), current)
+        self.assertEqual(counted_threats(snapshot(nearest_hostile=current), Probe(None))[0][3], current)
 
     def test_night_detects_near_level_creepers_and_spiders_earlier(self):
         for hostile in (mob(1, 8.5, "creeper"), mob(2, 6, "spider")):
             with self.subTest(name=hostile["name"]):
-                self.assertIsNone(urgent_hostile(snapshot(hostile, is_day=True)))
-                self.assertEqual(urgent_hostile(snapshot(hostile, is_day=False)), hostile)
+                self.assertFalse(counted_threats(snapshot(hostile, is_day=True), Probe(None)))
+                self.assertEqual(counted_threats(snapshot(hostile, is_day=False), Probe(None))[0][3], hostile)
                 elevated = {**hostile, "pos": [hostile["dist"], 67, 0]}
-                self.assertIsNone(urgent_hostile(snapshot(elevated, is_day=False)))
+                self.assertFalse(counted_threats(snapshot(elevated, is_day=False), Probe(None)))
 
     def test_night_skeleton_can_be_dangerous_across_a_ledge(self):
         skeleton = {**mob(1, 5, "skeleton"), "pos": [3, 60, 0]}
-        self.assertEqual(urgent_hostile(snapshot(skeleton, is_day=False)), skeleton)
-        self.assertIsNone(urgent_hostile(snapshot(skeleton, is_day=True)))
+        self.assertEqual(threat_reach(snapshot(skeleton, is_day=False), "skeleton", skeleton["pos"]), 8)
+        self.assertEqual(threat_reach(snapshot(skeleton, is_day=True), "skeleton", skeleton["pos"]), 3.5)
 
 
 class MiningShelterTests(unittest.IsolatedAsyncioTestCase):
@@ -185,19 +184,15 @@ class MiningShelterTests(unittest.IsolatedAsyncioTestCase):
         await self.probe.refresh_mining_shelter(self.snap)
         self.observe.assert_not_awaited()
 
-    async def test_unknown_passage_temporarily_pauses_but_close_mob_is_urgent(self):
+    async def test_unknown_passage_does_not_exclude_a_mob_in_threat_range(self):
         self.openings.add((1, 65, 0))
         self.unknown.add((1, 64, 0))
         distant = {**self.zombie, "pos": [3.75, 64, 0.5]}
         snap = replace(self.snap, hostiles=(distant,))
         await self.probe.refresh_mining_shelter(snap)
-        self.assertTrue(self.probe.waiting_for_mining_shelter(snap))
-        key, _ = self.probe.shelter_wait
-        self.probe.shelter_wait = key, time.monotonic() - 2
-        self.assertFalse(self.probe.waiting_for_mining_shelter(snap))
+        self.assertEqual(danger(snap, self.probe), "附近有敌对生物")
         close = replace(snap, hostiles=({**self.zombie, "pos": [2.5, 64, 0.5]},))
         await self.probe.refresh_mining_shelter(close)
-        self.assertFalse(self.probe.waiting_for_mining_shelter(close))
         self.assertEqual(danger(close, self.probe), "附近有敌对生物")
 
     async def test_reachable_distant_mob_does_not_hide_the_separation_proof(self):
@@ -209,13 +204,12 @@ class MiningShelterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(danger(snap, self.probe))
         self.assertTrue(await self.probe.preserves_mining_shelter(snap, (-1, 64, 0)))
 
-    async def test_warden_and_recent_arrow_damage_keep_their_priority(self):
+    async def test_warden_is_counted_and_a_previous_arrow_hit_does_not_force_retreat(self):
         await self.probe.refresh_mining_shelter(self.snap)
         warden = {**self.creeper, "id": 9, "name": "warden"}
         self.assertEqual(danger(replace(self.snap, hostiles=(*self.snap.hostiles, warden)), self.probe),
                          "附近有敌对生物")
-        self.assertEqual(danger(replace(self.snap, arrow_hit=(7, self.snap.pos)), self.probe),
-                         "正在遭受远程射击")
+        self.assertIsNone(danger(replace(self.snap, arrow_hit=(7, self.snap.pos)), self.probe))
 
 
 class CombatTests(unittest.IsolatedAsyncioTestCase):
@@ -225,7 +219,7 @@ class CombatTests(unittest.IsolatedAsyncioTestCase):
         self.observer = Observer(self.api, clock=lambda: self.now)
         self.probe = Probe(self.api)
         self.strategy = Strategy(self.api, self.probe)
-        self.combat = Combat(self.observer, self.probe, self.strategy, "zombie", clock=lambda: self.now)
+        self.combat = Combat(self.probe, self.strategy, "zombie", clock=lambda: self.now)
         self.initial = self.publish(mob(7, 3.05))
         self.probe.enter(self.initial)
         self.combat.enter(self.initial)
@@ -249,13 +243,83 @@ class CombatTests(unittest.IsolatedAsyncioTestCase):
                                        "timeout": ATTACK_WINDOW_MS, "stop_on": []})
         self.assertTrue(self.combat.can_continue(self.initial, attack))
         self.now += 0.1
-        second = self.publish(mob(7, 2.1), mob(8, 2.3, "spider"))
-        self.assertFalse(self.combat.can_continue(second, attack, in_flight=True))
+        second = self.publish(mob(7, 3.05), mob(8, 2.3, "spider"))
+        self.assertTrue(self.combat.can_continue(second, attack, in_flight=True))
+        crowded = self.publish(*second.hostiles, mob(9, 3.2))
+        self.assertFalse(self.combat.can_continue(crowded, attack, in_flight=True))
 
-    async def test_close_melee_backs_off_only_on_a_verified_exit(self):
+    async def test_engagement_counts_threat_reach_and_checks_health_and_main_hand(self):
+        self.combat.goal = None
+        await self.arm()
+        sword = {"name": "diamond_sword"}
+        nearby = (mob(7, 2.9), mob(8, 2.8))
+        third = self.publish(*nearby, mob(9, 8), health=12, held=sword)
+        self.assertEqual(len(self.combat.threats(third)), 2)
+        self.assertIsNotNone(await self.combat.engage(third, {"held": sword}))
+        archer = self.publish(*nearby, mob(9, 8, "skeleton"), health=12, held=sword)
+        self.assertEqual(len(self.combat.threats(archer)), 3)
+        self.assertIsNone(await self.combat.engage(archer, {"held": sword}))
+        self.probe.isolated_mobs = lambda *_: {9}
+        isolated = self.publish(*nearby, mob(9, 3), health=12, held=sword)
+        self.assertEqual(len(self.combat.threats(isolated)), 2)
+        low = self.publish(*nearby, health=11, held=sword)
+        self.assertIsNone(await self.combat.engage(low, {"held": sword}))
+        unarmed = self.publish(*nearby, health=12, held=None)
+        self.assertIsNone(await self.combat.engage(unarmed, {"held": sword}))
+
+    async def test_combat_can_approach_in_a_mine_until_the_landing_would_add_a_third_threat(self):
+        near = (mob(7, 3.8), mob(8, 4.7))
+        held = {"name": "stone_axe"}
+        standing = {"pos": (0.5, 64, 0.5), "health": 12, "held": held}
+        snap = self.publish(*near, **standing)
+        landing = (1, 64, 0)
+        args = {"forward": True, "yaw": -1.57, "ms": 200, "wait": False}
+        self.strategy.passage_rooms.add((0, 64, 0))
+        self.probe.evade_args = AsyncMock(side_effect=lambda _, point: args if point == landing else None)
+        executor = Executor(self.api, self.observer, self.probe, None, self.strategy, combat=self.combat)
+
+        action = await self.combat.engage(snap, {"held": held})
+        self.assertEqual((action.verify, action.evidence), ("evade", landing))
+        self.assertEqual(len(self.combat.threats(snap, point=landing)), 2)
+        self.assertTrue(self.combat.can_continue(snap, action))
+        self.assertTrue(await executor.precheck(action, snap))
+        self.assertFalse(await executor.precheck(replace(action, target_entity=None), snap))
+
+        for third in (mob(9, 4.9), mob(9, 15, "skeleton")):
+            with self.subTest(third=third["name"]):
+                crowded = self.publish(*near, third, **standing)
+                self.assertEqual(len(self.combat.threats(crowded)), 1)
+                self.assertEqual(len(self.combat.threats(crowded, point=landing)), 3)
+                self.assertFalse(self.combat.can_continue(crowded, action))
+
+    async def test_ordinary_melee_can_swing_after_a_short_guard(self):
+        self.combat.goal = None
+        await self.arm()
+        inventory = {"held": {"name": "diamond_sword"}, "offhand": {"name": "shield"}}
+        guard = await self.combat.engage(self.initial, inventory)
+        self.assertEqual((guard.verify, guard.purpose), ("shield", "engagement_guard"))
+        self.combat.guard_ready = True
+        attack = await self.combat.engage(self.initial, inventory)
+        self.assertEqual((attack.verify, attack.args["max_hits"]), ("target_attack", 1))
+
+    def test_retreat_can_reflect_one_already_reachable_fireball(self):
+        snap = self.publish(mob(7, 12, "ghast"), health=11, held=None)
+        flight = GhastFlight(self.now, 44, 7, (3, 65, 0), (-1, 0, 0), 2.9, (-1.57, 0.05), True)
+        self.combat.start_retreat()
+        self.assertEqual(self.combat.reflect_fireball(flight, emergency=True).projectile, 44)
+        self.combat.retreat_reflected = True
+        self.combat.start_retreat()
+        self.assertIsNone(self.combat.reflect_fireball(replace(flight, ident=45), emergency=True))
+        self.combat.finish_retreat()
+        self.assertIsNotNone(self.combat.reflect_fireball(replace(flight, ident=45), emergency=True))
+
+    async def test_close_melee_attacks_first_and_backs_off_on_a_verified_exit_during_cooldown(self):
         snap = self.publish(mob(7, 2.1))
+        self.probe.dropped_items = AsyncMock(return_value=[])
         controls = {"forward": True, "yaw": 1.57, "ms": 180, "wait": False}
         self.probe.evade_args = AsyncMock(side_effect=lambda _, point: controls if point == (-1, 64, 0) else None)
+        self.assertEqual((await self.combat.engage(snap, {"held": {"name": "iron_sword"}})).verify, "target_attack")
+        self.combat.next_swing = 1
         action = await self.combat.engage(snap, {"held": {"name": "iron_sword"}})
         self.assertEqual((action.verify, action.evidence, action.target_entity), ("evade", (-1, 64, 0), 7))
         self.probe.evade_args.return_value = None
@@ -264,7 +328,7 @@ class CombatTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_hazard_window_has_one_swing_and_keeps_weapon_cooldown(self):
         await self.arm()
-        snap = self.publish(mob(7, 3.05), health=14)
+        snap = self.publish(mob(7, 2.8), health=12)
         action = await self.combat.engage(snap, {"held": {"name": "iron_axe"}})
         self.assertEqual((action.args["max_hits"], action.args["timeout"]), (1, 450))
         self.combat.attack_receipt(action, snap, {"interval_ms": 1111, "ms": 41, "hit_log": [
@@ -310,21 +374,22 @@ class CombatTests(unittest.IsolatedAsyncioTestCase):
         self.probe.floor_check = AsyncMock(return_value=SimpleNamespace(safe=True))
         self.probe.dropped_items = AsyncMock(return_value=[])
         ghast = mob(7, 12, "ghast")
-        snap = self.publish(ghast)
+        sword = {"name": "diamond_sword"}
+        snap = self.publish(ghast, held=sword)
         aim = await self.combat.engage(snap, {})
         self.assertEqual((aim.name, aim.target_entity, aim.args["y"]), ("look", 7, 66))
         event = {"type": "ghast_flight", "id": 44, "t": 10_000, "shooter": 7, "pos": [3, 65, 0],
                  "direction": [-1, 0, 0], "distance": 2.9, "aim": [-1.57, 0.05]}
         with patch("mc_harness.world.time.time", return_value=10):
             self.assertTrue(self.observer.track_ghast(event, snap))
-            snap = self.publish(ghast)
+            snap = self.publish(ghast, held=sword)
             action = await self.combat.engage(snap, {})
             self.assertEqual((action.name, action.verify, action.projectile), ("control", "ghast_deflect", 44))
             self.assertFalse(self.combat.reflection_receipt(action, snap, {"hits": [{"entity": {"id": 45, "name": "fireball"}}]}))
             self.assertTrue(self.combat.reflection_receipt(action, snap, {"hits": [{"entity": {"id": 44, "name": "fireball"}}]}))
             self.assertTrue(self.observer.track_ghast(
                 {"type": "ghast_reflection_kill", "id": 7, "t": 10_000, "projectile": 44, "pos": [12, 64, 0]}, snap))
-        death = self.publish(ghast)
+        death = self.publish(ghast, held=sword)
         self.assertIsNone(await self.combat.engage(death, {}))
         self.probe.dropped_items.return_value = [{"id": 50, "item": "ghast_tearx1", "pos": [12, 64, 0]}]
         self.assertEqual(await self.combat.kill_result(death), "目标完成")
@@ -411,7 +476,7 @@ class CombatTests(unittest.IsolatedAsyncioTestCase):
         action = self.combat.defend_blaze(inventory, guard)
         self.assertEqual((action.verify, action.target_entity), ("shield", 7))
         self.assertGreater(action.args["ms"], 1500)
-        self.combat.blaze_guarded_until = guard.until
+        self.combat.blaze_guarded_until[guard.shooter] = guard.until
         self.now = 4.0
         cooled = replace(self.initial, blazes={7: BlazeVolley(3.9, fired_at=3.6, shots=3)})
         self.assertTrue(self.combat.can_continue(cooled, attack))
@@ -430,7 +495,7 @@ class CombatTests(unittest.IsolatedAsyncioTestCase):
         for state in ({**protected, "in_lava": True}, {**protected, "health": 10}):
             self.assertFalse(self.combat.can_continue(replace(self.initial, status=state), attack))
 
-    async def test_bow_window_interrupts_attack_and_prefers_shield_or_cover(self):
+    async def test_bow_window_interrupts_attack_and_prefers_shield_or_lateral_dodge(self):
         self.combat.goal = "skeleton"
         initial = self.publish(mob(7, 2.1, "skeleton"), pos=(0.5, 64, 0.5))
         self.initial = initial
@@ -450,8 +515,8 @@ class CombatTests(unittest.IsolatedAsyncioTestCase):
         self.probe.evade_args.side_effect = lambda _, point: {"ms": 230 * abs(point[2])}
         shot = self.combat.bow_shot(draw)
         movement = await self.combat.defend_bow(draw, {}, shot)
-        self.assertEqual((movement.summary, movement.evidence), ("向掩体放箭前横移", (0, 64, 2)))
-        self.combat.bow_handled = shot
+        self.assertEqual((movement.summary, movement.evidence), ("放箭前横移", (0, 64, -2)))
+        self.combat.bow_handled[shot.shooter] = shot
         self.assertTrue(self.combat.can_continue(draw, attack))
         self.assertEqual(self.combat.target, 7)
 
@@ -476,7 +541,7 @@ class CombatTests(unittest.IsolatedAsyncioTestCase):
                          ("equip", {"item": "shield", "slot": "off-hand"}, 7))
         self.assertTrue(self.combat.can_continue(self.initial, action))
 
-    async def test_dodge_prefers_verified_cover_and_keeps_active_target(self):
+    async def test_dodge_uses_short_lateral_move_and_keeps_active_target(self):
         initial = self.publish(mob(7, 2.1), pos=(0.5, 64, 0.5))
         self.initial = initial
         attack = await self.arm()
@@ -485,7 +550,7 @@ class CombatTests(unittest.IsolatedAsyncioTestCase):
         self.probe.evade_args.side_effect = lambda _, point: (None if point[2] < 0 else {"ms": 250})
         self.assertFalse(self.combat.can_continue(current, attack, in_flight=True))
         action = await self.combat.dodge_arrow(current, self.probe.incoming_arrow(current))
-        self.assertEqual((action.summary, action.evidence, action.target_entity), ("向掩体横移躲箭", (0, 64, 2), 11))
+        self.assertEqual((action.summary, action.evidence, action.target_entity), ("横移躲箭", (0, 64, 1), 11))
         self.assertEqual(self.combat.target, attack.target_entity)
         self.assertTrue(self.combat.can_continue(initial, attack))
 
@@ -502,26 +567,30 @@ class CombatTests(unittest.IsolatedAsyncioTestCase):
         self.now = 2.6
         self.assertFalse(self.combat.can_continue(self.publish(mob(7, 4.5)), attack, in_flight=True))
 
-    async def test_damage_must_be_attributed_and_continue_above_low_health_threshold(self):
+    async def test_damage_during_counted_encounter_only_forces_retreat_below_health_threshold(self):
         attack = await self.arm()
         self.now += 0.1
         hurt = self.publish(mob(7, 3.05), health=17)
-        self.assertFalse(self.combat.can_continue(hurt, attack))
+        self.assertTrue(self.combat.can_continue(hurt, attack))
         self.assertTrue(self.combat.can_continue(hurt, attack, in_flight=True))
-        self.observer.danger += 1
-        self.observer._hurt_events.append((hurt.scope, self.observer.danger, 7, 17, self.now))
         self.assertTrue(self.combat.can_continue(self.publish(mob(7, 3.05), health=17), attack))
         self.now += 0.1
-        low = self.publish(mob(7, 3.05), health=10)
+        low = self.publish(mob(7, 3.05), health=11)
         self.assertFalse(self.combat.can_continue(low, attack, in_flight=True))
         self.now += 0.6
         unknown = self.publish(mob(7, 3.05), health=15)
-        self.assertFalse(self.combat.can_continue(unknown, attack, in_flight=True))
+        self.assertTrue(self.combat.can_continue(unknown, attack, in_flight=True))
+        outside = self.publish(mob(7, 5), health=14)
+        self.assertIsNone(self.combat.interrupted_by(outside))
 
-    async def test_stalled_creeper_fallback_recognizes_offhand_shield(self):
+    async def test_creeper_uses_a_checked_exit_before_offhand_shield(self):
         close = self.publish(mob(8, 2.4, "creeper"))
-        self.combat.stalled = True
-        action = await self.combat.retreat_action(close, {"offhand": {"name": "shield"}}, "附近有敌对生物")
+        equipment = {"offhand": {"name": "shield"}}
+        escape = Action("control", {}, "撤退", "evade", emergency=True, evidence=(-3, 64, 0))
+        with patch.object(self.strategy, "retreat_from_hostiles", return_value=escape):
+            self.assertIs(await self.combat.retreat_action(close, equipment, "附近有敌对生物"), escape)
+        with patch.object(self.strategy, "retreat_from_hostiles", return_value=None):
+            action = await self.combat.retreat_action(close, equipment, "附近有敌对生物")
         self.assertEqual((action.verify, action.args["ms"], action.target_entity), ("shield", 1600, 8))
 
     async def test_twice_stalled_blocks_exit_at_the_same_origin(self):
@@ -531,13 +600,11 @@ class CombatTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.combat.retreat_progress(self.initial, after, moving)[2])
         self.assertIn(((0, 64, 0), (-1, 0, 0)), self.combat.blocked_edges)
 
-    async def test_retreat_continues_after_leaving_initial_danger_radius(self):
-        self.combat.start_retreat(self.initial, "附近有敌对生物")
+    async def test_retreat_does_not_extend_enemy_count_beyond_threat_range(self):
+        self.combat.start_retreat()
         outside_initial_range = self.publish(mob(7, 6))
         self.assertIsNone(danger(outside_initial_range, self.probe))
-        self.assertTrue(self.combat.still_pursued(outside_initial_range))
-        self.assertTrue(self.combat.still_pursued(self.publish(mob(7, 9.5))))
-        self.assertFalse(self.combat.still_pursued(self.publish(mob(7, 10.1))))
+        self.assertFalse(self.combat.threats(outside_initial_range))
 
     async def test_short_retreat_checks_progress_once_before_the_press_expires(self):
         self.api.act = AsyncMock(return_value={"held": ["forward"]})
@@ -567,23 +634,10 @@ class CombatTests(unittest.IsolatedAsyncioTestCase):
 
         self.api.observe = flat_world
         snap = self.publish(mob(7, 2.1), pos=[0.5, 64, 0.5], is_day=True, food=20)
-        self.combat.start_retreat(snap, "附近有敌对生物")
+        self.combat.start_retreat()
         action = await self.combat.retreat_action(snap, {}, "附近有敌对生物")
         self.assertEqual(action.verify, "sprint")
         self.assertGreater(action.args["ms"], 500)
-
-    async def test_cover_wait_requires_distinct_scans_and_known_screening(self):
-        self.combat.start_retreat(self.initial, ARCHER_EXPOSURE)
-        self.probe.archer_lanes = lambda snap: [(7, (0, 64, 5), None)]
-        self.now = 1
-        self.assertFalse(self.combat.safe_to_resume(self.publish()))
-        self.probe.archer_lanes = lambda snap: [(7, (0, 64, 5), False)]
-        self.now = 2
-        safe = self.publish()
-        self.assertFalse(self.combat.safe_to_resume(safe))
-        self.now = 5
-        self.assertFalse(self.combat.safe_to_resume(safe))
-        self.assertTrue(self.combat.safe_to_resume(self.publish()))
 
     async def test_killed_receipt_requires_new_local_drop(self):
         attack = await self.arm()
@@ -597,6 +651,18 @@ class CombatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.combat.kill_result(self.initial), "击杀待确认")
         self.probe.dropped_items.return_value = [old, {**old, "id": 11}]
         self.assertEqual(await self.combat.kill_result(self.initial), "目标完成")
+
+    async def test_single_swing_can_use_correlated_lan_death_and_new_drop(self):
+        attack = await self.arm()
+        self.combat.attack_receipt(attack, self.initial, {"killed": False, "hit_log": [
+            {"entity_id": 7, "dist": 2.1, "target_pos": [2, 64, 0]}]})
+        self.now += 0.2
+        gone = self.publish()
+        self.assertIsNone(await self.combat.engage(gone, {"held": {"name": "diamond_sword"}}))
+        self.assertIsNone(await self.combat.kill_result(gone))
+        self.probe.dropped_items.return_value = [{"id": 11, "item": "rotten_fleshx1", "pos": [3, 64, 0]}]
+        confirmed = replace(gone, defeated={7: (self.now, (3, 64, 0))})
+        self.assertEqual(await self.combat.kill_result(confirmed), "目标完成")
 
     async def test_reconnect_releases_held_retreat(self):
         action = Action("control", {"forward": True, "yaw": 0}, "撤离", "evade",
@@ -685,7 +751,7 @@ class CombatTests(unittest.IsolatedAsyncioTestCase):
 
 
 class EmergencyChannelTests(unittest.IsolatedAsyncioTestCase):
-    async def test_open_archer_triggers_early_and_confirmed_cover_wins_over_distant_escape(self):
+    async def test_archer_ray_is_detected_but_cover_does_not_win_over_escape(self):
         wall = {(2, 65, 2)}
 
         async def observe(name, args):
@@ -700,7 +766,7 @@ class EmergencyChannelTests(unittest.IsolatedAsyncioTestCase):
         api = SimpleNamespace(session=1, observe=observe)
         probe = Probe(api)
         probe.enter(current)
-        self.assertIsNone(danger(current, probe))
+        self.assertEqual(danger(current, probe), "附近有敌对生物")
         source = (archer[0], archer[1] + 1.65, archer[2])
         samples = {point for x, y, z in (bot, behind_wall) for height in (1.0, 1.55)
                    for point in ray_cells((x, y + height, z), source)}
@@ -708,7 +774,7 @@ class EmergencyChannelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(danger(current, probe), ARCHER_EXPOSURE)
         action = await Strategy(api, probe).recover(current, {}, ARCHER_EXPOSURE)
         self.assertEqual((action.name, action.evidence, action.summary),
-                         ("control", (0, 64, 2), "向近处掩体撤离"))
+                         ("control", (0, 64, 9), "沿已核对路段疾跑，避开射线"))
         covered = snapshot(*current.hostiles, pos=behind_wall, is_day=False, on_ground=True)
         self.assertIsNone(danger(covered, probe))
         executor = Executor(api, None, probe, None, None)
@@ -780,7 +846,7 @@ class EmergencyChannelTests(unittest.IsolatedAsyncioTestCase):
         action = await strategy.recover(current, {"items": []}, "附近有敌对生物")
         self.assertEqual(action.evidence, (-1, 64, 0))
 
-    async def test_night_escape_can_use_a_verified_downhill_step_after_hurt(self):
+    async def test_night_escape_can_use_a_verified_downhill_step(self):
         step = (-1, 63, 0)
         clearance = (-1, 65, 0)
         blocks = {(-1, 62, 0): "stone", (0, 63, 0): "stone"}
@@ -793,13 +859,13 @@ class EmergencyChannelTests(unittest.IsolatedAsyncioTestCase):
         current = snapshot(mob(1, 3.6), pos=(0.5, 64, 0.5), is_day=False, on_ground=True)
         probe.enter(current)
         strategy = Strategy(api, probe)
-        action = await strategy.recover(current, {"items": []}, "受伤")
+        action = await strategy.recover(current, {"items": []}, "附近有敌对生物")
         self.assertEqual((action.name, action.verify, action.evidence), ("control", "evade", step))
         blocks[clearance] = "stone"
         probe.invalidate()
         self.assertIsNone(await strategy.recover(current, {"items": []}, "附近有敌对生物"))
 
-    async def test_close_melee_threat_gets_one_hit_before_retreat_and_creeper_does_not(self):
+    async def test_retreat_from_close_enemy_does_not_dispatch_a_swing(self):
         strategy = Strategy(None, Probe(None))
         creeper = snapshot(mob(3, 4, "creeper"), is_day=False, on_ground=True)
         retreat = Action("move_to", {}, "撤退", "move", emergency=True, evidence=(-1, 64, 0))
@@ -807,63 +873,44 @@ class EmergencyChannelTests(unittest.IsolatedAsyncioTestCase):
             for ident, name in enumerate(("spider", "zombie"), 1):
                 current = snapshot(mob(ident, 2, name), is_day=False, on_ground=True)
                 action = await strategy.recover(current, {"held": {"name": "stone_sword"}}, "附近有敌对生物")
-                self.assertEqual((action.name, action.target_entity, action.args["hit"]), ("control", ident, True))
-                strategy.probe.defer("defensive_hit", (), 0.5)
-                self.assertIs(await strategy.recover(current, {"held": {"name": "stone_sword"}}, "附近有敌对生物"), retreat)
-                strategy.probe.defer("defensive_hit", (), 0)
+                self.assertIs(action, retreat)
             self.assertIs(await strategy.recover(creeper, {}, "附近有敌对生物"), retreat)
         clear_lane = Action("control", {}, "疾跑", "sprint", emergency=True, evidence=(-7, 64, 0))
         current = snapshot(mob(4, 2, "spider"), is_day=False, on_ground=True)
         with patch.object(strategy, "retreat_from_hostiles", return_value=clear_lane):
             self.assertIs(await strategy.recover(current, {}, "附近有敌对生物"), clear_lane)
 
-    async def test_trapped_bot_hits_nearest_reachable_hostile_without_chasing(self):
+    async def test_trapped_retreat_does_not_swing_and_can_block_a_creeper(self):
         probe = Probe(None)
         strategy = Strategy(None, probe)
         current = snapshot(mob(3, 2.6, "skeleton"), mob(2, 1.8, "spider"), mob(1, 1.2, "creeper"),
                            is_day=False, on_ground=True)
         with (patch.object(strategy, "retreat_from_hostiles", return_value=None),
               patch.object(strategy, "immediate_escape", return_value=None)):
-            hit = await strategy.recover(current, {}, "附近有敌对生物")
-            self.assertEqual((hit.name, hit.target_entity), ("control", 2))
-            self.assertNotIn("hit_interval_ms", hit.args)
-            self.assertNotIn("forward", hit.args)
-            self.assertLess(hit.args["pitch"], 0)
-            executor = Executor(None, None, probe, None, strategy)
-            self.assertFalse(await executor.verify(hit, {}, {"hits": [{"entity": None}]}, current))
-            self.assertFalse(await executor.verify(hit, {}, {"hits": [{"entity": {"id": 3}}]}, current))
-            self.assertTrue(await executor.verify(hit, {}, {"hits": [{"entity": {"id": 2}}]}, current))
-            probe.defer("defensive_hit", 2, 0.5)
-            next_hit = await strategy.recover(current, {}, "附近有敌对生物")
-            self.assertEqual(next_hit.target_entity, 3)
-            probe.defer("defensive_hit", 3, 0.5)
             self.assertIsNone(await strategy.recover(current, {}, "附近有敌对生物"))
-            three = snapshot(*current.hostiles, mob(4, 2, "zombie"), is_day=False, on_ground=True)
-            third = await strategy.recover(three, {}, "附近有敌对生物")
-            self.assertEqual(third.target_entity, 4)
-            crowd = snapshot(*(mob(10 + i, 1 + i / 10) for i in range(12)), is_day=False, on_ground=True)
-            fastest = await strategy.recover(crowd, {}, "附近有敌对生物")
-            self.assertNotIn("hit_interval_ms", fastest.args)
             shield = await strategy.recover(current, {"items": [{"name": "shield", "count": 1}]}, "附近有敌对生物")
             self.assertEqual(shield.target_entity, 1)
 
-    async def test_urgent_escape_does_not_wait_for_terrain_and_avoids_cached_lava(self):
+    async def test_retreat_fallback_at_eleven_health_uses_cached_terrain_and_avoids_lava(self):
         async def observe(*args):
             self.fail("危急短冲不能同步查询方块")
 
         api = SimpleNamespace(session=1, observe=observe)
         probe = Probe(api)
-        current = snapshot(mob(1, 2.9, "creeper"), pos=(0.5, 64, 0.5), health=4,
-                           is_day=False, on_ground=True, food=20)
+        current = snapshot(mob(1, 2.9), pos=(0.5, 64, 0.5), health=11, held={"name": "stone_axe"},
+                           is_day=True, on_ground=True, food=20)
         probe.enter(current)
+        probe.walked.extend(((-1, 64, 0), (-2, 64, 0), (0, 64, 1), (0, 64, 2)))
         strategy = Strategy(api, probe)
-        action = await strategy.recover(current, {}, "附近有敌对生物")
-        self.assertEqual((action.verify, action.evidence, action.args["wait"]), ("burst", (-1, 64, 0), False))
-        self.assertTrue(await Executor(api, None, probe, None, strategy).precheck(action, current))
-        probe.cache[(current.scope, (-1, 63, 0))] = (float("inf"), {"name": "lava"})
-        action = await strategy.recover(current, {}, "附近有敌对生物")
-        self.assertEqual(action.verify, "burst")
-        self.assertNotEqual(action.evidence, (-1, 64, 0))
+        combat = Combat(probe, strategy)
+        self.assertTrue(combat.must_retreat(current, combat.threats(current)))
+        with patch.object(strategy, "retreat_from_hostiles", return_value=None):
+            action = await combat.retreat_action(current, {}, "附近有敌对生物")
+            self.assertEqual((action.verify, action.evidence, action.args["wait"]), ("burst", (-1, 64, 0), False))
+            self.assertTrue(await Executor(api, None, probe, None, strategy).precheck(action, current))
+            probe.cache[(current.scope, (-1, 63, 0))] = (float("inf"), {"name": "lava"})
+            action = await combat.retreat_action(current, {}, "附近有敌对生物")
+            self.assertEqual((action.verify, action.evidence), ("burst", (0, 64, 1)))
 
     async def test_evade_can_cover_three_checked_blocks_on_one_press(self):
         async def observe(name, args):
@@ -903,7 +950,8 @@ class EmergencyChannelTests(unittest.IsolatedAsyncioTestCase):
             probe = Probe(api)
             probe.enter(current)
             reason = danger(current, probe)
-            self.assertEqual(reason, "正在遭受远程射击")
+            self.assertEqual(reason, "附近有敌对生物")
+            self.assertEqual(current.arrow_hit[0], 7)
             move = await Strategy(api, probe).recover(current, {}, reason)
             self.assertEqual((move.name, move.verify, move.evidence[0]), ("control", "sprint", 0))
             self.assertGreater(abs(move.evidence[2]), 1)
@@ -967,9 +1015,7 @@ class EmergencyChannelTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(action.args["jump"])
         blocks[ceiling] = "stone"
         probe.invalidate()
-        hit = await strategy.recover(current, {"items": []}, "附近有敌对生物")
-        self.assertEqual(hit.verify, "defensive_hit")
-        self.assertNotIn("hit_interval_ms", hit.args)
+        self.assertIsNone(await strategy.recover(current, {"items": []}, "附近有敌对生物"))
 
     async def test_damage_stops_normal_action_even_if_entities_are_distant(self):
         stopped = asyncio.Event()

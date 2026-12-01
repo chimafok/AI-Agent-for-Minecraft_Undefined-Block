@@ -9,7 +9,7 @@ from itertools import chain, islice, product
 
 from .api import GameError
 from .minerals import MINE_ORES
-from .safety import nearby_archers, urgent_hostile
+from .safety import nearby_archers
 from .world import ARROW_FLIGHT_MAX_AGE, cell, position, stand_position
 
 AIR = {"air", "cave_air", "void_air"}
@@ -49,7 +49,6 @@ WAYPOINT_RANGE = 0.3
 SPRINT_MIN_STEPS = 3
 SPRINT_MAX_STEPS = 9
 EVADE_MAX_STEPS = 3
-COVER_REACH = 5
 COVER_BLOCKS = {"bricks", "stone_bricks", "mossy_stone_bricks", "deepslate_bricks",
                 "deepslate_tiles", "smooth_stone", "packed_mud", "mud_bricks", "blackstone"}
 CARDINAL = ((1, 0), (-1, 0), (0, 1), (0, -1))
@@ -59,7 +58,6 @@ MINING_SHELTER_REFRESH = 0.75
 MINING_SHELTER_AGE = 1.5
 MINING_SHELTER_TIMEOUT = 0.65
 MINING_SHELTER_STAND_STEPS = 3
-MINING_SHELTER_WAIT = 1.2
 WALL_MOVERS = {
     "zombie", "husk", "drowned", "zombie_villager", "spider", "cave_spider",
     "creeper", "skeleton", "stray", "bogged", "parched", "wither_skeleton", "pillager",
@@ -186,7 +184,6 @@ class Probe:
         self.mining_shelter_enabled = False
         self.mining_shelter = None
         self.mining_shelter_lock = asyncio.Lock()
-        self.shelter_wait = None
         self.cube_requested = asyncio.Event()
 
     def enter(self, snap):
@@ -205,7 +202,6 @@ class Probe:
             self.visited_stands.clear()
             self.torches.clear()
             self.mining_shelter = None
-            self.shelter_wait = None
 
     def remember_stand(self, snap):
         if (snap.status.get("on_ground") and not snap.status.get("in_water")
@@ -282,30 +278,9 @@ class Probe:
                 and route.can_approach is False and target not in route.reached
                 and math.dist(route.origin, target) <= MINING_THREAT_STEPS}
 
-    def waiting_for_mining_shelter(self, snap):
-        routes = self.current_shelter(snap)
-        home = cell(snap.pos)
-        if not routes or snap.status.get("on_ground") is not True:
-            self.shelter_wait = None
-            return False
-        pending = {ident for ident, pos, _ in self.shelter_mobs(snap)
-                   if (route := routes.get(ident)) and route.origin == cell(pos)
-                   and route.can_approach is None and math.dist(snap.pos, pos) > 3}
-        isolated = self.isolated_mobs(snap)
-        if (not pending or not urgent_hostile(snap, screened=isolated)
-                or urgent_hostile(snap, screened=isolated | pending)):
-            self.shelter_wait = None
-            return False
-        key = snap.scope, home, frozenset(pending)
-        now = time.monotonic()
-        if not self.shelter_wait or self.shelter_wait[0] != key:
-            self.shelter_wait = key, now
-        return now - self.shelter_wait[1] < MINING_SHELTER_WAIT
-
     async def refresh_mining_shelter(self, snap):
         mobs = self.shelter_mobs(snap)
         if not mobs:
-            self.shelter_wait = None
             return
         if (self.scope != snap.scope
                 or snap.status.get("in_lava") or snap.status.get("on_fire")
@@ -462,7 +437,7 @@ class Probe:
     def archer_lanes(self, snap, target=None, *, shooters=None):
         # True 表示有畅通射线，False 表示两条射线都有已知实心遮挡。
         target = snap.pos if target is None else target
-        shooters = nearby_archers(snap) if shooters is None else shooters
+        shooters = nearby_archers(snap, target) if shooters is None else shooters
         lanes = []
         for ident, shooter in shooters:
             rays = [exposed for exposed, _ in self.shot_lanes(snap, shooter, target)]
@@ -505,27 +480,19 @@ class Probe:
                 threats.append(ArrowThreat(ident, impact, (vx / speed, vz / speed), t - age))
         return min(threats, key=lambda arrow: arrow.seconds, default=None)
 
-    async def scan_cover(self, observer):
+    async def scan_archer_lanes(self, observer):
         while True:
             snap = observer.latest
-            if observer.usable(snap) and snap.scope == self.scope and snap.scope[2] == "overworld":
-                shooters = nearby_archers(snap)[:2]
-                if shooters:
-                    x, y, z = cell(snap.pos)
-                    targets = [snap.pos]
-                    if any(exposed is not False for _, _, exposed in self.archer_lanes(snap, shooters=shooters)):
-                        targets.extend(stand_position((x + dx * step, y, z + dz * step))
-                                       for step in (1, 2, 3, COVER_REACH) for dx, dz in CARDINAL)
-                    missing = {}
-                    for target in targets:
-                        for _, shooter in shooters:
-                            for _, unknown in self.shot_lanes(snap, shooter, target):
-                                for point in unknown:
-                                    if self.inside(snap, point) and not self.cached_block(snap.scope, point):
-                                        missing.setdefault(point, None)
-                    batch = tuple(islice(missing, 10))
-                    if batch:
-                        await asyncio.gather(*(self.block(snap, point) for point in batch))
+            if observer.usable(snap) and snap.scope == self.scope:
+                missing = {}
+                for _, shooter in nearby_archers(snap):
+                    for _, unknown in self.shot_lanes(snap, shooter, snap.pos):
+                        for point in unknown:
+                            if self.inside(snap, point) and not self.cached_block(snap.scope, point):
+                                missing.setdefault(point, None)
+                batch = tuple(islice(missing, 10))
+                if batch:
+                    await asyncio.gather(*(self.block(snap, point) for point in batch))
             await asyncio.sleep(0.15)
 
     async def block(self, snap, point, *, renewed=False):

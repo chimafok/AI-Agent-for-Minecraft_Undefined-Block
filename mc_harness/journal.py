@@ -146,6 +146,14 @@ class Journal:
             return [(row["id"], json.loads(row["action"])) for row in rows]
         return await self._run(work)
 
+    async def latest_mining_supply(self):
+        def work(db):
+            row = db.execute("SELECT action FROM actions WHERE run=? ORDER BY id DESC LIMIT 1",
+                             (self.run_id,)).fetchone()
+            entry = json.loads(row["action"]) if row else {}
+            return entry if entry.get("mining_supply") else None
+        return await self._run(work)
+
     async def confirmed_station_actions(self, names):
         station_names = json.dumps(sorted(names))
 
@@ -203,7 +211,8 @@ class Journal:
                         AND json_extract(action, '$.action.summary')=?)
                     OR json_extract(action, '$.action.name')='dig'
                     OR (json_extract(action, '$.action.name')='place'
-                        AND json_extract(action, '$.action.purpose')=?)
+                        AND (json_extract(action, '$.action.purpose')=?
+                            OR json_extract(action, '$.action.verify') IN ('mining_passage', 'mining_seal')))
                     OR (json_extract(action, '$.action.name') IN ('move_to', 'control')
                         AND json_extract(action, '$.action.verify')='move')
                     OR (json_extract(action, '$.action.name')='move_to'

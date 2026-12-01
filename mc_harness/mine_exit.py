@@ -2,12 +2,13 @@ import asyncio
 from collections import deque
 
 from .navigation import Terrain, adjacent_stands, dry_air, protected_walk_cells
-from .probe import FLOORS, opening_cells, wet_block
+from .probe import CARDINAL, FLOORS, opening_cells, wet_block
 from .world import cell
 
 OVERWORLD_BUILD_LIMIT = 320
 MINE_ENTRY_STEPS = {"mine_descent", "mine_approach", "passage_entry"}
-MINE_RETURN_STEPS = {"mine_exit", "mine_retreat"}
+MINE_SUPPLY_RETURN = "mine_supply_return"
+MINE_RETURN_STEPS = {"mine_exit", "mine_retreat", MINE_SUPPLY_RETURN}
 MINE_FLOOR_REPLACEMENT = "mine_floor_replacement"
 MINE_EXIT_FLOOR_REPAIR = "mine_exit_floor_repair"
 
@@ -116,6 +117,25 @@ class MineExit:
             if self.entrance is not None:
                 self.protected.update(protected_walk_cells(previous, step))
                 self.openings.update((*opening_cells(previous, step), *opening_cells(step, previous)))
+
+    def unrecorded_step(self, origin, landing):
+        return (origin in self.links and landing in self.links and landing not in self.links[origin]
+                and adjacent_stands(origin, landing))
+
+    def route_gaps(self, home, toward, edge_blocked):
+        if home not in self.links:
+            return ()
+        from_home = self.distances(home, edge_blocked=lambda a, b: edge_blocked(b, a))
+        gaps = []
+        for origin, steps in from_home.items():
+            x, y, z = origin
+            for dx, dz in CARDINAL:
+                for dy in (0, -1, 1):
+                    landing = x + dx, y + dy, z + dz
+                    if (landing in toward and self.unrecorded_step(origin, landing)
+                            and not edge_blocked(origin, landing)):
+                        gaps.append((steps + 1 + toward[landing], origin, landing))
+        return [(origin, landing) for _, origin, landing in sorted(gaps)]
 
     def distances(self, target, *, origin=None, edge_blocked=None, max_steps=None):
         """Count known steps back to a target."""

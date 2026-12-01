@@ -102,6 +102,16 @@ class AchievementRouteTests(unittest.IsolatedAsyncioTestCase):
         self.route.enter(snap)
         return snap
 
+    async def test_optional_mob_achievements_do_not_plan_separate_attacks(self):
+        snap = self.snapshot()
+        bag = Counter(bow=1, arrow=1, stone_sword=1)
+        scores = {f"minecraft:adventure/{name}": 5 for name in ("shoot_arrow", "kill_a_mob")}
+        self.route.entities = AsyncMock(return_value=[({"id": 7, "name": "zombie"}, (8.5, 64, 0.5))])
+
+        self.assertEqual(await optional(self.route, snap, {}, bag, set(), scores, 100), [])
+        self.assertIsNone(self.route.mob)
+        self.route.entities.assert_not_awaited()
+
     async def test_equipment_order_and_reserves(self):
         snap = self.snapshot()
         bag = Counter(iron_ingot=13, diamond=31, wooden_pickaxe=1, cobblestone=20, stick=10,

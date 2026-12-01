@@ -44,7 +44,6 @@ async def optional(route, snap, inv, bag, done, scores, remaining, *, nearby=Fal
         offer(ADVENTURE + "trade", 40, .9, lambda: trade(route, snap, bag, nearby))
         offer(ADVENTURE + "use_lodestone", 35, 1, lambda: lodestone(route, snap, inv, bag, nearby))
         offer(HUSBANDRY + "make_a_sign_glow", 30, .9, lambda: glow_sign(route, snap, bag, nearby))
-        offer(ADVENTURE + "shoot_arrow", 25, .85, lambda: shoot(route, snap, bag))
     if dim in {"overworld", "nether"} and bag["diamond_pickaxe"]:
         offer(CRYING, 35, 1, lambda: mine_visible(route, snap, inv, bag, "crying_obsidian", nearby))
     if dim == "nether":
@@ -58,13 +57,6 @@ async def optional(route, snap, inv, bag, done, scores, remaining, *, nearby=Fal
         if action := await plan():
             if not route.probe.deferred(action.name, action_key(action)):
                 return [(ident, action, rank)]
-    combat = ADVENTURE + "kill_a_mob"
-    if (not route.mob and dim == "overworld" and combat in scores and combat not in done
-            and remaining > 40 and snap.status.get("health", 0) >= 16
-            and (bag["diamond_sword"] or bag["iron_sword"] or bag["stone_sword"])):
-        targets = await route.entities(snap, {"zombie", "spider"}, 8)
-        if len(targets) == 1:
-            route.mob = targets[0][0]["name"]
     return []
 
 
@@ -210,20 +202,6 @@ async def glow_sign(route, snap, bag, nearby):
         if action := await route.interact(snap, point, name, "glow_ink_sac", "用螢光墨囊处理告示牌",
                                          "spend", expected="glow_ink_sac", nearby=nearby):
             return action
-    return None
-
-
-async def shoot(route, snap, bag):
-    if not bag["bow"] or not bag["arrow"]:
-        return None
-    targets = await route.entities(snap, {"zombie", "spider", "skeleton"}, 12)
-    if len(targets) != 1:
-        return None
-    entity, point = targets[0]
-    ident = entity["id"]
-    if 5 <= math.dist(snap.pos, point) <= 12 and not route.probe.deferred("shoot", ident):
-        return Action("shoot", {"entity_id": ident, "weapon": "bow", "charge_ms": 1000},
-                      "从安全站位向敌对生物射箭", "route_shoot", evidence=cell(point))
     return None
 
 

@@ -11,72 +11,77 @@ INCOMING_ARROW = "检测到来箭"
 RANGED_DANGER = "正在遭受远程射击"
 ARCHER_EXPOSURE = "进入射手视线"
 RANGED_REASONS = {RANGED_DANGER, ARCHER_EXPOSURE}
-HOSTILE_REASONS = RANGED_REASONS | {"附近有敌对生物", "受伤"}
-GROUP_MINIMUM = 0.55
-GROUP_WEIGHT = 0.20
-GROUP_LIMIT = 2
+HOSTILE_REASONS = RANGED_REASONS | {"附近有敌对生物"}
 
 
-def threat_reach(snap, name, coord=None):
-    health = snap.status.get("health")
-    low_health = type(health) in (int, float) and health <= 10
-    reach = URGENT_DISTANCE.get(name, 6.0 if low_health else 3.5)
+def threat_reach(snap, name, coord=None, *, origin=None):
+    reach = URGENT_DISTANCE.get(name, 3.5)
     night_range = NIGHT_APPROACH_RANGE.get(name)
-    if night_range and coord and snap.pos and snap.status.get("is_day") is False:
+    origin = snap.pos if origin is None else origin
+    if night_range and coord and origin and snap.status.get("is_day") is False:
         distance, height = night_range
-        if abs(coord[1] - snap.pos[1]) <= height:
+        if abs(coord[1] - origin[1]) <= height:
             reach = max(reach, distance)
     return reach
 
 
-def nearby_threats(snap, *, screened=(), pursuing=()):
+def hostile_entities(snap):
     status = snap.status
     nearest = status.get("nearest_hostile")
     nearest_id = nearest.get("id") if isinstance(nearest, Mapping) else None
     entities = {mob["id"]: mob for mob in snap.hostiles if type(mob.get("id")) is int}
     if type(nearest_id) is int:
         entities[nearest_id] = {**entities.get(nearest_id, {}), **nearest}
-    home = snap.pos
+    return entities
+
+
+def counted_threats(snap, probe, *, include=None, lanes=None, point=None):
+    entities = hostile_entities(snap)
+    projected = stand_position(point) if point is not None else None
+    home = snap.pos if projected is None else projected
+    if lanes is None:
+        lanes = probe.archer_lanes(snap, projected)
+    ranged = {ident for ident, _, exposed in lanes if exposed is not False}
+    if snap.blazes:
+        shooters = tuple((ident, coord) for ident in snap.blazes
+                         if (coord := position(entities.get(ident, {}).get("pos"))))
+        ranged.update(ident for ident, _, exposed in probe.archer_lanes(snap, projected, shooters=shooters)
+                      if exposed is not False)
+    ranged.update(flight.shooter for flight in snap.ghast_flights)
+    screened = probe.isolated_mobs(snap, point) - ranged
+    nearest = snap.status.get("nearest_hostile")
+    nearest_id = nearest.get("id") if isinstance(nearest, Mapping) else None
     ranked = []
     for ident, mob in entities.items():
         if ident in screened:
             continue
         name = mob.get("name")
-        if name in NEUTRAL or name == "ender_dragon":
+        if name == "ender_dragon" or (name in NEUTRAL and name != include):
             continue
         dist = mob.get("dist")
         coord = position(mob.get("pos"))
-        if home and coord and ident != nearest_id:
+        if home and coord and (point is not None or ident != nearest_id):
             dist = math.dist(home, coord)
         if type(dist) not in (int, float) or not math.isfinite(dist) or dist < 0:
             continue
-        reach = threat_reach(snap, name, coord)
-        pressure = 1.0 + (reach - dist) / 2.0
-        if (pressure >= GROUP_MINIMUM or
-                (ident in pursuing and dist < 10 and coord and home and abs(coord[1] - home[1]) <= 3)):
-            ranked.append((pressure, -dist, ident, mob))
+        reach = threat_reach(snap, name, coord, origin=home)
+        if ident in ranged:
+            reach = max(reach, ARCHER_RANGE)
+        if dist <= reach:
+            ranked.append((reach - dist, -dist, ident, mob))
     return sorted(ranked, key=lambda row: row[:3], reverse=True)
 
 
-def urgent_hostile(snap, *, screened=()):
-    ranked = nearby_threats(snap, screened=screened)
-    if not ranked:
-        return None
-    score, _, _, strongest = ranked[0]
-    # 至多两只接近各自危险距离的生物提供加成。远处生物无论有多少都不计入。
-    score += GROUP_WEIGHT * sum(min(1.0, row[0]) for row in ranked[1:1 + GROUP_LIMIT])
-    return strongest if score >= 1.0 else None
-
-
-def nearby_archers(snap):
-    if not snap.pos:
+def nearby_archers(snap, target=None):
+    target = snap.pos if target is None else target
+    if target is None:
         return ()
     attacker = snap.arrow_hit[0] if snap.arrow_hit else None
     archers = [(mob.get("id"), coord) for mob in snap.hostiles
                if mob.get("name") in ARCHERS and type(mob.get("id")) is int
                and (coord := position(mob.get("pos"))) is not None
-               and math.dist(snap.pos, coord) <= ARCHER_RANGE]
-    return tuple(sorted(archers, key=lambda archer: (archer[0] != attacker, math.dist(snap.pos, archer[1]))))
+               and math.dist(target, coord) <= ARCHER_RANGE]
+    return tuple(sorted(archers, key=lambda archer: (archer[0] != attacker, math.dist(target, archer[1]))))
 
 
 def crowded_mining_area(snap, point, *, ignore=None, screened=()):
@@ -104,7 +109,7 @@ def unsafe_destination(snap, point, *, ignore=None, probe=None):
             or approaching_hostile(snap, target, ignore=ignore, screened=screened))
 
 
-def approaching_hostile(snap, target, *, ignore_archers=False, ignore=None, screened=()):
+def approaching_hostile(snap, target, *, ignore=None, screened=()):
     if not snap.pos:
         return True
     for mob in snap.hostiles:
@@ -113,7 +118,7 @@ def approaching_hostile(snap, target, *, ignore_archers=False, ignore=None, scre
             continue
         name = mob.get("name")
         coord = position(mob.get("pos"))
-        if name in NEUTRAL or name == "ender_dragon" or not coord or (ignore_archers and name in ARCHERS):
+        if name in NEUTRAL or name == "ender_dragon" or not coord:
             continue
         distance = math.dist(target, coord)
         if distance <= threat_reach(snap, name, coord) + 1 and math.dist(snap.pos, coord) - distance >= 0.3:
@@ -127,7 +132,7 @@ def low_oxygen(status, threshold=8):
             and isinstance(oxygen, (int, float)) and oxygen <= threshold)
 
 
-def danger(snap, probe, *, ignore=None, protected_burn=False):
+def environmental_danger(snap, probe, *, protected_burn=False):
     status = snap.status
     if status.get("in_lava") or (status.get("on_fire") and not protected_burn):
         return "岩浆或着火"
@@ -135,17 +140,17 @@ def danger(snap, probe, *, ignore=None, protected_burn=False):
         return "缺氧"
     if snap.pos and not probe.inside(snap, snap.pos, 1):
         return "接近活动边界"
+
+
+def danger(snap, probe, *, threats=None):
+    if reason := environmental_danger(snap, probe):
+        return reason
     if snap.arrows and probe.incoming_arrow(snap):
         return INCOMING_ARROW
-    lanes = [lane for lane in probe.archer_lanes(snap) if lane[0] != ignore]
-    screened = {ident for ident, _, exposed in lanes if exposed is False}
-    if ignore is not None:
-        screened.add(ignore)
-    if snap.arrow_hit and snap.arrow_hit[0] not in screened:
-        return RANGED_DANGER
-    if snap.scope[2] == "overworld" and any(exposed is True for _, _, exposed in lanes):
+    lanes = probe.archer_lanes(snap)
+    if any(exposed is True for _, _, exposed in lanes):
         return ARCHER_EXPOSURE
-    screened.update(probe.isolated_mobs(snap))
-    if urgent_hostile(snap, screened=screened):
+    threats = counted_threats(snap, probe, lanes=lanes) if threats is None else threats
+    if threats:
         return "附近有敌对生物"
     return None

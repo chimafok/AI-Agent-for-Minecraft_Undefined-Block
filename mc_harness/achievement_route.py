@@ -124,12 +124,11 @@ class AchievementRoute:
                 if not solid_ground(below.get("name")) or cell(snap.pos) in {point, add(point, dy=1)}:
                     return False
             return await self.strategy.work_block_reachable(snap, point, renewed=True)
-        if action.verify in {"route_entity", "route_frame", "route_shoot"} or action.purpose == "route_entity_window":
+        if action.verify in {"route_entity", "route_frame"} or action.purpose == "route_entity_window":
             target = action.args.get("target") or action.args
-            reach = 12 if action.verify == "route_shoot" else 3
-            result = await self.api.observe("get_entities", {"radius": reach + 1})
+            result = await self.api.observe("get_entities", {"radius": 4})
             return any(row.get("id") == target["entity_id"] and (pos := position(row.get("pos")))
-                       and self.probe.inside(snap, pos, 1) and math.dist(snap.pos, pos) <= reach
+                       and self.probe.inside(snap, pos, 1) and math.dist(snap.pos, pos) <= 3
                        for row in result.get("entities", ()))
         if action.verify == "route_pearl":
             return ((await self.probe.block(snap, point, renewed=True)).get("name") == "end_gateway"
@@ -167,8 +166,6 @@ class AchievementRoute:
         if kind == "route_fish":
             return any(receipt.get("caught", {}).get(fish, 0) > 0 for fish in
                        ("cod", "salmon", "pufferfish", "tropical_fish"))
-        if kind == "route_shoot":
-            return receipt.get("fired") is True
         if kind == "route_entity":
             return bool(receipt.get("used") or receipt.get("gained"))
         if kind == "route_window":
