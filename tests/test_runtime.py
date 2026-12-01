@@ -4973,6 +4973,33 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             snap.status["food"] = 20
             self.assertIsNone(await strategy.supplies(snap, {}, raw))
 
+    async def test_food_selection_uses_safe_pantry_food_before_searching(self):
+        api = SimpleNamespace(session=1, observe=AsyncMock())
+        strategy = Strategy(api, Probe(api))
+        snap = SimpleNamespace(status={"food": 10, "health": 20})
+        for item in ("pumpkin_pie", "mushroom_stew", "cooked_rabbit", "melon_slice", "dried_kelp"):
+            with self.subTest(food=item):
+                action = await strategy.supplies(snap, {}, Counter({item: 1}))
+                self.assertEqual((action.name, action.item), ("use_item", item))
+        api.observe.assert_not_awaited()
+
+    async def test_raw_fish_can_be_cooked_and_raw_chicken_stays_cooking_only(self):
+        api = SimpleNamespace(session=1)
+        strategy = Strategy(api, Probe(api))
+        snap = SimpleNamespace(pos=(0.5, 64, 0.5), status={"food": 16, "health": 13})
+        furnace = (1, 64, 0)
+        strategy.furnaces[furnace] = time.monotonic(), {"sections": {}, "info": {"burning": True}}
+        with patch.object(strategy, "station", new=AsyncMock(return_value=furnace)), patch.object(
+            strategy, "work_block_reachable", new=AsyncMock(return_value=True),
+        ):
+            food = await strategy.supplies(snap, {}, Counter(salmon=1))
+            self.assertEqual(food.args["ops"], [{"op": "put", "item": "salmon", "count": 1, "to": "input"}])
+            snap.status["health"] = 12
+            food = await strategy.supplies(snap, {}, Counter(salmon=1))
+            self.assertEqual((food.name, food.item), ("use_item", "salmon"))
+            food = await strategy.supplies(snap, {}, Counter(chicken=1))
+            self.assertEqual(food.args["ops"], [{"op": "put", "item": "chicken", "count": 1, "to": "input"}])
+
     async def test_each_food_shortage_rebuilds_the_meat_reserve_from_inventory(self):
         api = SimpleNamespace(session=1)
         strategy = Strategy(api, Probe(api), allow_pickup=False)
@@ -4987,7 +5014,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 snap.status["food"] = 11
                 self.assertEqual((await strategy.supplies(snap, {}, Counter(beef=3))).name, "attack")
                 snap.status["food"] = 20
-                self.assertEqual((await strategy.supplies(snap, {}, Counter(beef=6, cooked_porkchop=1))).name, "attack")
+                bag = Counter(beef=6, cooked_porkchop=1, cooked_salmon=4)
+                self.assertEqual((await strategy.supplies(snap, {}, bag)).name, "attack")
                 self.assertIsNone(await strategy.supplies(snap, {}, Counter(beef=6, cooked_porkchop=2)))
                 self.assertEqual(hunt.await_count, 2)
                 hunt.reset_mock()

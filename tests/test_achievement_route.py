@@ -13,7 +13,7 @@ from mc_harness.achievement_branches import enchant, optional
 from mc_harness.achievement_end import gateway, locate_eyes, stronghold
 from mc_harness.achievement_portals import build_portal, dismantle, liquids, portal_layout
 from mc_harness.achievement_route import AchievementRoute
-from mc_harness.achievement_rules import DIAMOND_ARMOR, ENCHANT, ENTER_END, LAVA_BUCKET, STRONGHOLD
+from mc_harness.achievement_rules import BREED_ANIMAL, DIAMOND_ARMOR, ENCHANT, ENTER_END, LAVA_BUCKET, STRONGHOLD
 from mc_harness.journal import Journal
 from mc_harness.probe import Boundary, Probe
 from mc_harness.runtime import Runtime
@@ -111,6 +111,22 @@ class AchievementRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await optional(self.route, snap, {}, bag, set(), scores, 100), [])
         self.assertIsNone(self.route.mob)
         self.route.entities.assert_not_awaited()
+
+    async def test_food_reserves_carrots_for_an_available_breeding_achievement(self):
+        snap = self.snapshot(food=16)
+        scores = {BREED_ANIMAL: 5}
+        reserved = self.route.food_reserves(snap, set(), scores, 60)
+        self.assertEqual(reserved, {"carrot": 2})
+        self.assertEqual(self.route.food_reserves(snap, {BREED_ANIMAL}, scores, 60), {})
+        self.assertEqual(self.route.food_reserves(snap, set(), scores, 20), {})
+        self.assertEqual(self.route.food_reserves(snap, set(), {}, 60), {})
+        self.strategy.food_reserves = reserved
+        self.assertIsNone(await self.strategy.supplies(snap, {}, Counter(carrot=2)))
+        self.assertEqual((await self.strategy.supplies(snap, {}, Counter(carrot=3))).item, "carrot")
+
+        snap.status["health"] = 12
+        self.assertEqual((await self.strategy.supplies(snap, {}, Counter(carrot=2, salmon=1))).item, "salmon")
+        self.assertEqual((await self.strategy.supplies(snap, {}, Counter(carrot=2))).item, "carrot")
 
     async def test_equipment_order_and_reserves(self):
         snap = self.snapshot()

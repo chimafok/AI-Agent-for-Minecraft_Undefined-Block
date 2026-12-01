@@ -9,9 +9,9 @@ from .api import GameError
 from .drops import collectible_drops
 from .furnace import FURNACE_COOK_SECONDS, take_action, view_action, view_is_current, view_sections
 from .inventory import (
-    ANIMALS, BRIDGE_BLOCKS, FOOD_PRIORITY, FOOD_RESTOCK, LOGS, PICK_DURABILITY, PICK_GROUPS, PICK_TIERS,
-    LOW_FOOD_HEALTH, MEAT_RESERVE, PICKS, PLANKS, RAW_MEAT, WOODS, can_eat, count_items, needs_food,
-    pick_choices, stock, worn_pick,
+    ANIMALS, BRIDGE_BLOCKS, COOKED_MEAT, FOOD_PRIORITY, FOOD_RESTOCK, LOGS, LOW_FOOD_HEALTH, MEAT_RESERVE,
+    PICK_DURABILITY, PICK_GROUPS, PICK_TIERS, PICKS, PLANKS, RAW_MEAT, WOODS,
+    can_eat, count_items, needs_food, pick_choices, stock, worn_pick,
 )
 from .minerals import (
     MINERAL_COMPANION_ITEMS, MINERAL_DROPS, MINERAL_FACE_REACH, MINERAL_FUEL_RESERVE, MINERAL_SEARCH_LEVEL,
@@ -70,9 +70,8 @@ DIAMOND_GOALS = {"diamond", "diamond_pickaxe", "diamond_sword", "diamond_helmet"
 FUELS = {"coal": 8, "charcoal": 8, **{wood + "_planks": 1.5 for wood in WOODS}}
 DEFENSE_WEAPONS = tuple(f"{material}_{tool}" for tool in ("sword", "axe")
                         for material in ("netherite", "diamond", "iron", "stone", "copper", "wooden", "golden"))
-SMELTS = {"iron_ingot": "raw_iron", "charcoal": "@log", "cooked_beef": "beef",
-          "cooked_porkchop": "porkchop", "cooked_mutton": "mutton"}
-COOKED_MEAT = {raw: cooked for cooked, raw in SMELTS.items() if raw in RAW_MEAT}
+SMELTS = {"iron_ingot": "raw_iron", "charcoal": "@log",
+          **{cooked: raw for raw, cooked in COOKED_MEAT.items()}}
 PICK_SWAP_MATERIALS = ("cobblestone", "cobbled_deepslate", "dirt", "stick")
 RECIPES = {
     **{wood + "_planks": (4, {wood + "_log": 1}, False) for wood in WOODS},
@@ -261,6 +260,7 @@ class Strategy:
         self.furnaces = {}
         self.food_batches = {}
         self.restocking_meat = False
+        self.food_reserves = {}
         self.placed_stations = {}
         self.station_stands = {}
         self.used_stations = set()
@@ -658,17 +658,26 @@ class Strategy:
             summary=f"{action.summary}，{action.block} 坐标 {point}，距离 {eye_distance(snap, point):.1f} 格",
         )) for point in points]
 
+    def can_use_food(self, item, status, bag=None):
+        if not can_eat(item, status):
+            return False
+        reserve = self.food_reserves.get(item, 0) if status.get("health", 20) > LOW_FOOD_HEALTH else 0
+        return bag is None or bag[item] > reserve
+
     async def supplies(self, snap, inventory, bag):
         def available(action):
             if action and not self.probe.deferred(action.name, action_key(action)):
                 return replace(action, food_supply=True)
             return None
 
-        meat_count = sum(bag[raw] + bag[cooked] for raw, cooked in COOKED_MEAT.items())
+        def preference(name):
+            return (bag[name] <= self.food_reserves.get(name, 0), name in RAW_MEAT)
+
+        meat_count = sum(bag[raw] + bag[COOKED_MEAT[raw]] for raw in ANIMALS.values())
         if meat_count >= MEAT_RESERVE:
             self.restocking_meat = False
-        eligible = [name for name in FOOD_PRIORITY if bag[name] and can_eat(name, snap.status)]
-        for name in sorted(eligible, key=RAW_MEAT.__contains__):
+        eligible = [name for name in FOOD_PRIORITY if self.can_use_food(name, snap.status, bag)]
+        for name in sorted(eligible, key=preference):
             if action := available(Action("use_item", {"item": name, "timeout": 2500},
                                           "进食恢复", "food", name)):
                 return action
@@ -703,7 +712,7 @@ class Strategy:
 
         if eligible or (cooking_here and snap.status.get("health", 20) > LOW_FOOD_HEALTH):
             return None
-        raw = next((name for name in FOOD_PRIORITY if name in COOKED_MEAT and bag[name]), None)
+        raw = next((name for name in COOKED_MEAT if bag[name]), None)
         if raw and needs_food(snap.status):
             action = await self.smelt(snap, inventory, bag, COOKED_MEAT[raw], 1, (), local_only=True)
             if action := available(action):

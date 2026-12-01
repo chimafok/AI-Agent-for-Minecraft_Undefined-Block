@@ -10,6 +10,9 @@ from .achievement_rules import (
     ADVENTURE,
     ANCIENT,
     BREW,
+    BREED_ANIMAL,
+    BREEDING_FOOD,
+    BREEDING_SECONDS,
     CRYING,
     ENCHANT,
     HUSBANDRY,
@@ -37,7 +40,7 @@ async def optional(route, snap, inv, bag, done, scores, remaining, *, nearby=Fal
                 offer(BREW, 200, .5, lambda: fill_brewing_bottle(route, snap, inv, bag))
         offer(ADVENTURE + "sleep_in_bed", 18, 1, lambda: sleep(route, snap, nearby))
         offer(HUSBANDRY + "plant_seed", 35, 1, lambda: plant(route, snap, inv, bag, nearby))
-        offer(HUSBANDRY + "breed_an_animal", 30, 1, lambda: breed(route, snap, bag))
+        offer(BREED_ANIMAL, BREEDING_SECONDS, 1, lambda: breed(route, snap, bag))
         offer(HUSBANDRY + "fishy_business", 55, .8, lambda: fish(route, snap, inv, bag, nearby))
         offer(HUSBANDRY + "tactical_fishing", 25, .9, lambda: bucket_fish(route, snap, bag))
         offer(HUSBANDRY + "tame_an_animal", 30, .85, lambda: use_entity(route, snap, bag, "bone", {"wolf"}))
@@ -163,7 +166,7 @@ async def bucket_fish(route, snap, bag):
 
 
 async def breed(route, snap, bag):
-    food = {"cow": "wheat", "sheep": "wheat", "pig": "carrot", "chicken": "wheat_seeds"}
+    food = BREEDING_FOOD
     targets = await route.entities(snap, food, 5) if any(bag[name] for name in food.values()) else ()
     for entity, point in targets:
         name = entity.get("name")

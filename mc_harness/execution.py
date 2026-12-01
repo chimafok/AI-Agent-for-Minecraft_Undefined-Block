@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass, replace
 from .actions import LEGACY_PASSAGE_SUMMARY, Action, recorded_action
 from .api import GameError, action_wait_seconds
 from .furnace import remember_view
-from .inventory import BRIDGE_BLOCKS, LOGS, PLANKS, can_eat, count_items, stock, worn_pick
+from .inventory import BRIDGE_BLOCKS, LOGS, PLANKS, count_items, stock, worn_pick
 from .mine_exit import MINE_EXIT_FLOOR_REPAIR, MINE_FLOOR_REPLACEMENT, MINE_RETURN_STEPS
 from .navigation import Terrain, dry_air, follows_surface, follows_walk, return_cell_protected
 from .probe import AIR, HAZARDS, WATER, pillar_site_safe, wet_block
@@ -371,13 +371,14 @@ class Executor:
                 and status.get("on_ground") is True and not status.get("in_water")
                 and not status.get("submerged"))
 
-    def can_send(self, action, snap, serial):
+    def can_send(self, action, snap, serial, *, bag=None):
         latest = self.observer.latest
         if (not self.observer.usable(latest) or latest.scope != snap.scope
                 or latest.status.get("busy") is not None or self._stop_lock.locked()):
             return False
         if action.food_supply and (not self.can_start_supply(snap)
-                                   or (action.verify == "food" and not can_eat(action.item, latest.status))):
+                                   or (action.verify == "food"
+                                       and not self.strategy.can_use_food(action.item, latest.status, bag))):
             return False
         if action.verify == "surface_hold":
             within_path = latest.status.get("in_water") and self.on_surface_path(action, latest)
@@ -668,12 +669,12 @@ class Executor:
         fast_press = action.verify in HELD_MOVEMENT and (action.emergency or action.purpose == "combat_movement")
         serial = expected_danger
         independent_defense = action.emergency
+        bag = count_items(inventory)
         if (self.active or (self.pending and not independent_defense)
-                or not self.can_send(action, snap, serial)):
+                or not self.can_send(action, snap, serial, bag=bag)):
             return "skipped"
         if self.held_movement and action.name != "control" and not await self.interrupt():
             return "skipped"
-        bag = count_items(inventory)
         before = {
             "count": stock(bag, action.item),
             "food": (self.observer.latest if action.verify == "food" else snap).status.get("food"),
@@ -734,7 +735,7 @@ class Executor:
             before["observed_at"] = snap.at
         ident = await self.journal.start_action(entry)
         if (deadline <= time.monotonic() or self.active or (self.pending and not independent_defense)
-                or not self.can_send(action, snap, serial)
+                or not self.can_send(action, snap, serial, bag=bag)
                 or (action.retreat_press
                     and self.retreat_press_advance(action, snap, self.observer.latest) > RETREAT_HANDOFF_MARGIN)):
             await self.journal.finish_action(ident, {"状态": "派发前取消"})

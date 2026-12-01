@@ -8,6 +8,9 @@ from .achievement_branches import optional
 from .achievement_end import explore_end, gateway, gateway_pending, observe_gateway, prepare_eyes, stronghold
 from .achievement_rules import (
     BLAZE,
+    BREED_ANIMAL,
+    BREEDING_FOOD,
+    BREEDING_SECONDS,
     DIAMOND_ARMOR,
     ENTER_END,
     FORTRESS,
@@ -28,6 +31,7 @@ from .achievement_portals import (
     portal_step_safe,
     portal_travel,
 )
+from .inventory import FOOD_POINTS
 from .probe import AIR, CARDINAL, HAZARDS, solid_ground
 from .strategy import has_shield
 from .world import cell, position
@@ -46,6 +50,12 @@ class AchievementRoute:
 
     async def load(self):
         self.saved = await self.journal.achievement_checkpoint()
+
+    def food_reserves(self, snap, completed, scores, remaining):
+        if (snap.scope[2] == "overworld" and remaining >= BREEDING_SECONDS
+                and BREED_ANIMAL in scores and BREED_ANIMAL not in completed):
+            return {item: 2 for item in BREEDING_FOOD.values() if item in FOOD_POINTS}
+        return {}
 
     async def refresh(self, snap):
         self.enter(snap)

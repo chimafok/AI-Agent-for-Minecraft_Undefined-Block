@@ -591,6 +591,10 @@ class Runtime:
                         await self.report_wait("等待当前世界的服务器成就清单", current)
                         await asyncio.sleep(0.3)
                         continue
+                    remaining = deadline - time.monotonic()
+                    if self.route:
+                        self.strategy.food_reserves = self.route.food_reserves(
+                            current, self.completed, self.points, remaining)
                     quantity = stock(bag, self.goal) if self.goal else 0
                     if mine_return and not same_world(mine_return, current.scope):
                         mine_return = None
@@ -655,7 +659,6 @@ class Runtime:
                         if outcome == "目标完成" and quantity:
                             await self.journal.event("目标入包", 物品=self.goal, 数量=quantity)
                         break
-                    remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
                     if planner:

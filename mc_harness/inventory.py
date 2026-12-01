@@ -6,7 +6,12 @@ PLANKS = {wood + "_planks" for wood in WOODS}
 BRIDGE_BLOCKS = ("cobblestone", "cobbled_deepslate", "andesite", "diorite", "granite", "tuff",
                  "stone", "deepslate", "blackstone", "netherrack", "dirt", "coarse_dirt", "rooted_dirt")
 ANIMALS = {"cow": "beef", "pig": "porkchop", "sheep": "mutton"}
-RAW_MEAT = frozenset(ANIMALS.values())
+COOKED_MEAT = {
+    "beef": "cooked_beef", "porkchop": "cooked_porkchop", "mutton": "cooked_mutton",
+    "salmon": "cooked_salmon", "chicken": "cooked_chicken", "cod": "cooked_cod",
+    "rabbit": "cooked_rabbit",
+}
+RAW_MEAT = frozenset(COOKED_MEAT)
 LOW_FOOD_HEALTH = 12
 FOOD_RESTOCK = 11
 MEAT_RESERVE = 8
@@ -16,6 +21,9 @@ FOOD_POINTS = {
     "baked_potato": 5, "bread": 5, "cooked_cod": 5, "cooked_salmon": 6,
     "apple": 4, "carrot": 3, "potato": 1, "beef": 3, "porkchop": 3, "mutton": 2,
     "cod": 2, "salmon": 2, "sweet_berries": 2,
+    "rabbit_stew": 10, "pumpkin_pie": 8, "mushroom_stew": 6, "beetroot_soup": 6,
+    "golden_carrot": 6, "cooked_rabbit": 5, "rabbit": 3, "melon_slice": 2,
+    "cookie": 2, "glow_berries": 2, "beetroot": 1, "dried_kelp": 1,
 }
 FOOD_PRIORITY = tuple(sorted(FOOD_POINTS, key=FOOD_POINTS.__getitem__, reverse=True))
 PICK_GROUPS = (("wooden_pickaxe", "golden_pickaxe"), ("stone_pickaxe", "copper_pickaxe"),
