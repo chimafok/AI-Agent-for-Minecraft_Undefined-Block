@@ -4,29 +4,34 @@ import time
 from dataclasses import dataclass, replace
 
 from .actions import Action
-from .drops import item_drops
 from .inventory import count_items
-from .probe import CARDINAL
-from .safety import ARCHER_RANGE, INCOMING_ARROW, counted_threats, environmental_danger, hostile_entities
+from .probe import CARDINAL, EVADE_MAX_STEPS, SHOT_CLEAR_BLOCKS, ray_cells
+from .safety import (
+    ARCHER_RANGE,
+    ATTACK_ONLY,
+    AVOID_ON_SIGHT,
+    INCOMING_ARROW,
+    PURSUIT_TRACKING_RADIUS,
+    counted_threats,
+    environmental_danger,
+    hostile_entities,
+    pursuit_reach,
+)
 from .strategy import DEFENSE_WEAPONS, action_key, retreat_edge, shield_action
 from .world import ARCHERS, cell, position, stand_position
 
-MOB_DROPS = {
-    "zombie": {"rotten_flesh", "iron_ingot", "carrot", "potato", "music_disc_lava_chicken"},
-    "spider": {"string", "spider_eye"},
-    "skeleton": {"bone", "arrow"},
-    "blaze": {"blaze_rod"},
-    "wither_skeleton": {"bone", "coal", "wither_skeleton_skull"},
-    "ghast": {"ghast_tear", "gunpowder"},
-    "enderman": {"ender_pearl"},
-}
+MOB_TARGETS = ("zombie", "spider", "skeleton", "blaze", "wither_skeleton", "ghast", "enderman")
 RETREAT_MOVEMENT = {"sprint", "evade", "burst", "move"}
 ATTACK_REACH = 3.2
 ATTACK_WINDOW_MS = 3200
+KILL_SEARCH_RADIUS = 64
+ENTITY_SCAN_LIMIT = 40
+KILL_CHECK_SECONDS = 2
 MIN_FIGHT_HEALTH = 12
 MAX_FIGHT_THREATS = 2
 SHORT_GUARD_MS = 450
 MELEE_SPACING = {"zombie": 2.6, "spider": 2.8, "wither_skeleton": 2.8, "enderman": 2.9}
+ZOMBIE_MELEE = {"drowned", "phantom", "witch"}
 BOW_DODGE_LEAD = 0.55
 BOW_SHIELD_LEAD = 0.58
 BLAZE_WINDUP = 3.0
@@ -35,6 +40,8 @@ BLAZE_SHIELD_LEAD = 0.70
 
 
 def melee_spacing(kind):
+    if kind in ZOMBIE_MELEE:
+        kind = "zombie"
     return 0 if kind in ARCHERS or kind in {"blaze", "ghast"} else MELEE_SPACING.get(kind, 2.6)
 
 
@@ -68,7 +75,6 @@ class Combat:
         self.target_name = None
         self.held = None
         self.kill = None
-        self.kill_drop = None
         self.retreating = False
         self.reset_retreat()
 
@@ -80,6 +86,11 @@ class Combat:
         self.stalled = False
         self.tried_unchecked = False
         self.retreat_reflected = False
+        self.retreat_guarded = None
+        self.next_retreat_swing = 0.0
+        self.retreat_clear_scan = None
+        self.retreat_pursuers = {}
+        self.retreat_shooters = set()
 
     def enter(self, snap):
         if self.scope != snap.scope:
@@ -87,7 +98,6 @@ class Combat:
             self.held = None
             self.clear_target()
             self.kill = None
-            self.kill_drop = None
             self.retreating = False
             self.reset_retreat()
 
@@ -97,7 +107,6 @@ class Combat:
         self.attack_stands = set()
         self.swing = None
         self.swing_at = None
-        self.drop_ids = set()
         self.next_swing = 0.0
         self.out_of_reach = None
         self.bow_handled = {}
@@ -108,10 +117,56 @@ class Combat:
         self.deflect_tried = None
         self.ghast_aim = None
 
-    def start_retreat(self):
+    def start_retreat(self, threats=()):
         if not self.retreating:
             self.guard_ready = False
         self.retreating = True
+        for margin, negative_distance, ident, mob in threats:
+            if margin - negative_distance >= ARCHER_RANGE:
+                self.retreat_shooters.add(ident)
+            last = self.retreat_pursuers.get(ident, {})
+            self.retreat_pursuers[ident] = mob if position(mob.get("pos")) else {**mob, "pos": last.get("pos")}
+
+    @property
+    def retreat_search_radius(self):
+        if not self.retreat_pursuers:
+            return 0
+        names = (mob.get("name") for mob in self.retreat_pursuers.values())
+        return max(max(pursuit_reach(name) + 2, PURSUIT_TRACKING_RADIUS.get(name, 0)) for name in names)
+
+    def pursuit_threats(self, snap):
+        entities = hostile_entities(snap)
+        isolated = self.probe.isolated_mobs(snap) - self.retreat_shooters
+        defeated = set(snap.defeated)
+        if snap.ghast_kill:
+            defeated.add(snap.ghast_kill[1])
+        for ident in isolated | defeated:
+            self.retreat_pursuers.pop(ident, None)
+        ranked = []
+        for ident, last in self.retreat_pursuers.items():
+            mob = entities.get(ident)
+            if mob and position(mob.get("pos")):
+                self.retreat_pursuers[ident] = last = mob
+            if snap.pos and (point := position(last.get("pos"))):
+                distance = math.dist(snap.pos, point)
+                ranked.append((pursuit_reach(last.get("name")) - distance, -distance, ident, last))
+        return sorted(ranked, key=lambda row: row[:3], reverse=True)
+
+    def can_finish_retreat(self, snap, *, unsafe):
+        pursuit = self.pursuit_threats(snap)
+        observed = hostile_entities(snap).keys()
+        if (unsafe or snap.hostiles_at is None or snap.hostile_scan_radius < self.retreat_search_radius
+                or len(pursuit) != len(self.retreat_pursuers)
+                or any(margin >= 0 or (ident in observed and mob.get("name") in PURSUIT_TRACKING_RADIUS)
+                       for margin, _, ident, mob in pursuit)
+                or (len(snap.hostiles) + len(snap.shulker_bullets) >= ENTITY_SCAN_LIMIT
+                    and self.retreat_pursuers.keys() - observed)):
+            self.retreat_clear_scan = None
+            return False
+        if self.retreat_clear_scan is None:
+            self.retreat_clear_scan = snap.hostiles_at
+            return False
+        return snap.hostiles_at > self.retreat_clear_scan
 
     def finish_retreat(self):
         self.retreating = False
@@ -120,7 +175,8 @@ class Combat:
         self.reset_retreat()
 
     def threats(self, snap, *, point=None):
-        return counted_threats(snap, self.probe, include=self.goal, point=point)
+        return counted_threats(snap, self.probe, include=self.goal, point=point,
+                               ranged_attackers=self.retreat_shooters)
 
     def update_equipment(self, snap, inventory):
         self.held = snap.status.get("held", inventory.get("held"))
@@ -130,8 +186,12 @@ class Combat:
         return (held.get("name") in DEFENSE_WEAPONS and snap.status.get("health", 0) >= MIN_FIGHT_HEALTH
                 and len(threats) <= MAX_FIGHT_THREATS)
 
-    def must_retreat(self, snap, threats):
-        return not self.can_fight(snap, threats) or any(mob.get("name") == "creeper" for _, _, _, mob in threats)
+    def must_retreat(self, snap, threats, *, attack_only=False):
+        if attack_only and not threats:
+            return False
+        return (not self.can_fight(snap, threats)
+                or any(mob.get("name") == "creeper" or mob.get("name") in AVOID_ON_SIGHT
+                       for _, _, _, mob in threats))
 
     @property
     def target_kind(self):
@@ -139,6 +199,50 @@ class Combat:
 
     async def retreat_action(self, snap, inventory, reason):
         return await self.strategy.recover(snap, inventory, reason, combat=self)
+
+    def corner_target(self, snap, ranked):
+        held = snap.status.get("held", self.held) or {}
+        if (held.get("name") not in DEFENSE_WEAPONS
+                or any(mob.get("name") in AVOID_ON_SIGHT for _, _, _, mob in ranked)):
+            return None
+        eligible = [(distance, ident) for _, distance, ident, mob in ranked
+                    if -distance < ATTACK_REACH and mob.get("name") not in {"creeper", "ghast"}]
+        return max(eligible)[1] if eligible else None
+
+    def corner_defense(self, snap, inventory, ident):
+        offhand = snap.status.get("offhand", inventory.get("offhand")) or {}
+        if offhand.get("name") == "shield" and self.retreat_guarded != ident:
+            if guard := shield_action({**inventory, "offhand": offhand}, {"id": ident}, ms=SHORT_GUARD_MS):
+                return replace(guard, summary="死角短暂举盾", purpose="retreat_guard")
+        if self.clock() >= self.next_retreat_swing:
+            return self.strike(snap, ident, {"max_hits": 1, "timeout": 350}, corner=True)
+        return None
+
+    def strike(self, snap, ident, limits, *, corner=False):
+        return Action("attack", {"entity_id": ident, "chase": False, "feedback": True, "stop_on": [], **limits},
+                      "死角原地反击" if corner else "原地攻击敌怪", "target_attack", emergency=corner,
+                      evidence=cell(snap.pos), target_entity=ident, purpose="retreat_counter" if corner else "")
+
+    def incoming_shulker_bullet(self, snap):
+        if (not snap.shulker_bullets or snap.pos is None or snap.hostiles_at is None
+                or self.clock() - snap.hostiles_at > 0.6):
+            return None
+        targets = []
+        for bullet in snap.shulker_bullets:
+            ident, point = bullet.get("id"), position(bullet.get("pos"))
+            if type(ident) is int and point and not self.probe.deferred("attack", ident):
+                distance = math.dist(snap.pos, point)
+                if distance < ATTACK_REACH and self.probe.inside(snap, point, 1):
+                    targets.append((distance, ident))
+        if targets and not any(
+                mob.get("name") in AVOID_ON_SIGHT or (mob.get("name") == "creeper" and -dist <= 3.3)
+                for _, dist, _, mob in self.threats(snap)):
+            return min(targets)[1]
+        return None
+
+    def intercept_shulker_bullet(self, snap, ident):
+        return replace(self.strike(snap, ident, {"max_hits": 1, "timeout": 200}), summary="锁定并击打潜影弹",
+                       verify="projectile_hit", emergency=True, purpose="shulker_intercept")
 
     async def dodge_arrow(self, snap, arrow):
         return await self.lateral_dodge(snap, arrow.point, arrow.direction, arrow.ident)
@@ -151,7 +255,7 @@ class Combat:
             key=lambda flight: flight.distance, default=None,
         )
 
-    async def dodge_fireball(self, snap, flight):
+    def fireball_dodge_direction(self, snap, flight):
         dx, _, dz = flight.direction
         length = math.hypot(dx, dz)
         if length < 0.1 or flight.distance > 6.2:
@@ -160,6 +264,12 @@ class Combat:
         bx, _, bz = snap.pos
         direction = dx / length, dz / length
         if abs((bx - x) * direction[1] - (bz - z) * direction[0]) > 1.4:
+            return None
+        return direction
+
+    async def dodge_fireball(self, snap, flight):
+        direction = self.fireball_dodge_direction(snap, flight)
+        if direction is None:
             return None
         action = await self.lateral_dodge(snap, flight.point, direction, flight.ident, hold=0.35)
         return replace(action, summary="横移躲避恶魂火球") if action else None
@@ -372,31 +482,40 @@ class Combat:
         self.failed_edge = edge if stalled else None
         return round(advance, 2), round(separation, 2) if separation is not None else None, switched
 
+    def attack_only_targets(self, snap):
+        return {mob["id"]: pos for mob in snap.hostiles if mob.get("name") in ATTACK_ONLY
+                and type(mob.get("id")) is int and (pos := position(mob.get("pos")))
+                and math.dist(snap.pos, pos) < ATTACK_REACH + EVADE_MAX_STEPS and self.probe.inside(snap, pos, 2)}
+
     def targets(self, snap):
         candidates = {ident for _, _, ident, _ in self.threats(snap)}
-        return {ident: pos for ident, mob in hostile_entities(snap).items()
-                if mob.get("name") != "creeper" and (pos := position(mob.get("pos")))
-                and ((self.goal and mob.get("name") == self.goal
-                      and math.dist(snap.pos, pos) <= (24 if self.goal == "ghast" else 14))
-                     or ident in candidates or (ident == self.target and math.dist(snap.pos, pos) <= ARCHER_RANGE))
-                and self.probe.inside(snap, pos, 2)}
+        excluded = AVOID_ON_SIGHT | ATTACK_ONLY | {"creeper"}
+        targets = {ident: pos for ident, mob in hostile_entities(snap).items()
+                   if (name := mob.get("name")) not in excluded and (pos := position(mob.get("pos")))
+                   and ((self.goal and name == self.goal
+                         and math.dist(snap.pos, pos) <= (24 if self.goal == "ghast" else 14))
+                        or ident in candidates or (ident == self.target and math.dist(snap.pos, pos) <= ARCHER_RANGE))
+                   and self.probe.inside(snap, pos, 2)}
+        targets.update(self.attack_only_targets(snap))
+        return targets
 
     def active(self, snap):
         return self.scope == snap.scope and self.target is not None and not self.retreating
 
-    def engagement_danger(self, snap, threats, *, incoming=True):
+    def engagement_danger(self, snap, threats, *, incoming=True, attack_only=False):
         protected_burn = self.target_kind == "blaze" and any(
             effect.get("name") == "fire_resistance" and effect.get("duration_s", 0) > 0
             for effect in snap.status.get("effects", ()))
         if reason := environmental_danger(snap, self.probe, protected_burn=protected_burn):
             return reason
-        if self.must_retreat(snap, threats):
+        if self.must_retreat(snap, threats, attack_only=attack_only or self.target_kind in ATTACK_ONLY):
             return "附近有敌对生物"
         if incoming and snap.arrows and self.probe.incoming_arrow(snap):
             return INCOMING_ARROW
 
-    def unsafe_attack_destination(self, snap, point):
-        return self.must_retreat(snap, self.threats(snap, point=point))
+    def unsafe_attack_destination(self, snap, point, *, attack_only=False):
+        return self.must_retreat(snap, self.threats(snap, point=point),
+                                 attack_only=attack_only or self.target_kind in ATTACK_ONLY)
 
     def interrupted_by(self, snap):
         return self.engagement_danger(snap, self.threats(snap))
@@ -437,43 +556,59 @@ class Combat:
                      or not self.unsafe_attack_destination(snap, action.evidence)))
 
     async def engage(self, snap, inventory):
+        if self.retreating:
+            return None
         self.update_equipment(snap, inventory)
         threats = self.threats(snap)
-        if snap.hostiles_at is None or self.engagement_danger(snap, threats):
+        direct = self.attack_only_targets(snap) if not threats else {}
+        if snap.hostiles_at is None or self.engagement_danger(snap, threats, attack_only=bool(direct)):
             return None
-        targets = self.targets(snap)
+        targets = direct if self.must_retreat(snap, threats) else self.targets(snap)
         if self.goal == "ghast" and snap.ghast_kill:
             _, ident, projectile, point = snap.ghast_kill
             if ident == self.target and projectile in self.reflected:
-                self.kill = self.clock(), ident, point, True, snap.scope
+                self.kill = self.clock(), ident, point, snap.scope
                 return None
         defeated = snap.defeated.get(self.target)
         if (self.goal and self.goal == self.target_kind != "ghast" and defeated and self.swing_at is not None
                 and -0.2 <= defeated[0] - self.swing_at <= 2):
-            self.kill = self.clock(), self.target, defeated[1], True, snap.scope
+            self.kill = self.clock(), self.target, defeated[1], snap.scope
             return None
         if self.target is not None and self.target not in targets:
             if self.goal == "ghast" and self.reflected:
-                self.kill = self.clock(), self.target, None, False, snap.scope
+                self.kill = self.clock(), self.target, None, snap.scope
                 return None
-            if (self.goal and self.target_kind == self.goal and self.target not in hostile_entities(snap)
-                    and self.swing and math.dist(snap.pos, self.swing) <= 5):
-                self.kill = self.clock(), self.target, self.swing, False, snap.scope
+            if (self.goal and self.goal != "ghast" and self.target_kind == self.goal
+                    and self.target not in hostile_entities(snap)
+                    and self.swing and math.dist(snap.pos, self.swing) <= 5 and self.swing_at is not None
+                    and self.clock() - self.swing_at <= KILL_CHECK_SECONDS):
+                self.kill = self.clock(), self.target, self.swing, snap.scope
                 return None
             self.clear_target()
-        if not snap.status.get("on_ground") or snap.status.get("in_water") or snap.status.get("submerged"):
+        if snap.status.get("in_water") or snap.status.get("submerged"):
             return None
         entities = hostile_entities(snap)
         choices = [self.target] if self.target is not None else sorted(targets, key=lambda ident: (
-            entities[ident].get("name") != self.goal, math.dist(snap.pos, targets[ident]), ident))
+            entities[ident].get("name") != self.goal, entities[ident].get("name") in ATTACK_ONLY,
+            math.dist(snap.pos, targets[ident]), ident))
         for ident in choices:
             kind = entities[ident].get("name")
             if kind == "ghast":
                 return await self.engage_ghast(snap, ident, targets[ident])
             target = targets[ident]
-            action = await self.engagement_step(snap, ident, target, kind)
+            attack_only = kind in ATTACK_ONLY
+            if attack_only:
+                try:
+                    async with asyncio.timeout(0.35):
+                        action = await self.engagement_step(snap, ident, target, kind)
+                except TimeoutError:
+                    action = None
+            else:
+                action = await self.engagement_step(snap, ident, target, kind)
             if action is not None:
                 self.target, self.target_name = ident, kind
+                if attack_only:
+                    return action
                 offhand = inventory.get("offhand") or snap.status.get("offhand") or {}
                 if offhand.get("name") != "shield" and count_items(inventory)["shield"]:
                     equip = Action("equip", {"item": "shield", "slot": "off-hand"}, "接战前把盾牌装备到副手",
@@ -485,7 +620,7 @@ class Combat:
                     return replace(guard, summary="短暂举盾后反击", purpose="engagement_guard")
                 return action
             if (self.target == ident and self.clock() >= self.next_swing
-                    and (not melee_spacing(kind) or math.dist(snap.pos, target) > ATTACK_REACH + 0.8)):
+                    and (attack_only or not melee_spacing(kind) or math.dist(snap.pos, target) > ATTACK_REACH + 0.8)):
                 self.clear_target()
         return None
 
@@ -493,7 +628,6 @@ class Combat:
         if not self.active(snap):
             if not (await self.probe.floor_check(snap, cell(snap.pos))).safe:
                 return None
-            self.drop_ids.update(entity.get("id") for entity in await self.probe.dropped_items(snap, radius=28))
             self.target, self.target_name = ident, "ghast"
         flight = self.ghast_flight(snap, shooter=ident)
         if flight and (action := self.reflect_fireball(flight)):
@@ -533,49 +667,83 @@ class Combat:
         self.reflected.add(projectile)
         return True
 
+    async def clear_melee_lane(self, snap, feet, target):
+        eye = feet[0], feet[1] + 1.62, feet[2]
+        for height in (0.85, 0.5):
+            aim = target[0], target[1] + height, target[2]
+            blocks = await asyncio.gather(*(self.probe.block(snap, point) for point in ray_cells(eye, aim)))
+            if all(block.get("name") in SHOT_CLEAR_BLOCKS for block in blocks):
+                return True
+        return False
+
     async def engagement_step(self, snap, ident, target, kind):
         origin = cell(snap.pos)
         distance = self.target_distance(snap, ident, target)
-        scanned_distance = math.dist(snap.pos, target)
         spacing = melee_spacing(kind)
+        attack_only = kind in ATTACK_ONLY
+        in_reach = distance < ATTACK_REACH and origin not in self.attack_stands
+        if in_reach and attack_only:
+            in_reach = await self.clear_melee_lane(snap, snap.pos, target)
+        if in_reach and self.clock() >= self.next_swing:
+            self.out_of_reach = None
+            limits = {"max_hits": 1, "timeout": 450} if attack_only else self.attack_limit(snap, ident, target, kind)
+            return self.strike(snap, ident, limits)
+        if in_reach and (attack_only or distance >= spacing - 0.15):
+            return None
+        scanned_distance = math.dist(snap.pos, target)
         steps = []
         backsteps = []
-        points = [(origin[0] + dx, origin[1] + dy, origin[2] + dz)
-                  for dx, dz in CARDINAL for dy in (0, 1, -1)]
-        points = [point for point in points if not self.unsafe_attack_destination(snap, point)]
-        movements = await asyncio.gather(*(self.probe.evade_args(snap, point) for point in points))
-        for point, args in zip(points, movements):
-            if not args:
+        x, y, z = origin
+        paths = [(x + dx, y + dy, z + dz) for dx, dz in CARDINAL for dy in (0, 1, -1)]
+        if not in_reach:
+            for dx, dz in CARDINAL:
+                for length in range(1, EVADE_MAX_STEPS + 1):
+                    point = x + dx * length, y, z + dz * length
+                    if (self.unsafe_attack_destination(snap, point, attack_only=attack_only)
+                            or (not attack_only and math.dist(stand_position(point), target) >= distance - 0.2)):
+                        break
+                    if length > 1:
+                        paths.append(point)
+        for point in paths:
+            if self.unsafe_attack_destination(snap, point, attack_only=attack_only):
                 continue
             next_distance = math.dist(stand_position(point), target)
-            if (distance < spacing - 0.15
-                    and next_distance > max(distance + 0.38, scanned_distance + 0.2)):
-                backsteps.append((next_distance < spacing, abs(next_distance - 2.95), point, args))
-            if (point not in self.attack_stands and (next_distance >= spacing - 0.2 or distance > ATTACK_REACH + 0.3)
-                    and (next_distance < distance - 0.2
-                         or (origin in self.attack_stands and next_distance < ATTACK_REACH))):
-                steps.append((next_distance < spacing - 0.2, abs(next_distance - 2.95) if spacing else next_distance,
-                              point, args))
-        if distance < ATTACK_REACH and origin not in self.attack_stands:
-            if self.clock() >= self.next_swing:
-                if kind == self.goal and self.swing is None:
-                    self.drop_ids.update(entity.get("id") for entity in await self.probe.dropped_items(snap))
-                self.out_of_reach = None
-                return Action("attack", {"entity_id": ident, "chase": False, "feedback": True,
-                                         "stop_on": [], **self.attack_limit(snap, ident, target, kind)},
-                              "原地攻击敌怪", "target_attack", evidence=origin, target_entity=ident)
-            if backsteps:
-                _, _, point, args = min(backsteps, key=lambda step: step[:3])
-                return Action("control", args, "挥击冷却中后撤一步", "evade", evidence=point, target_entity=ident)
-            return None
-        if steps:
-            _, _, point, args = min(steps, key=lambda step: step[:3])
-            return Action("control", args, "沿已核对落脚点接近目标", "evade",
-                          evidence=point, target_entity=ident)
+            if in_reach and next_distance > max(distance + 0.38, scanned_distance + 0.2):
+                backsteps.append((next_distance < spacing, abs(next_distance - 2.95), point))
+            if in_reach or point in self.attack_stands:
+                continue
+            if attack_only:
+                can_approach = next_distance < ATTACK_REACH
+            else:
+                can_approach = (next_distance >= spacing - 0.2 or distance > ATTACK_REACH + 0.3) and (
+                    next_distance < distance - 0.2 or (origin in self.attack_stands and next_distance < ATTACK_REACH))
+            if can_approach:
+                steps.append((next_distance < spacing - 0.2, abs(next_distance - 2.85), point))
+        ordered = sorted(steps or backsteps)
+        for offset in range(0, len(ordered), 3):
+            points = [point for _, _, point in ordered[offset:offset + 3]]
+            movements = await asyncio.gather(*(self.probe.evade_args(snap, point, running=not in_reach)
+                                               for point in points))
+            for point, args in zip(points, movements):
+                if args and (not attack_only or await self.clear_melee_lane(snap, stand_position(point), target)):
+                    summary = "挥击冷却中后撤一步" if in_reach else "沿已核对路线快速接近目标"
+                    return Action("control", args, summary, "evade", evidence=point, target_entity=ident,
+                                  purpose="" if in_reach else "combat_movement")
         return None
 
     def attack_receipt(self, action, snap, response):
-        if self.scope != snap.scope or self.target != action.target_entity:
+        if self.scope != snap.scope:
+            return
+        ident = action.target_entity
+        if action.purpose == "retreat_counter":
+            hits = response.get("hits", 0)
+            if hits:
+                self.retreat_guarded = None
+            self.next_retreat_swing = self.clock() + (response.get("interval_ms", 1250) / 1000 if hits else 0.20)
+            if (self.goal and hits and response.get("killed") is True
+                    and hostile_entities(snap).get(ident, {}).get("name") == self.goal):
+                self.target, self.target_name = ident, self.goal
+        if self.target != ident:
             return
         if response.get("stop_reason") == "blocked_by_wall":
             self.attack_stands.add(cell(snap.pos))
@@ -589,26 +757,24 @@ class Combat:
             self.swing_at = self.clock() - max(0, response.get("ms", 0) - last_swing) / 1000
             self.next_swing = self.swing_at + interval / 1000
         if self.goal and self.target_kind == self.goal and response.get("killed") is True:
-            self.kill = self.clock(), self.target, self.swing, bool(self.swing), snap.scope
+            self.kill = self.clock(), self.target, self.swing, snap.scope
 
     async def kill_result(self, snap):
-        started, ident, point, has_receipt, scope = self.kill
-        if scope != snap.scope:
+        started, ident, point, scope = self.kill
+        if scope != snap.scope or self.probe.api.session != scope[0]:
             return "击杀待确认"
         evidence = snap.defeated.get(ident) if self.goal != "ghast" else None
         if evidence and self.swing_at is not None and -0.2 <= evidence[0] - self.swing_at <= 2:
             point = evidence[1]
-            has_receipt = True
-            self.kill = started, ident, point, has_receipt, scope
-        if not has_receipt or not point:
-            if self.goal != "ghast" and point and self.clock() - started < 0.6:
-                return None
+        if not point or not snap.pos or math.dist(snap.pos, point) >= KILL_SEARCH_RADIUS:
             return "击杀待确认"
-        drops = (await self.probe.dropped_items(snap, radius=28) if self.goal == "ghast"
-                 else await self.probe.dropped_items(snap))
-        for drop in item_drops(drops):
-            if (drop.entity is not None and drop.entity not in self.drop_ids
-                    and drop.name in MOB_DROPS[self.goal] and math.dist(drop.pos, point) <= 2.5):
-                self.kill_drop = {"实体": drop.entity, "物品": drop.name, "坐标": drop.pos}
-                return "目标完成"
-        return "击杀待确认" if self.clock() - started >= 2 else None
+        result = await self.probe.api.observe("get_entities", {"types": [self.goal], "radius": KILL_SEARCH_RADIUS})
+        if self.probe.api.session != scope[0]:
+            return "击杀待确认"
+        entities = result.get("entities")
+        # The API returns only the 40 closest matches. Absence from a full list is inconclusive.
+        if (isinstance(entities, list) and len(entities) < ENTITY_SCAN_LIMIT
+                and all(isinstance(entity, dict) and type(entity.get("id")) is int and entity["id"] != ident
+                        for entity in entities)):
+            return "目标完成"
+        return "击杀待确认" if self.clock() - started >= KILL_CHECK_SECONDS else None

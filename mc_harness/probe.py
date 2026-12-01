@@ -299,6 +299,13 @@ class Probe:
             if self.scope == snap.scope and key == self.shelter_key(snap):
                 self.mining_shelter = key, time.monotonic(), dict(zip((ident for ident, _, _ in mobs), routes))
 
+    async def scan_mining_shelter(self, observer):
+        while True:
+            snap = observer.latest
+            if observer.usable(snap):
+                await self.refresh_mining_shelter(snap)
+            await asyncio.sleep(min(observer.interval, 0.15))
+
     async def read_mob_approach(self, snap, origin, name, *, removed=None):
         """Return a proven route, separation, or missing terrain evidence."""
         home = cell(snap.pos)
@@ -727,10 +734,10 @@ class Probe:
                 and not any(wet_block(block) for block in values[1:]) and self.inside(snap, point, 1))
         return Hazard(tuple(point), names, safe, None in names)
 
-    async def retreat_margin(self, snap, point):
+    async def retreat_margin(self, snap, point, *, heading=None):
         x, _, z = cell(snap.pos)
         a, b, c = point
-        dx, dz = (a > x) - (a < x), (c > z) - (c < z)
+        dx, dz = heading if heading is not None else ((a > x) - (a < x), (c > z) - (c < z))
         if not self.inside(snap, (a + dx, b, c + dz), 1):
             return False
         below, ahead = await asyncio.gather(
@@ -738,6 +745,35 @@ class Probe:
             self.block(snap, (a + dx, b, c + dz)),
         )
         return standing_support(below) or solid_ground(ahead.get("name"))
+
+    def cached_retreat_margin(self, snap, point):
+        x, y, z = point
+        below = self.cached_block(snap.scope, (x, y - 1, z))
+        return (self.inside(snap, point, 1)
+                and (standing_support(below) or solid_ground(self.cached_block(snap.scope, point).get("name"))))
+
+    async def cornered(self, snap, threats):
+        if not snap.status.get("on_ground") or snap.status.get("in_water") or snap.status.get("submerged"):
+            return False
+        home = cell(snap.pos)
+        x, y, z = home
+
+        async def exit_blocked(point):
+            if not self.inside(snap, point, 1):
+                return True
+            site = await self.floor_check(snap, point)
+            if site.unknown:
+                return False
+            if not site.safe:
+                return True
+            end = stand_position(point)
+            if any(math.dist(end, foe) <= 2 for foe in threats):
+                return True
+            body = await asyncio.gather(*(self.block(snap, part) for part in opening_cells(home, point)))
+            return any(block.get("name") and (block["name"] not in PASSABLE or wet_block(block)) for block in body)
+
+        exits = ((x + dx, y + dy, z + dz) for dx, dz in CARDINAL for dy in (0, 1, -1))
+        return all(await asyncio.gather(*(exit_blocked(point) for point in exits)))
 
     async def place_check(self, snap, point, *, renewed=False, any_support=False):
         x, y, z = point
@@ -790,11 +826,13 @@ class Probe:
         duration = min(1100, 50 * math.floor((distance - 1.2) * 1000 / (7.0 * 50)))
         return {"forward": True, "sprint": True, "yaw": math.atan2(-sx, -sz), "ms": duration, "wait": False}
 
-    async def evade_args(self, snap, point):
-        if not snap.status.get("on_ground") or snap.status.get("in_water") or snap.status.get("submerged"):
+    async def evade_args(self, snap, point, *, running=False):
+        if snap.status.get("in_water") or snap.status.get("submerged"):
             return None
         x, y, z = cell(snap.pos)
         a, b, c = point
+        if not snap.status.get("on_ground") and (not running or b != y):
+            return None
         dx, dz = a - x, c - z
         steps = abs(dx) + abs(dz)
         if (dx and dz or not 1 <= steps <= EVADE_MAX_STEPS or abs(b - y) > 1
@@ -802,6 +840,17 @@ class Probe:
             return None
         dx, dz = dx // steps, dz // steps
         lane = [(x + dx * step, y, z + dz * step) for step in range(steps)] + [point]
+        velocity = position(snap.status.get("velocity")) if running and b == y else None
+        across = 2 if dx else 0
+        if velocity:
+            # Forward momentum persists for a few ticks when sprinting around a corner.
+            drift = math.floor(snap.pos[across] + velocity[across] * 0.13) - cell(snap.pos)[across]
+            if drift:
+                sx, sz = (0, drift) if dx else (drift, 0)
+                swept = [(px + sx, py, pz + sz) for px, py, pz in lane]
+                if abs(drift) != 1 or not await self.retreat_margin(snap, swept[-1], heading=(dx, dz)):
+                    return None
+                lane.extend(swept)
         floors = await asyncio.gather(*(self.floor_check(snap, step) for step in lane))
         if not all(floor.safe for floor in floors):
             return None
@@ -814,12 +863,15 @@ class Probe:
         dx, dz = a + 0.5 - snap.pos[0], c + 0.5 - snap.pos[2]
         yaw = math.atan2(-dx, -dz)
         distance = math.hypot(dx, dz)
-        duration = max(110, min(650, round(1000 * (distance + 0.1) / 4.8)))
+        sprint = running and b == y and self.can_sprint(snap)
+        duration = max(110, min(650, round(1000 * (distance + 0.1) / (5.6 if sprint else 4.8))))
         # Momentum can carry a running bot beyond the last checked block after releasing forward.
         beyond = a + (a - x) // steps, b, c + (c - z) // steps
         if not (await self.floor_check(snap, beyond)).safe:
             duration = min(duration, max(110, round(1000 * (distance - 0.35) / 6.5)))
         args = {"forward": True, "yaw": yaw, "ms": duration, "wait": False}
+        if sprint:
+            args["sprint"] = True
         if b > y:
             args["jump"] = True
         return args

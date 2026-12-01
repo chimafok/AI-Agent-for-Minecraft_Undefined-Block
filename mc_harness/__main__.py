@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from .api import GameClient, GameError
-from .combat import MOB_DROPS
+from .combat import MOB_TARGETS
 from .config import game_credentials, load_settings
 from .journal import Journal, LiveTestLog, lease, print_live_event
 from .lan import lan_bot_name, lan_bridge
@@ -53,7 +53,7 @@ def options(argv=None):
     goals = run.add_mutually_exclusive_group()
     goals.add_argument("--goal-item", help="按背包实物确认的调试目标")
     goals.add_argument("--goal-advancement", choices=ROUTES, help="已实现路线的调试进度")
-    goals.add_argument("--goal-mob", choices=MOB_DROPS, help="接战并核对一只指定种类的怪物")
+    goals.add_argument("--goal-mob", choices=MOB_TARGETS, help="接战并核对一只指定种类的怪物")
     goals.add_argument("--from-empty", action="store_true", help="从空背包自主开采第一块粗铁并记录测试日志")
     sub.add_parser("demo", help="在离线模拟世界完成铁镐")
     mining = sub.add_parser("mine-iron", help="兼容旧脚本的空背包挖铁入口")

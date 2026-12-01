@@ -7,9 +7,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from mc_harness.__main__ import options
-from mc_harness.combat import ATTACK_WINDOW_MS, Combat
+from mc_harness.combat import ATTACK_WINDOW_MS, Combat, melee_spacing
 from mc_harness.execution import Executor, HeldMovement, evade_progress, sprint_progress
 from mc_harness.probe import ArrowThreat, Probe, ray_cells
+from mc_harness.runtime import Runtime
 from mc_harness.safety import (ARCHER_EXPOSURE, INCOMING_ARROW, counted_threats, crowded_mining_area, danger,
                                threat_reach, unsafe_destination)
 from mc_harness.strategy import Action, Strategy
@@ -233,7 +234,6 @@ class CombatTests(unittest.IsolatedAsyncioTestCase):
 
     async def arm(self):
         self.probe.evade_args = AsyncMock(return_value={"forward": True, "yaw": 0, "ms": 250, "wait": False})
-        self.probe.dropped_items = AsyncMock(return_value=[])
         return await self.combat.engage(self.initial, {"held": {"name": "iron_sword"}})
 
     async def test_only_selected_target_can_be_attacked(self):
@@ -267,6 +267,76 @@ class CombatTests(unittest.IsolatedAsyncioTestCase):
         unarmed = self.publish(*nearby, health=12, held=None)
         self.assertIsNone(await self.combat.engage(unarmed, {"held": sword}))
 
+    async def test_mob_policies_share_threat_counting_and_engagement(self):
+        self.combat.goal = None
+        gear = {"held": {"name": "diamond_sword"}, "offhand": {"name": "shield"}}
+        neutral = self.publish(mob(7, 1, "zombified_piglin"), mob(8, 2, "piglin"), mob(9, 2.5, "enderman"), **gear)
+        self.assertFalse(self.combat.threats(neutral))
+        self.assertIsNone(await self.combat.engage(neutral, gear))
+        for name, distance in (("hoglin", 3), ("magma_cube", 3), ("slime", 3), ("warden", 11)):
+            with self.subTest(avoid=name):
+                current = self.publish(mob(7, distance, name), mob(8, 2.5), **gear)
+                threats = self.combat.threats(current)
+                self.assertTrue(self.combat.must_retreat(current, threats))
+                self.assertIsNone(self.combat.corner_target(current, threats))
+                self.assertIsNone(await self.combat.engage(current, gear))
+        for name in ("witch", "phantom", "drowned"):
+            with self.subTest(fight=name):
+                self.combat.clear_target()
+                current = self.publish(mob(7, 2.9, name), health=12, **gear)
+                self.assertEqual(melee_spacing(name), melee_spacing("zombie"))
+                guard = await self.combat.engage(current, gear)
+                self.assertEqual(guard.purpose, "engagement_guard")
+                self.combat.guard_ready = True
+                self.assertEqual((await self.combat.engage(current, gear)).target_entity, 7)
+
+    async def test_shulker_attacks_from_a_verified_position_without_triggering_retreat(self):
+        self.combat.goal = None
+        current = self.publish(mob(7, 2.6, "shulker"), health=11, held=None, offhand={"name": "shield"})
+        self.probe.block = AsyncMock(return_value={"name": "air"})
+        self.assertFalse(self.combat.threats(current))
+        attack = await self.combat.engage(current, {})
+        self.assertEqual((attack.verify, attack.target_entity), ("target_attack", 7))
+        self.assertTrue(self.combat.can_continue(current, attack))
+        third = self.publish(mob(7, 2.6, "shulker"), mob(8, 2.5), mob(9, 3))
+        self.assertEqual({ident for _, _, ident, _ in self.combat.threats(third)}, {8, 9})
+        unsafe = self.publish(mob(7, 2.6, "shulker"), mob(8, 2.5, "slime"))
+        self.assertFalse(self.combat.can_continue(unsafe, attack))
+        self.probe.block.return_value = {"name": "stone"}
+        self.probe.evade_args = AsyncMock(return_value=None)
+        self.assertIsNone(await self.combat.engage(current, {}))
+        self.assertFalse(self.combat.active(current))
+        distant = self.publish(mob(7, 4.5, "shulker"), health=11, held=None)
+        landing = (2, 64, 0)
+        args = {"forward": True, "yaw": -1.57, "ms": 200, "wait": False}
+        self.probe.block.return_value = {"name": "air"}
+        self.probe.evade_args.side_effect = lambda _, point, **kwargs: args if point == landing else None
+        approach = await self.combat.engage(distant, {})
+        self.assertEqual((approach.verify, approach.evidence, approach.target_entity), ("evade", landing, 7))
+
+    async def test_shulker_bullet_locks_nearest_reachable_entity_and_checks_receipt(self):
+        self.combat.goal = None
+        far = mob(47, 3.3, "shulker_bullet")
+        other = mob(48, 2.8, "shulker_bullet")
+        closest = mob(49, 2.2, "shulker_bullet")
+        current = self.publish(far, other, closest)
+        self.assertFalse(current.hostiles)
+        self.assertFalse(self.combat.threats(current))
+        self.assertEqual(self.combat.incoming_shulker_bullet(current), 49)
+        action = self.combat.intercept_shulker_bullet(current, 49)
+        self.assertEqual(action.args["entity_id"], 49)
+        self.assertEqual(action.args["max_hits"], 1)
+        executor = Executor(self.api, self.observer, self.probe, None, self.strategy, combat=self.combat)
+        self.assertFalse(executor.threatened(action, current, 0))
+        no_bullet = self.publish(far)
+        self.assertTrue(executor.threatened(action, no_bullet, 0))
+        self.assertFalse(executor.threatened(action, no_bullet, 0, in_flight=True))
+        forced_retreat = self.publish(closest, mob(8, 11, "warden"))
+        self.assertIsNone(self.combat.incoming_shulker_bullet(forced_retreat))
+        for hit, expected in (({"entity_id": 49}, True), ({"entity_id": 48}, False),
+                              ({"entity_id": 49, "occluded": True}, False)):
+            self.assertEqual(await executor.verify(action, {}, {"hit_log": [hit]}, current), expected)
+
     async def test_combat_can_approach_in_a_mine_until_the_landing_would_add_a_third_threat(self):
         near = (mob(7, 3.8), mob(8, 4.7))
         held = {"name": "stone_axe"}
@@ -275,7 +345,7 @@ class CombatTests(unittest.IsolatedAsyncioTestCase):
         landing = (1, 64, 0)
         args = {"forward": True, "yaw": -1.57, "ms": 200, "wait": False}
         self.strategy.passage_rooms.add((0, 64, 0))
-        self.probe.evade_args = AsyncMock(side_effect=lambda _, point: args if point == landing else None)
+        self.probe.evade_args = AsyncMock(side_effect=lambda _, point, **kwargs: args if point == landing else None)
         executor = Executor(self.api, self.observer, self.probe, None, self.strategy, combat=self.combat)
 
         action = await self.combat.engage(snap, {"held": held})
@@ -291,6 +361,37 @@ class CombatTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(self.combat.threats(crowded)), 1)
                 self.assertEqual(len(self.combat.threats(crowded, point=landing)), 3)
                 self.assertFalse(self.combat.can_continue(crowded, action))
+
+    async def test_combat_approaches_over_multiple_checked_steps_and_can_steer_when_hit(self):
+        self.api.observe = AsyncMock(side_effect=lambda _, args: {"name": "stone" if args["pos"][1] == 63 else "air"})
+        sword = {"name": "stone_axe"}
+        target = {**mob(7, 7), "pos": (7, 64, 0.5)}
+        current = self.publish(target, pos=(0.5, 64, 0.5), food=20, held=sword)
+        action = await self.combat.engage(current, {"held": sword})
+        self.assertEqual((action.evidence, action.purpose), ((3, 64, 0), "combat_movement"))
+        self.assertTrue(action.args["sprint"])
+        hit = self.publish(target, pos=(0.5, 64.4, 0.5), food=20, held=sword, on_ground=False)
+        self.assertIsNone(await self.probe.evade_args(hit, (3, 64, 0)))
+        self.assertTrue((await self.probe.evade_args(hit, (3, 64, 0), running=True))["forward"])
+
+    async def test_idle_planning_yields_when_three_mobs_approach(self):
+        current = self.publish()
+        runtime = Runtime(self.api, self.observer, self.probe, None)
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def plan():
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+        pending = asyncio.create_task(runtime.plan_while_safe(current, self.observer.danger, plan()))
+        await started.wait()
+        self.publish(mob(1, 2), mob(2, 2.1), mob(3, 2.2))
+        self.assertIsNone(await asyncio.wait_for(pending, 1))
+        self.assertTrue(cancelled.is_set())
 
     async def test_ordinary_melee_can_swing_after_a_short_guard(self):
         self.combat.goal = None
@@ -317,7 +418,7 @@ class CombatTests(unittest.IsolatedAsyncioTestCase):
         snap = self.publish(mob(7, 2.1))
         self.probe.dropped_items = AsyncMock(return_value=[])
         controls = {"forward": True, "yaw": 1.57, "ms": 180, "wait": False}
-        self.probe.evade_args = AsyncMock(side_effect=lambda _, point: controls if point == (-1, 64, 0) else None)
+        self.probe.evade_args = AsyncMock(side_effect=lambda _, point, **kwargs: controls if point == (-1, 64, 0) else None)
         self.assertEqual((await self.combat.engage(snap, {"held": {"name": "iron_sword"}})).verify, "target_attack")
         self.combat.next_swing = 1
         action = await self.combat.engage(snap, {"held": {"name": "iron_sword"}})
@@ -353,26 +454,71 @@ class CombatTests(unittest.IsolatedAsyncioTestCase):
     def test_retreat_reuses_verified_straight_lane_only_while_moving(self):
         self.now = time.monotonic()
         start = self.publish(mob(7, 3), pos=[0.5, 64, 0.5])
-        args = {"forward": True, "sprint": True, "yaw": 0, "ms": 650, "wait": False}
+        args = {"forward": True, "sprint": True, "yaw": 0, "ms": 900, "wait": False}
         action = Action("control", args, "撤离", "sprint", emergency=True, evidence=(0, 64, -4))
         executor = Executor(self.api, self.observer, self.probe, Mock(), self.strategy, combat=self.combat)
-        executor.held_movement = HeldMovement(action, start.scope, start.pos, self.now + 0.65, start.danger)
+        executor.held_movement = HeldMovement(action, start.scope, start.pos, self.now + 0.9, start.danger)
         extended = replace(action, evidence=(0, 64, -6))
         self.now += 0.2
-        held = {"keys": ["forward", "sprint"], "release_in_ms": 400}
+        held = {"keys": ["forward", "sprint"], "release_in_ms": 650}
         self.publish(pos=[0.5, 64, -0.1], velocity=[0, 0, -4], held_controls=held)
         self.assertTrue(executor.can_keep_moving(extended))
         self.assertFalse(executor.can_keep_moving(replace(extended, evidence=(1, 64, -6))))
         self.assertFalse(executor.can_keep_moving(replace(extended, emergency=False)))
         self.publish(pos=[0.5, 64, -0.1], velocity=[0, 0, 0], held_controls=held)
         self.assertFalse(executor.can_keep_moving(extended))
-        self.publish(pos=[0.5, 64, -0.1], velocity=[0, 0, -4], held_controls={**held, "release_in_ms": 40})
+        self.publish(pos=[0.5, 64, -0.1], velocity=[0, 0, -4], held_controls={**held, "release_in_ms": 300})
         self.assertFalse(executor.can_keep_moving(extended))
+
+    async def test_retreat_handoff_shortens_the_press_after_crossing_a_checked_cell(self):
+        start = self.publish(pos=[0.7, 64, 0.5])
+        args = {"forward": True, "sprint": True, "yaw": -1.57, "ms": 800, "wait": False}
+        action = Action("control", args, "撤离", "sprint", emergency=True, evidence=(6, 64, 0))
+        journal = SimpleNamespace(start_action=AsyncMock(return_value=1), finish_action=AsyncMock(), trace=Mock())
+        executor = Executor(self.api, self.observer, self.probe, journal, self.strategy)
+        self.api.act = AsyncMock(return_value={"held": ["forward", "sprint"]})
+
+        async def check_path(*_):
+            self.publish(pos=[1.4, 64, 0.5])
+            return True
+
+        async def sample_movement(*_):
+            return self.publish(pos=[2.2, 64, 0.5]).status
+
+        executor.precheck = check_path
+        self.observer.status_after = sample_movement
+        self.assertEqual(await executor.perform(action, start, {}, time.monotonic() + 2), "success")
+        self.assertLess(self.api.act.await_args.args[1]["ms"], args["ms"])
+        self.assertEqual(executor.retreat_origin.pos, (1.4, 64, 0.5))
+        self.api.stop.assert_not_awaited()
+        self.publish(pos=[1.4, 64, 1.1])
+        self.assertFalse(executor.can_send(action, start, self.observer.danger))
+
+    async def test_retreat_turn_allows_momentum_only_over_checked_ground(self):
+        unsafe = set()
+
+        async def observe(name, args):
+            point = tuple(args["pos"])
+            block = "stone" if point[1] == 63 and point not in unsafe else "air"
+            return {"name": block}
+
+        self.api.observe = observe
+        start = self.publish(pos=[0.8, 64, 0.5], velocity=[5.6, 0, 0], food=20)
+        point = (0, 64, 3)
+        args = await self.probe.evade_args(start, point, running=True)
+        self.assertIsNotNone(args)
+        action = Action("control", args, "转向撤离", "evade", emergency=True, evidence=point)
+        executor = Executor(self.api, self.observer, self.probe, Mock(), self.strategy)
+        turned = self.publish(pos=[1.1, 64, 1.05])
+        self.assertGreater(executor.held_progress(action, start.pos, turned), 0.4)
+        unsafe.add((1, 63, 2))
+        self.probe.invalidate((1, 63, 2))
+        await self.probe.block(turned, (1, 63, 2))
+        self.assertIsNone(executor.held_progress(action, start.pos, turned))
 
     async def test_ghast_requires_matching_control_and_kill_evidence(self):
         self.combat.goal = "ghast"
         self.probe.floor_check = AsyncMock(return_value=SimpleNamespace(safe=True))
-        self.probe.dropped_items = AsyncMock(return_value=[])
         ghast = mob(7, 12, "ghast")
         sword = {"name": "diamond_sword"}
         snap = self.publish(ghast, held=sword)
@@ -391,20 +537,26 @@ class CombatTests(unittest.IsolatedAsyncioTestCase):
                 {"type": "ghast_reflection_kill", "id": 7, "t": 10_000, "projectile": 44, "pos": [12, 64, 0]}, snap))
         death = self.publish(ghast, held=sword)
         self.assertIsNone(await self.combat.engage(death, {}))
-        self.probe.dropped_items.return_value = [{"id": 50, "item": "ghast_tearx1", "pos": [12, 64, 0]}]
+        self.api.observe = AsyncMock(return_value={"entities": []})
         self.assertEqual(await self.combat.kill_result(death), "目标完成")
+        self.api.observe.assert_awaited_once_with("get_entities", {"types": ["ghast"], "radius": 64})
         self.api.session += 1
         new_scope = self.publish()
         self.combat.enter(new_scope)
         self.assertIsNone(new_scope.ghast_kill)
         self.assertFalse(self.combat.reflected)
 
-    async def test_entity_scan_requests_ghast_by_name(self):
+    async def test_entity_scan_includes_mobs_outside_hostile_category_and_separates_projectiles(self):
         ghast = {**mob(7, 12, "ghast"), "type": "mob"}
-        self.api.observe = AsyncMock(return_value={"entities": [ghast]})
+        hoglin = {**mob(8, 3, "hoglin"), "type": "animal"}
+        bullet = {**mob(9, 2, "shulker_bullet"), "type": "projectile"}
+        self.api.observe = AsyncMock(return_value={"entities": [ghast, hoglin, bullet]})
         await self.observer.refresh_hostiles(self.initial)
-        self.api.observe.assert_awaited_once_with("get_entities", {"radius": 14, "types": ["hostile", "ghast"]})
-        self.assertEqual(self.observer.latest.hostiles[0]["name"], "ghast")
+        self.api.observe.assert_awaited_once_with("get_entities", {
+            "radius": 14, "types": ["hostile", "ghast", "phantom", "hoglin", "magma_cube", "slime", "shulker",
+                                    "shulker_bullet"]})
+        self.assertEqual([entity["name"] for entity in self.observer.latest.hostiles], ["ghast", "hoglin"])
+        self.assertEqual(self.observer.latest.shulker_bullets[0]["id"], 9)
 
     async def test_observer_forgets_expired_removed_and_out_of_scope_arrows(self):
         arrow = {"type": "arrow_flight", "id": 11, "t": time.time() * 1000, "pos": [-5, 65, 0], "velocity": [30, 0, 0]}
@@ -606,6 +758,92 @@ class CombatTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(danger(outside_initial_range, self.probe))
         self.assertFalse(self.combat.threats(outside_initial_range))
 
+    async def test_retreat_waits_for_all_attack_ranges_and_a_second_clear_scan(self):
+        self.combat.start_retreat()
+        sword = {"name": "diamond_sword"}
+        near = self.publish(mob(7, 2), mob(8, 2.8), held=sword)
+        threats = self.combat.threats(near)
+        self.assertTrue(self.combat.can_fight(near, threats))
+        self.assertFalse(self.combat.can_finish_retreat(near, unsafe=bool(threats)))
+        self.assertIsNone(await self.combat.engage(near, {"held": sword}))
+
+        self.now += 0.2
+        shooter = self.publish(mob(7, 5), mob(8, 10, "skeleton"))
+        self.assertFalse(self.combat.can_finish_retreat(shooter, unsafe=bool(self.combat.threats(shooter))))
+        self.now += 0.2
+        clear = self.publish(mob(7, 5), mob(8, 15, "skeleton"))
+        self.assertFalse(self.combat.can_finish_retreat(clear, unsafe=False))
+        self.assertFalse(self.combat.can_finish_retreat(clear, unsafe=False))
+        self.assertFalse(self.combat.can_finish_retreat(replace(clear, hostiles_at=None), unsafe=False))
+        self.now += 0.2
+        clear = self.publish(mob(7, 5), mob(8, 15, "skeleton"))
+        self.assertFalse(self.combat.can_finish_retreat(clear, unsafe=False))
+        self.now += 0.2
+        clear = self.publish(mob(7, 5), mob(8, 15, "skeleton"))
+        self.assertTrue(self.combat.can_finish_retreat(clear, unsafe=False))
+        self.combat.finish_retreat()
+        self.assertFalse(self.combat.retreating)
+
+    async def test_retreat_can_keep_running_beyond_the_immediate_threat_range(self):
+        near = self.publish(mob(7, 2), food=20)
+        self.combat.start_retreat(self.combat.threats(near))
+        escape = Action("control", {}, "撤离", "sprint", emergency=True, evidence=(-4, 64, 0))
+        with patch.object(self.strategy, "retreat_from_hostiles", return_value=escape) as route:
+            self.assertIs(await self.combat.retreat_action(near, {}, "附近有敌对生物"), escape)
+            self.now += 0.2
+            clear = self.publish(mob(7, 5), food=20)
+            self.assertFalse(self.combat.threats(clear))
+            self.assertFalse(self.combat.can_finish_retreat(clear, unsafe=False))
+            self.assertIs(await self.combat.retreat_action(clear, {}, "附近有敌对生物"), escape)
+            self.assertEqual(route.await_args.args[1], [((5, 64, 0), 98)])
+
+    def test_zombie_retreat_uses_pursuit_range_and_requires_wide_observation(self):
+        initial = self.publish(mob(7, 2))
+        self.combat.start_retreat(self.combat.threats(initial))
+        self.assertEqual(self.combat.retreat_search_radius, 100)
+        for distance in (35, 97, 98):
+            with self.subTest(distance=distance):
+                self.now += 0.2
+                snap = replace(self.publish(mob(7, distance)), hostile_scan_radius=100)
+                self.assertFalse(self.combat.threats(snap))
+                self.assertFalse(self.combat.can_finish_retreat(snap, unsafe=False))
+        self.now += 0.2
+        self.assertFalse(self.combat.can_finish_retreat(self.publish(), unsafe=False))
+        self.now += 0.2
+        wide = replace(self.publish(mob(7, 99)), hostile_scan_radius=100)
+        self.assertFalse(self.combat.can_finish_retreat(wide, unsafe=False))
+        self.now += 0.2
+        missing = replace(self.publish(), hostile_scan_radius=100)
+        self.assertTrue(self.combat.can_finish_retreat(missing, unsafe=False))
+
+    def test_retreat_waits_when_a_special_pursuer_is_still_visible(self):
+        for name, distance, radius in (("phantom", 65, 128), ("warden", 28, 256)):
+            with self.subTest(name=name):
+                self.combat.finish_retreat()
+                initial = self.publish(mob(7, 2, name))
+                self.combat.start_retreat(self.combat.threats(initial))
+                self.assertEqual(self.combat.retreat_search_radius, radius)
+                for _ in range(2):
+                    self.now += 0.2
+                    visible = replace(self.publish(mob(7, distance, name)), hostile_scan_radius=radius)
+                    self.assertFalse(self.combat.can_finish_retreat(visible, unsafe=False))
+                self.now += 0.2
+                self.assertFalse(self.combat.can_finish_retreat(replace(self.publish(), hostile_scan_radius=radius),
+                                                               unsafe=False))
+                self.now += 0.2
+                self.assertTrue(self.combat.can_finish_retreat(replace(self.publish(), hostile_scan_radius=radius),
+                                                              unsafe=False))
+
+    def test_retreat_keeps_the_range_of_an_observed_fireball_attacker(self):
+        ghast = mob(7, 12, "ghast")
+        flight = GhastFlight(self.now, 44, 7, (3, 65, 0), (-1, 0, 0), 2.9, (-1.57, 0.05), True)
+        firing = replace(self.publish(ghast), ghast_flights=(flight,))
+        self.combat.start_retreat(self.combat.threats(firing))
+        quiet = self.publish(ghast)
+        self.assertTrue(self.combat.threats(quiet))
+        distant = self.publish(mob(7, 15, "ghast"))
+        self.assertFalse(self.combat.threats(distant))
+
     async def test_short_retreat_checks_progress_once_before_the_press_expires(self):
         self.api.act = AsyncMock(return_value={"held": ["forward"]})
         journal = SimpleNamespace(start_action=AsyncMock(return_value=1),
@@ -628,41 +866,109 @@ class CombatTests(unittest.IsolatedAsyncioTestCase):
         self.observer.status_after.assert_awaited_once()
         self.assertIs(executor.retreat_sample, self.observer.latest)
 
-    async def test_daylight_retreat_can_use_a_long_sprint_at_full_health(self):
+    async def test_retreat_prefers_a_verified_move_to_even_off_the_lane_center(self):
         async def flat_world(name, args):
             return {"name": "stone" if args["pos"][1] == 63 else "air"}
 
         self.api.observe = flat_world
-        snap = self.publish(mob(7, 2.1), pos=[0.5, 64, 0.5], is_day=True, food=20)
+        snap = self.publish(mob(7, 2.1), pos=[0.5, 64, 0.82], is_day=True, food=20)
         self.combat.start_retreat()
         action = await self.combat.retreat_action(snap, {}, "附近有敌对生物")
-        self.assertEqual(action.verify, "sprint")
-        self.assertGreater(action.args["ms"], 500)
+        self.assertEqual((action.name, action.purpose, action.args["range"]), ("move_to", "retreat_walk", 1))
+        self.assertGreaterEqual(len(action.route["waypoints"]), 3)
+        self.assertTrue(await Executor(self.api, self.observer, self.probe, Mock(), self.strategy).precheck(action, snap))
 
-    async def test_killed_receipt_requires_new_local_drop(self):
+    async def test_retreat_move_to_can_cross_a_step_without_stopping_for_melee_damage(self):
+        async def slope(name, args):
+            x, y, _ = args["pos"]
+            return {"name": "stone" if y <= (64 if x <= -3 else 63) else "air"}
+
+        self.api.observe = slope
+        snap = self.publish(mob(7, 2.2), pos=[0.5, 64, 0.5], food=20)
+        self.combat.start_retreat(self.combat.threats(snap))
+        action = await self.combat.retreat_action(snap, {}, "附近有敌对生物")
+        self.assertEqual(action.purpose, "retreat_walk")
+        self.assertEqual(action.route["waypoints"][:3], ((-1, 64, 0), (-2, 64, 0), (-3, 65, 0)))
+        executor = Executor(self.api, self.observer, self.probe, Mock(), self.strategy, combat=self.combat)
+        after_hit = self.publish(mob(7, 1), pos=[-2.0, 64.6, 0.5], health=16, on_ground=False)
+        self.assertFalse(executor.left_planned_movement(action, after_hit))
+        self.assertFalse(executor.threatened(action, after_hit, snap.danger, in_flight=True))
+        with patch.object(self.probe, "incoming_arrow", return_value=True):
+            self.assertTrue(executor.threatened(action, after_hit, snap.danger, in_flight=True))
+
+    async def test_retreat_turns_before_reaching_a_known_wall(self):
+        async def flat_world(name, args):
+            x, y, _ = args["pos"]
+            return {"name": "stone" if y == 63 or x == 4 and y in (64, 65) else "air"}
+
+        self.api.observe = flat_world
+        snap = self.publish(pos=[0.5, 64, 0.5], is_day=True, food=20)
+        await self.probe.block(snap, (4, 64, 0))
+        action = await self.strategy.retreat_from_hostiles(
+            snap, [((-4, 64, 0.5), 98)], preferred=(1, 0, 0), control_only=True)
+        self.assertEqual(action.evidence[0], 0)
+        self.assertNotEqual(action.evidence[2], 0)
+        self.assertTrue(action.args["sprint"])
+
+    async def test_cornered_retreat_guards_then_swings_even_below_fight_health(self):
+        walls = {(x, y, z) for x, z in ((-1, 0), (1, 0), (0, 1)) for y in (64, 65)}
+
+        async def observe(name, args):
+            point = tuple(args["pos"])
+            return {"name": "stone" if point in walls or point[1] == 63 else "air"}
+
+        self.api.observe = observe
+        inventory = {"held": {"name": "diamond_sword"}, "offhand": {"name": "shield"}}
+        enemy = {**mob(7, 1.9), "pos": [0.5, 64, -1.4]}
+        snap = self.publish(enemy, pos=[0.5, 64, 0.5], health=11, **inventory)
+        self.combat.start_retreat(self.combat.threats(snap))
+        with patch.object(self.strategy, "retreat_from_hostiles", return_value=None):
+            guard = await self.combat.retreat_action(snap, inventory, "附近有敌对生物")
+            self.assertEqual((guard.purpose, guard.target_entity), ("retreat_guard", 7))
+            self.combat.retreat_guarded = 7
+            hit = await self.combat.retreat_action(snap, inventory, "附近有敌对生物")
+            self.assertEqual((hit.purpose, hit.target_entity, hit.args["chase"], hit.args["max_hits"]),
+                             ("retreat_counter", 7, False, 1))
+            self.combat.attack_receipt(hit, snap, {"hits": 1, "interval_ms": 650})
+            self.assertTrue(self.combat.retreating)
+            self.assertAlmostEqual(self.combat.next_retreat_swing, self.now + 0.65)
+            self.assertIsNone(self.combat.corner_target(self.publish(enemy, held=None), self.combat.threats(snap)))
+        for point in ((1, 64, 0), (1, 65, 0)):
+            walls.remove(point)
+            self.probe.invalidate(point)
+        self.assertFalse(await self.probe.cornered(snap, [enemy["pos"]]))
+        escape = await self.combat.retreat_action(snap, inventory, "附近有敌对生物")
+        self.assertEqual(escape.purpose, "retreat_walk")
+        self.assertGreater(escape.evidence[0], 0)
+
+    async def test_killed_receipt_requires_a_complete_scan_without_the_exact_target(self):
         attack = await self.arm()
-        old = {"id": 9, "item": "rotten_fleshx1", "pos": [2, 64, 0]}
-        self.combat.drop_ids.add(9)
         self.combat.attack_receipt(attack, self.initial, {"killed": True, "hit_log": [
             {"entity_id": 7, "dist": 2.1, "target_pos": [2, 64, 0]}]})
-        self.probe.dropped_items.return_value = [old, {**old, "id": 10, "pos": [6, 64, 0]}]
+        self.api.observe = AsyncMock(return_value={"entities": [mob(7, 2)]})
+        self.assertIsNone(await self.combat.kill_result(self.initial))
+        self.api.observe.return_value = {"entities": [mob(i, 3) for i in range(10, 50)]}
         self.assertIsNone(await self.combat.kill_result(self.initial))
         self.now += 2
         self.assertEqual(await self.combat.kill_result(self.initial), "击杀待确认")
-        self.probe.dropped_items.return_value = [old, {**old, "id": 11}]
+        self.api.observe.return_value = {"entities": [mob(11, 2)]}
         self.assertEqual(await self.combat.kill_result(self.initial), "目标完成")
+        self.api.observe.assert_awaited_with("get_entities", {"types": ["zombie"], "radius": 64})
 
-    async def test_single_swing_can_use_correlated_lan_death_and_new_drop(self):
+    async def test_single_swing_when_target_leaves_cached_scan_uses_fresh_search(self):
         attack = await self.arm()
         self.combat.attack_receipt(attack, self.initial, {"killed": False, "hit_log": [
             {"entity_id": 7, "dist": 2.1, "target_pos": [2, 64, 0]}]})
         self.now += 0.2
         gone = self.publish()
         self.assertIsNone(await self.combat.engage(gone, {"held": {"name": "diamond_sword"}}))
+        self.api.observe = AsyncMock(return_value={"entities": [mob(7, 17)]})
         self.assertIsNone(await self.combat.kill_result(gone))
-        self.probe.dropped_items.return_value = [{"id": 11, "item": "rotten_fleshx1", "pos": [3, 64, 0]}]
-        confirmed = replace(gone, defeated={7: (self.now, (3, 64, 0))})
-        self.assertEqual(await self.combat.kill_result(confirmed), "目标完成")
+        self.api.observe.return_value = {"entities": []}
+        far = replace(gone, status={**gone.status, "pos": (67, 64, 0)})
+        self.assertEqual(await self.combat.kill_result(far), "击杀待确认")
+        self.api.observe.assert_awaited_once()
+        self.assertEqual(await self.combat.kill_result(gone), "目标完成")
 
     async def test_reconnect_releases_held_retreat(self):
         action = Action("control", {"forward": True, "yaw": 0}, "撤离", "evade",

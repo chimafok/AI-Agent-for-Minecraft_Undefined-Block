@@ -28,7 +28,7 @@ from .probe import (
     pillar_site_safe, ray_cells, solid_ground, solid_wall, standing_support, wet_block,
 )
 from .safety import (
-    ARCHER_RANGE, HOSTILE_REASONS, RANGED_REASONS, approaching_hostile, counted_threats, crowded_mining_area,
+    ARCHER_RANGE, AVOID_ON_SIGHT, HOSTILE_REASONS, RANGED_REASONS, approaching_hostile, counted_threats, crowded_mining_area,
     low_oxygen, unsafe_destination,
 )
 from .workbench import WorkbenchTrail
@@ -683,7 +683,8 @@ class Strategy:
                                   and -dist <= 3.3 and (pos := position(mob.get("pos")))
                                   and self.probe.inside(snap, pos, 1)), None)
             shield = shield_action(inventory, close_creeper) if close_creeper else None
-            threats = [(coord, margin - negative_distance) for margin, negative_distance, _, mob in ranked
+            pursuit = combat.pursuit_threats(snap) if combat and combat.retreating else ()
+            threats = [(coord, margin - negative_distance) for margin, negative_distance, _, mob in pursuit or ranked
                        if (coord := position(mob.get("pos"))) is not None]
             escape = None
             if threats or reason in RANGED_REASONS:
@@ -691,7 +692,8 @@ class Strategy:
                     try:
                         async with asyncio.timeout(0.35 if shield else 0.6):
                             escape = await self.retreat_from_hostiles(snap, threats, blocked=blocked,
-                                                                     preferred=combat.direction, control_only=True)
+                                                                     preferred=combat.direction, control_only=True,
+                                                                     pathfinding=not close_creeper)
                     except TimeoutError:
                         pass
                 else:
@@ -702,7 +704,22 @@ class Strategy:
             if shield:
                 return shield
             if threats and (combat is None or not combat.tried_unchecked):
-                return self.immediate_escape(snap, threats, blocked=blocked, keep_margin=combat is not None)
+                if burst := self.immediate_escape(snap, threats, blocked=blocked, keep_margin=combat is not None):
+                    return burst
+            if combat and ranked:
+                if any(mob.get("name") in AVOID_ON_SIGHT for _, _, _, mob in ranked):
+                    return None
+                ident = combat.corner_target(snap, ranked) if not close_creeper else None
+                if ident is not None:
+                    nearby = [point for _, _, _, mob in ranked if (point := position(mob.get("pos")))]
+                    try:
+                        async with asyncio.timeout(0.25):
+                            if await self.probe.cornered(snap, nearby):
+                                return combat.corner_defense(snap, inventory, ident)
+                    except TimeoutError:
+                        pass
+                _, _, _, nearest = max(ranked, key=lambda row: row[1])
+                return shield_action(inventory, nearest, ms=450)
             return None
         border = self.probe.bounds.get(snap.scope[2])
         target = (border.x, snap.pos[1], border.z) if border else cell(snap.pos)
@@ -715,10 +732,11 @@ class Strategy:
                 and (snap.status.get("is_day") is False or snap.arrow_hit is not None
                      or any(exposed is True for _, _, exposed in self.probe.archer_lanes(snap))))
 
-    async def control_evade(self, snap, point):
-        if not self.probe.deferred("control", point) and (args := await self.probe.evade_args(snap, point)):
+    async def control_evade(self, snap, point, *, running=False):
+        if not self.probe.deferred("control", point) and (args := await self.probe.evade_args(snap, point, running=running)):
             summary = "沿已核对的短路段躲避射击" if snap.arrow_hit else "转向沿已核对的短路段撤离"
-            return Action("control", args, summary, "evade", emergency=True, evidence=point)
+            return Action("control", args, summary, "evade", emergency=True, evidence=point,
+                          purpose="combat_movement" if running else "")
         return None
 
     def immediate_escape(self, snap, threats, *, blocked=(), keep_margin=False):
@@ -746,7 +764,8 @@ class Strategy:
             return Action("control", args, "危急短冲，使用已有观察", "burst", emergency=True, evidence=point)
         return None
 
-    async def retreat_from_hostiles(self, snap, threats, *, blocked=(), preferred=None, control_only=None):
+    async def retreat_from_hostiles(self, snap, threats, *, blocked=(), preferred=None, control_only=None,
+                                    pathfinding=False):
         home = cell(snap.pos)
         keep_margin = control_only is True
         if control_only is None:
@@ -756,9 +775,14 @@ class Strategy:
                   for dx, dz in CARDINAL for dy in (0, 1, -1)}
         nearby.update(point for point in walked if math.dist(home, point) <= 4)
         straight = {}
+        turn_ahead = False
+        if keep_margin and preferred and not preferred[1]:
+            dx, _, dz = preferred
+            turn_ahead = any(self.probe.escape_floor_hint(snap, (home[0] + dx * step, home[1], home[2] + dz * step))
+                             is False for step in range(1, 5))
         move_steps = 6 if snap.status.get("is_day") is False else 4
         allow_sprint = self.probe.can_sprint(snap)
-        if snap.status.get("on_ground"):
+        if snap.status.get("on_ground") or keep_margin:
             max_steps = SPRINT_MAX_STEPS if allow_sprint else move_steps
             for dx, dz in CARDINAL:
                 path = tuple((home[0] + step * dx, home[1], home[2] + step * dz) for step in range(1, max_steps + 1))
@@ -771,7 +795,8 @@ class Strategy:
         if archer is None and (control_only or snap.arrow_hit):
             archer = next((point for _, point, exposed in lanes if exposed is None), None)
         if archer:
-            threats = [(foe, reach) for foe, reach in threats if foe != archer] + [(archer, ARCHER_RANGE)]
+            reach = max(ARCHER_RANGE, max((reach for foe, reach in threats if foe == archer), default=0))
+            threats = [(foe, limit) for foe, limit in threats if foe != archer] + [(archer, reach)]
         def clearance(pos):
             return min((math.dist(pos, foe) - reach for foe, reach in threats), default=0)
 
@@ -808,13 +833,17 @@ class Strategy:
             target = stand_position(point)
             path = straight.get(point, (point,))
             gain = escape_gain(target)
-            detour = bool(blocked) and len(path) == 1 and gain >= -0.15
-            if detour or (gain >= 0.15 and all(escape_gain(stand_position(step)) >= 0.15 for step in path)):
+            heading = sum(a * b for a, b in zip(edge[1], preferred)) if preferred else 0
+            detour = (keep_margin or bool(blocked)) and len(path) == 1 and -0.15 <= gain < 0.15 and heading >= 0
+            min_gain = -0.15 if keep_margin else 0.15
+            if detour or (gain >= 0.15 and all(escape_gain(stand_position(step)) >= min_gain for step in path)):
                 fresh = not any(self.probe.deferred("avoid_return", step) for step in path)
                 away = not any(approaching_hostile(snap, stand_position(step),
                                                    screened=self.probe.isolated_mobs(snap, step)) for step in path)
                 if detour and not away:
                     continue
+                early_turn = turn_ahead and 2 <= len(path) <= EVADE_MAX_STEPS and heading == 0
+                checked_turn = early_turn and all(self.probe.escape_floor_hint(snap, step) is True for step in path)
                 score = gain + (0.75 if point in walked else 0)
                 if control_only:
                     yaw = snap.status.get("yaw")
@@ -826,10 +855,12 @@ class Strategy:
                     score -= 0.25 * abs(point[1] - home[1])
                     if edge[1] == preferred:
                         score += 0.5
-                candidates.append((away, fresh, not control_only and point in walked, score, point))
+                candidates.append((away, early_turn, checked_turn, fresh, not control_only and point in walked, score, point))
         async def control_route(point):
             path_size = len(straight.get(point, (point,)))
-            sprint = allow_sprint and path_size >= SPRINT_MIN_STEPS
+            direction = retreat_edge(snap.pos, point)[1]
+            turning = keep_margin and preferred and direction != preferred and path_size <= EVADE_MAX_STEPS
+            sprint = allow_sprint and path_size >= SPRINT_MIN_STEPS and not turning
             evade = control_only and path_size <= EVADE_MAX_STEPS
             if not (sprint or evade) or self.probe.deferred("control", point):
                 return None
@@ -842,25 +873,67 @@ class Strategy:
                         summary = "沿已核对路段疾跑，避开射线"
                     return Action("control", args, summary, "sprint",
                                   emergency=True, evidence=point)
-            if evade and (action := await self.control_evade(snap, point)):
+            if evade and (action := await self.control_evade(snap, point, running=keep_margin)):
                 if archer and not snap.arrow_hit:
                     return replace(action, summary="沿短路段提前离开射线")
                 return action
             return None
 
         ordered = sorted(candidates, reverse=True)
+        if pathfinding and snap.status.get("on_ground") and not snap.status.get("in_water"):
+            terrain = Terrain(self.probe, snap)
+            directions = dict.fromkeys(retreat_edge(snap.pos, row[-1])[1][::2] for row in ordered if row[0])
+            waypoints = ()
+            try:
+                async with asyncio.timeout(0.32):
+                    for dx, dz in directions:
+                        path = []
+                        previous = home
+                        for step in range(1, SPRINT_MAX_STEPS + 1):
+                            x, y, z = previous[0] + dx, previous[1], previous[2] + dz
+                            if (step - 1) % 3 == 0:
+                                # Read a short stretch together so a cold scan can still yield a usable prefix.
+                                await terrain.read([(x + dx * n, y + dy, z + dz * n)
+                                                    for n in range(3) for dy in (-1, 0, 1)], {})
+                            for landing in ((x, y, z), (x, y + 1, z), (x, y - 1, z)):
+                                target = stand_position(landing)
+                                if (not self.probe.inside(snap, landing, 1)
+                                        or escape_gain(target) < -0.15
+                                        or approaching_hostile(snap, target, screened=self.probe.isolated_mobs(snap, landing))
+                                        or not await terrain.dry_step(previous, landing)):
+                                    continue
+                                path.append(landing)
+                                previous = landing
+                                if (escape_gain(target) >= 0.15 and not self.probe.deferred("move_to", landing)
+                                        and (len(path) >= 3 or len(path) > len(waypoints))):
+                                    waypoints = tuple(path)
+                                break
+                            else:
+                                break
+                        if len(waypoints) >= 3:
+                            break
+            except TimeoutError:
+                pass
+            if waypoints:
+                point = waypoints[-1]
+                route = {"kind": "walk", "origin": home, "landing": point, "target": point, "goal": point,
+                         "waypoints": waypoints, "cost": len(waypoints), "complete": False,
+                         "reason": "沿干燥落脚点远离追击者"}
+                action = move(point, "沿已核对的干燥路线撤离", emergency=True, purpose="retreat_walk")
+                # The last checked cell also provides a runout when pathfinder stops on the preceding cell.
+                return replace(action, route=route, args={**action.args, "range": 1 if len(waypoints) >= 3 else WAYPOINT_RANGE,
+                                                         "timeout": 1000 + 330 * len(waypoints)})
         if keep_margin and ordered:
-            _, _, _, _, point = ordered[0]
+            point = ordered[0][-1]
             if action := await control_route(point):
                 return action
             for offset in range(1, len(ordered), 6):
-                routes = await asyncio.gather(*(control_route(point)
-                    for _, _, _, _, point in ordered[offset:offset + 6]))
+                routes = await asyncio.gather(*(control_route(choice[-1]) for choice in ordered[offset:offset + 6]))
                 if action := next((route for route in routes if route), None):
                     return action
             return None
 
-        for _, _, _, _, point in ordered:
+        for *_, point in ordered:
             if action := await control_route(point):
                 return action
             path = straight.get(point, (point,))

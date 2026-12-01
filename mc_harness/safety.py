@@ -4,14 +4,49 @@ from collections.abc import Mapping
 from .world import ARCHERS, position, stand_position
 
 NEUTRAL = {"enderman", "piglin", "zombified_piglin"}
+AVOID_ON_SIGHT = {"hoglin", "magma_cube", "slime", "warden"}
+ATTACK_ONLY = {"shulker"}
 URGENT_DISTANCE = {"creeper": 6.0, "warden": 12.0, "wither": 12.0}
 NIGHT_APPROACH_RANGE = {"creeper": (9.0, 2), "spider": (6.5, 2), "skeleton": (8.0, 6)}
 ARCHER_RANGE = 14
+PURSUIT_DANGER = "仍在敌怪追击范围"
 INCOMING_ARROW = "检测到来箭"
 RANGED_DANGER = "正在遭受远程射击"
 ARCHER_EXPOSURE = "进入射手视线"
 RANGED_REASONS = {RANGED_DANGER, ARCHER_EXPOSURE}
-HOSTILE_REASONS = RANGED_REASONS | {"附近有敌对生物"}
+HOSTILE_REASONS = RANGED_REASONS | {"附近有敌对生物", PURSUIT_DANGER}
+
+# Java 1.21.11 server DefaultAttributes, Mob.finalizeSpawn and Zombie.handleAttributes.
+# Mob spawn variation can add up to 11.485% of base. The zombie modifier can
+# then multiply the result by up to 2.5. Use the upper bound without server attributes.
+ZOMBIE_FOLLOWERS = {"zombie", "husk", "drowned", "zombie_villager", "zombified_piglin"}
+FOLLOW_RANGE_BASE = {
+    **dict.fromkeys(("evoker", "piglin_brute", "vindicator"), 12),
+    **dict.fromkeys(("bogged", "camel_husk", "cave_spider", "creeper", "elder_guardian", "endermite", "giant",
+                     "guardian", "hoglin", "magma_cube", "parched", "piglin", "shulker", "silverfish", "skeleton",
+                     "slime", "spider", "stray", "vex", "witch", "wither_skeleton", "zoglin", "zombie_horse",
+                     "zombie_nautilus"), 16),
+    "illusioner": 18,
+    **dict.fromkeys(("breeze", "warden"), 24),
+    **dict.fromkeys(("creaking", "pillager", "ravager"), 32),
+    **dict.fromkeys(ZOMBIE_FOLLOWERS, 35),
+    "wither": 40,
+    "blaze": 48,
+    "enderman": 64,
+    "ghast": 100,
+}
+# These AIs can retain a target beyond their distance for finding it. Scan up
+# to the vanilla client tracking range before using absence as retreat evidence.
+PURSUIT_TRACKING_RADIUS = {"phantom": 128, "warden": 256}
+
+
+def pursuit_reach(name):
+    # The phantom has a separate 64-block target acquisition check.
+    if name == "phantom":
+        return 64
+    base = FOLLOW_RANGE_BASE.get(name, 32)
+    multiplier = 2.5 if name in ZOMBIE_FOLLOWERS else 1
+    return math.ceil(base * 1.11485 * multiplier)
 
 
 def threat_reach(snap, name, coord=None, *, origin=None):
@@ -35,15 +70,16 @@ def hostile_entities(snap):
     return entities
 
 
-def counted_threats(snap, probe, *, include=None, lanes=None, point=None):
+def counted_threats(snap, probe, *, include=None, lanes=None, point=None, ranged_attackers=()):
     entities = hostile_entities(snap)
     projected = stand_position(point) if point is not None else None
     home = snap.pos if projected is None else projected
     if lanes is None:
         lanes = probe.archer_lanes(snap, projected)
     ranged = {ident for ident, _, exposed in lanes if exposed is not False}
-    if snap.blazes:
-        shooters = tuple((ident, coord) for ident in snap.blazes
+    ranged_sources = set(snap.blazes).union(ranged_attackers) - ranged
+    if ranged_sources:
+        shooters = tuple((ident, coord) for ident in ranged_sources
                          if (coord := position(entities.get(ident, {}).get("pos"))))
         ranged.update(ident for ident, _, exposed in probe.archer_lanes(snap, projected, shooters=shooters)
                       if exposed is not False)
@@ -56,7 +92,7 @@ def counted_threats(snap, probe, *, include=None, lanes=None, point=None):
         if ident in screened:
             continue
         name = mob.get("name")
-        if name == "ender_dragon" or (name in NEUTRAL and name != include):
+        if name == "ender_dragon" or name in ATTACK_ONLY or (name in NEUTRAL and name != include):
             continue
         dist = mob.get("dist")
         coord = position(mob.get("pos"))
@@ -90,7 +126,8 @@ def crowded_mining_area(snap, point, *, ignore=None, screened=()):
         name = mob.get("name")
         coord = position(mob.get("pos"))
         ident = mob.get("id")
-        if name in NEUTRAL or name == "ender_dragon" or not coord or ident is None or ident == ignore or ident in screened:
+        if (name in NEUTRAL or name in ATTACK_ONLY or name == "ender_dragon"
+                or not coord or ident is None or ident == ignore or ident in screened):
             continue
         distance = math.dist(point, coord)
         if name in URGENT_DISTANCE and distance <= URGENT_DISTANCE[name]:
@@ -118,7 +155,7 @@ def approaching_hostile(snap, target, *, ignore=None, screened=()):
             continue
         name = mob.get("name")
         coord = position(mob.get("pos"))
-        if name in NEUTRAL or name == "ender_dragon" or not coord:
+        if name in NEUTRAL or name in ATTACK_ONLY or name == "ender_dragon" or not coord:
             continue
         distance = math.dist(target, coord)
         if distance <= threat_reach(snap, name, coord) + 1 and math.dist(snap.pos, coord) - distance >= 0.3:

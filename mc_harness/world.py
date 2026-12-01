@@ -11,6 +11,7 @@ from .inventory import count_items as count_items
 
 ARROW_PRESSURE_SECONDS = 4.5
 ARCHERS = {"skeleton", "stray", "bogged", "pillager", "parched"}
+HOSTILE_SCAN_TYPES = ["hostile", "ghast", "phantom", "hoglin", "magma_cube", "slime", "shulker", "shulker_bullet"]
 ARROW_FLIGHT_MAX_AGE = 0.70
 RANGED_TIMING_MAX_AGE = 8.0
 
@@ -90,6 +91,8 @@ class Snapshot:
     ghast_flights: tuple = ()
     ghast_kill: tuple | None = None
     defeated: Mapping = field(default_factory=dict)
+    hostile_scan_radius: float = 0
+    shulker_bullets: tuple = ()
 
     @property
     def ready(self):
@@ -111,6 +114,7 @@ class Observer:
         self.wake_events = asyncio.Event()
         self.combat_polling = False
         self.hostile_radius = 14
+        self.retreat_radius = 0
         self.ranged_watch = False
         self._published = asyncio.Event()
         self._inventory = None
@@ -121,6 +125,7 @@ class Observer:
         self.error = None
         self.cooldown_until = 0
         self._hostiles = (None, 0, ())
+        self._hostile_scan_radius = 0
         self._arrows = {}
         self._bows = {}
         self._blazes = {}
@@ -192,6 +197,9 @@ class Observer:
         if entity_scope != scope or now - observed_at > 2:
             hostiles = ()
             observed_at = None
+        bullets = tuple(entity for entity in hostiles if entity.get("name") == "shulker_bullet")
+        if bullets:
+            hostiles = tuple(entity for entity in hostiles if entity.get("name") != "shulker_bullet")
         shot = self._arrow_hit
         arrow_hit = shot[2] if shot and shot[0] == scope and now < shot[1] else None
         self._arrows = {ident: flight for ident, flight in self._arrows.items()
@@ -218,6 +226,8 @@ class Observer:
             MappingProxyType(dict(self._blazes)),
             tuple(self._ghast_flights.values()), self._ghast_kill,
             MappingProxyType({ident: (at, point) for ident, (_, at, point) in self._defeated.items()}),
+            self._hostile_scan_radius if observed_at is not None else 0,
+            bullets,
         ))
         nearest = status.get("nearest_hostile") or {}
         shooters = ARCHERS | {"blaze", "ghast"}
@@ -257,9 +267,10 @@ class Observer:
 
     async def refresh_hostiles(self, snap):
         stamp = self.clock()
+        radius = max(self.hostile_radius, self.retreat_radius)
         try:
-            # minecraft-data 1.21.11 calls ghasts "mob", though their category is hostile.
-            result = await self.api.observe("get_entities", {"radius": self.hostile_radius, "types": ["hostile", "ghast"]})
+            # Names supplement the minecraft-data hostile classification.
+            result = await self.api.observe("get_entities", {"radius": radius, "types": HOSTILE_SCAN_TYPES})
         except GameError:
             return
         latest = self.latest
@@ -268,6 +279,7 @@ class Observer:
                 and (latest.hostiles_at is None or latest.hostiles_at <= stamp)):
             self._hostiles = (snap.scope, stamp, tuple(
                 freshen(entity) for entity in result["entities"] if isinstance(entity, dict)))
+            self._hostile_scan_radius = radius
             self.publish(latest.status, latest.at)
 
     async def entity_loop(self):
@@ -275,7 +287,8 @@ class Observer:
             snap = self.latest
             if self.api.token and self.usable(snap):
                 await self.refresh_hostiles(snap)
-            await asyncio.sleep(min(self.interval, 0.18) if self.combat_polling else self.interval)
+            fast = self.combat_polling or (self.latest and self.latest.shulker_bullets)
+            await asyncio.sleep(min(self.interval, 0.18) if fast else self.interval)
 
     def track_arrow(self, event, snap):
         ident = event.get("id")
