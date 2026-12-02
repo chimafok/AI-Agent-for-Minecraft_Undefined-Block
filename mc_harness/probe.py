@@ -157,6 +157,7 @@ class MobApproach:
     origin: tuple
     reached: frozenset
     walls: frozenset
+    checked_blocks: frozenset
     can_approach: bool | None
 
 
@@ -316,10 +317,12 @@ class Probe:
         frontier = [(0, 0, origin)]
         reached = {origin: 0}
         walls = set()
+        checked_blocks = set()
         observed = {}
         uncertain = False
 
         async def read(point):
+            checked_blocks.add(point)
             if point == removed:
                 return {"name": "air"}
             if block := self.cached_block(snap.scope, point):
@@ -408,7 +411,7 @@ class Probe:
                     can_approach = None if uncertain else False
         except TimeoutError:
             pass
-        return MobApproach(origin, frozenset(reached), frozenset(walls), can_approach)
+        return MobApproach(origin, frozenset(reached), frozenset(walls), frozenset(checked_blocks), can_approach)
 
     async def preserves_mining_shelter(self, snap, point):
         routes = self.current_shelter(snap) or {}
@@ -554,9 +557,13 @@ class Probe:
         self.visible_cache.clear()
         self.invalidate_drops()
         self.block_revision += 1
-        self.mining_shelter = None
         if point is not None:
             point = tuple(point)
+            if self.mining_shelter:
+                (scope, home, _), at, routes = self.mining_shelter
+                unaffected = {ident: route for ident, route in routes.items() if point not in route.checked_blocks}
+                key = (scope, home, self.block_revision)
+                self.mining_shelter = (key, at, unaffected) if unaffected else None
             self.cache.pop((self.scope, point), None)
             self.remembered.pop(point, None)
             self.cube_seen.pop(point, None)
@@ -564,6 +571,7 @@ class Probe:
             self.cube_stones.pop(point, None)
             self.torches.pop(point, None)
         else:
+            self.mining_shelter = None
             self.cache.clear()
             self.cube_seen.clear()
             self.cube_ores.clear()

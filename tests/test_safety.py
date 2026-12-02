@@ -160,8 +160,22 @@ class MiningShelterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.probe.isolated_mobs(snap), {7})
         self.assertEqual(danger(snap, self.probe), "附近有敌对生物")
 
+    async def test_unrelated_floor_update_keeps_the_wall_proof(self):
+        await self.probe.refresh_mining_shelter(self.snap)
+        self.assertEqual(self.probe.isolated_mobs(self.snap), {7, 8})
+
+        floor = (0, 63, 2)
+        self.openings.add(floor)
+        self.probe.invalidate(floor)
+        self.assertEqual(self.probe.isolated_mobs(self.snap), {7, 8})
+        self.assertIsNone(danger(self.snap, self.probe))
+
+        self.probe.invalidate()
+        self.assertFalse(self.probe.isolated_mobs(self.snap))
+
     async def test_opening_a_wall_rechecks_the_resulting_space(self):
         self.openings.add((1, 65, 0))
+        await self.probe.block(self.snap, (1, 64, 0))
         await self.probe.refresh_mining_shelter(self.snap)
         self.assertEqual(self.probe.isolated_mobs(self.snap), {7, 8})
         self.observe.reset_mock()
