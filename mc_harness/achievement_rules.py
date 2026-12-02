@@ -17,13 +17,14 @@ ANCIENT = NETHER + "obtain_ancient_debris"
 FORTRESS = NETHER + "find_fortress"
 BLAZE = NETHER + "obtain_blaze_rod"
 BREW = NETHER + "brew_potion"
+LODESTONE = ADVENTURE + "use_lodestone"
 DIAMOND_ARMOR = (
     ("head", "head", "diamond_helmet"),
     ("chest", "torso", "diamond_chestplate"),
     ("legs", "legs", "diamond_leggings"),
     ("feet", "feet", "diamond_boots"),
 )
-PORTAL_TYPES = {"nether_portal", "portal"}
+PORTAL_TYPES = {"nether_portal"}
 SLOT_NAMES = {item: observed for observed, _, item in DIAMOND_ARMOR}
 SLOT_NAMES["iron_boots"] = "feet"
 FORTRESS_BLOCKS = {"nether_bricks", "nether_brick_fence", "nether_brick_stairs", "spawner"}

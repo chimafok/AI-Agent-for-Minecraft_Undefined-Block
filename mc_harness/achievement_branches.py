@@ -2,10 +2,10 @@ import math
 import time
 from .actions import Action
 from .inventory import stock
+from .navigation import dry_air
 from .world import cell
 from .strategy import action_key
-from .probe import AIR
-from .probe import CARDINAL
+from .probe import AIR, CARDINAL, ray_cells
 from .achievement_rules import (
     ADVENTURE,
     ANCIENT,
@@ -17,6 +17,7 @@ from .achievement_rules import (
     ENCHANT,
     HUSBANDRY,
     LAVA_BUCKET,
+    LODESTONE,
     NETHER,
     add,
 )
@@ -45,7 +46,7 @@ async def optional(route, snap, inv, bag, done, scores, remaining, *, nearby=Fal
         offer(HUSBANDRY + "tactical_fishing", 25, .9, lambda: bucket_fish(route, snap, bag))
         offer(HUSBANDRY + "tame_an_animal", 30, .85, lambda: use_entity(route, snap, bag, "bone", {"wolf"}))
         offer(ADVENTURE + "trade", 40, .9, lambda: trade(route, snap, bag, nearby))
-        offer(ADVENTURE + "use_lodestone", 35, 1, lambda: lodestone(route, snap, inv, bag, nearby))
+        offer(LODESTONE, 35, 1, lambda: lodestone(route, snap, inv, bag, nearby))
         offer(HUSBANDRY + "make_a_sign_glow", 30, .9, lambda: glow_sign(route, snap, bag, nearby))
     if dim in {"overworld", "nether"} and bag["diamond_pickaxe"]:
         offer(CRYING, 35, 1, lambda: mine_visible(route, snap, inv, bag, "crying_obsidian", nearby))
@@ -119,17 +120,36 @@ async def plant(route, snap, inv, bag, nearby):
 
 
 async def fish(route, snap, inv, bag, nearby):
-    for _, point in await route.hits(snap, {"water"}, 8 if nearby else 16):
-        if not 3 <= math.dist(snap.pos, point) <= 10 or not (await route.probe.floor_check(snap, cell(snap.pos))).safe:
+    water = {point for _, point in await route.hits(snap, {"water"}, 8 if nearby else 16)}
+    if not water or not (await route.probe.floor_check(snap, cell(snap.pos))).safe:
+        return None
+    for point in sorted(water, key=lambda point: fishing_target_rank(snap.pos, point, water)):
+        if not 3 <= math.dist(snap.pos, point) <= 10 or route.probe.deferred("use_item", point):
             continue
-        if not bag["fishing_rod"]:
+        if not dry_air(await route.probe.block(snap, add(point, dy=1))):
+            continue
+        aim = (point[0] + .5, point[1] + 1, point[2] + .5)
+        eye = (snap.pos[0], snap.pos[1] + 1.62, snap.pos[2])
+        for block_pos in ray_cells(eye, aim):
+            block = await route.probe.block(snap, block_pos)
+            if not dry_air(block) and block.get("name") != "water":
+                break
+        else:
+            if bag["fishing_rod"]:
+                return Action("use_item", {"item": "fishing_rod", "target": {"pos": list(aim)}, "timeout": 45000},
+                              "在岸边钓鱼", "route_fish", evidence=point)
             if not nearby and bag["stick"] >= 3 and bag["string"] >= 2:
                 return await route.need(snap, inv, bag, "fishing_rod")
             return None
-        if not route.probe.deferred("use_item", point):
-            return Action("use_item", {"item": "fishing_rod", "target": {"pos": list(point)}, "timeout": 45000},
-                          "在岸边钓鱼", "route_fish", evidence=point)
-    return None
+
+
+def fishing_target_rank(pos, point, water):
+    x, y, z = point
+    dx, dz = pos[0] - x - .5, pos[2] - z - .5
+    length = math.hypot(dx, dz)
+    # Favor targets with water on the near side so a short cast still lands in water.
+    inset = length > 0 and cell((x + .5 + dx / length, y, z + .5 + dz / length)) in water
+    return not inset, math.dist(pos, point), point
 
 
 async def entity_action(route, snap, entity, point, item, summary, *, nearby=True):
@@ -188,7 +208,8 @@ async def breed(route, snap, bag):
 async def lodestone(route, snap, inv, bag, nearby):
     for name, point in await route.hits(snap, {"lodestone"}, 4 if nearby else 24):
         if bag["compass"]:
-            if action := await route.interact(snap, point, name, "compass", "以磁石校准指南针", nearby=nearby):
+            if action := await route.interact(snap, point, name, "compass", "以磁石校准指南针",
+                                             "route_advancement", expected=LODESTONE, nearby=nearby):
                 return action
         elif not nearby and bag["iron_ingot"] >= 4 and bag["redstone"]:
             return await route.need(snap, inv, bag, "compass")

@@ -4674,7 +4674,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         for x in (-1, 1):
             world.add_mining_face((0, 64, 0), (x, 64, 0))
         world.blocks[(0, 64, 1)] = "crafting_table"
-        world.bag.update(iron_ingot=13, stick=8, oak_planks=6, stone_pickaxe=1, furnace=1, diamond=7)
+        world.bag.update(iron_ingot=16, stick=8, oak_planks=6, stone_pickaxe=1, furnace=1, diamond=7)
         targets = {"minecraft:story/iron_tools", "minecraft:story/mine_diamond", "minecraft:story/shiny_gear"}
         world.progress.update(dict.fromkeys(ROUTES.keys() - targets, 0))
         failed_inventory_read = False

@@ -36,6 +36,7 @@ SCAN_REACH = 12
 TYPED_SCAN_MAX_RADIUS = 128
 CUBE_REQUESTS_PER_SECOND = 32
 STONE_REACH = 5
+OVERWORLD_BUILD_LIMIT = 320
 SCAN_OFFSETS = sorted(product(range(-SCAN_REACH, SCAN_REACH + 1), repeat=3),
                       key=lambda offset: sum(axis * axis for axis in offset))
 
@@ -935,6 +936,16 @@ class Probe:
         x, y, z = point
         roof = await self.block(snap, (x, max(y, cell(snap.pos)[1]) + 2, z))
         return solid_ground(roof.get("name")) and not wet_block(roof)
+
+    async def underground_cover(self, snap, point, *, renewed=False):
+        x, y, z = point
+        top = min(y + 33, OVERWORLD_BUILD_LIMIT)
+        for bottom in range(y + 1, top, 8):
+            blocks = await asyncio.gather(*(self.block(snap, (x, height, z), renewed=renewed)
+                                            for height in range(bottom, min(bottom + 8, top))))
+            if any(solid_ground(block.get("name")) and not wet_block(block) for block in blocks):
+                return True
+        return False
 
     async def placement_anchor(self, snap, point, *, renewed=False):
         x, y, z = point

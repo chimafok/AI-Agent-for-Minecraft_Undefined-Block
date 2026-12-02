@@ -587,6 +587,12 @@ class Executor:
             return (bool(point) and eye_distance(snap, point) <= 4.1
                     and await self.probe.place_check(snap, point, renewed=True))
         if action.name == "dig":
+            route_structure = (self.achievement_route and action.block == "obsidian"
+                               and action.purpose == "route_dismantle"
+                               and list(point) in (self.achievement_route.state.get("salvage") or ()))
+            if route_structure and point in self.strategy.passage_shell:
+                return False
+            mineral = action.block in MINE_ORES and not route_structure
             if point == (home[0], home[1] - 1, home[2]) or not snap.status.get("on_ground"):
                 return False
             if not point or eye_distance(snap, point) > 4.1:
@@ -607,21 +613,26 @@ class Executor:
             if action.purpose == "passage_clearance":
                 if not await self.strategy.passage_precheck(snap, action.name, point):
                     return False
-            elif (in_passage or point in self.strategy.passage_shell or action.purpose in PASSAGE_RECESS_CUTS
-                  or (action.block in MINE_ORES and self.strategy.enclosed_mining)):
-                if not await self.strategy.passage_cut_allowed(snap, point, action.block, step=passage, renewed=True,
-                                                               purpose=action.purpose):
+            elif not route_structure and (
+                in_passage or point in self.strategy.passage_shell
+                or action.purpose in PASSAGE_RECESS_CUTS
+                or (mineral and self.strategy.enclosed_mining)
+            ):
+                if not await self.strategy.passage_cut_allowed(
+                        snap, point, action.block, step=passage, renewed=True, purpose=action.purpose):
                     return False
             if (math.dist(snap.pos, point) > MINERAL_DIG_FOOT_RANGE
-                    and (action.block in MINE_ORES or (action.verify in BLOCK_BREAKS and action.item in PLANKS))):
+                    and (mineral or (action.verify in BLOCK_BREAKS and action.item in PLANKS))):
                 return False
-            block = await self.probe.block(snap, point, renewed=action.purpose in PASSAGE_RECESS_CUTS)
+            block = await self.probe.block(
+                snap, point, renewed=route_structure or action.purpose in PASSAGE_RECESS_CUTS
+            )
             if (block.get("name") != action.block or block.get("diggable") is False
                     or (action.block.endswith("_leaves") and wet_block(block))):
                 return False
             if action.block in WORKSTATIONS:
                 return await self.strategy.work_block_reachable(snap, point, renewed=True)
-            if (action.block in MINE_ORES
+            if (mineral
                     or (action.verify in BLOCK_BREAKS and action.item in PLANKS)
                     or (self.probe.cube_batch and action.item == "@stone")):
                 return await self.strategy.safe_ore_face(snap, point)
@@ -839,6 +850,11 @@ class Executor:
                 entry["off_route"] = True
                 return "pending"
             if error:
+                if (action.verify == "route_fish" and error.code == "timeout"
+                        and type(error.details.get("in_water")) is bool):
+                    reason = "钓鱼等待超时" if error.details["in_water"] else "浮标未落水"
+                    await self.finish(ident, action, "未完成", reason=reason)
+                    return "failed"
                 move_failure = action.name == "move_to" and error.code in {"path_not_found", "stalled", "timeout"}
                 unloaded = move_failure and error.details.get("target_unloaded") is True
                 target_unavailable = unloaded or (move_failure and error.details.get("target_solid") is True)

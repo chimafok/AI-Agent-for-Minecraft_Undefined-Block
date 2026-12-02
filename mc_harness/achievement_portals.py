@@ -4,10 +4,18 @@ import time
 
 from .actions import Action
 from .achievement_rules import ANCIENT, FORTRESS, FORTRESS_BLOCKS, LAVA_BUCKET, PORTAL_TYPES, add
-from .inventory import BRIDGE_BLOCKS
-from .navigation import dry_air
-from .probe import AIR, CARDINAL, solid_ground, wet_block
-from .world import cell
+from .inventory import BRIDGE_BLOCKS, pick_choices
+from .navigation import HORIZONTAL_RANGE, VERTICAL_RANGE, Terrain, dry_air, return_cell_protected
+from .probe import AIR, CARDINAL, PLACEMENT_OFFSETS, TYPED_SCAN_MAX_RADIUS, solid_ground, standing_support, wet_block
+from .strategy import RECIPES, interaction_stands
+from .world import cell, stand_position
+
+
+PORTAL_OBSIDIAN = 10
+OBSIDIAN_RESERVE = PORTAL_OBSIDIAN + RECIPES["enchanting_table"][1]["obsidian"]
+LIQUID_SCAN_RADIUS = 32
+LAVA_SCAN_RADII = (*range(LIQUID_SCAN_RADIUS, TYPED_SCAN_MAX_RADIUS, 16), TYPED_SCAN_MAX_RADIUS)
+LAVA_SEARCH_LEVEL = -54
 
 
 def site_point(base, axis, side, height):
@@ -23,86 +31,231 @@ def portal_layout(base, axis):
             [site_point(base, axis, side, 0) for side in (-1, 2)])
 
 
-async def sources(route, snap, name, *, nearby=False):
-    return [point for _, point in await route.hits(
-        snap, {name}, 5 if nearby else 32, properties={"level": 0})]
+async def sources(route, snap, name, *, nearby=False, radius=LIQUID_SCAN_RADIUS, **scan):
+    if name == "lava" and not await route.probe.underground_cover(snap, cell(snap.pos)):
+        return []
+    hits = await route.hits(snap, {name}, 5 if nearby else radius, properties={"level": 0}, **scan)
+    if name != "lava":
+        return [point for _, point in hits]
+    return [point for _, point in hits if await route.probe.underground_cover(snap, point)]
 
 
-async def liquids(route, snap, inv, bag, done, *, opportunistic, reserve=12):
+async def lava_bucket_surfaces(route, snap, points, *, enclosed=False):
+    points = tuple(points)
+    overhead = await asyncio.gather(*(route.probe.block(snap, add(point, dy=1)) for point in points))
+    exposed = [point for point, above in zip(points, overhead) if dry_air(above)]
+    if not enclosed:
+        return exposed
+    terrain = Terrain(route.probe, snap)
+    stands = await asyncio.gather(*(terrain.lava_compartment_stands(point, {}) for point in exposed))
+    return [point for point, approaches in zip(exposed, stands) if approaches]
+
+
+async def collect_lava(route, snap, points, *, refresh=False):
+    for point in await lava_bucket_surfaces(route, snap, points):
+        if route.probe.deferred("interact", point):
+            continue
+        if refresh:
+            block = await route.probe.block(snap, point, renewed=True)
+            if (block.get("name") != "lava" or str((block.get("properties") or {}).get("level")) != "0"
+                    or not await route.probe.underground_cover(snap, point)):
+                continue
+        if action := await route.interact(snap, point, "lava", "bucket", "装取一桶岩浆",
+                                         "gain", expected="lava_bucket"):
+            route.state["lava_source"] = list(point)
+            return action
+    return None
+
+
+async def collect_water(route, snap, inv, bag, *, nearby=False, surface=False):
+    scan = {"limit": 256} if surface else {}
+    points = [point for point in await sources(route, snap, "water", nearby=nearby, **scan)
+              if not route.probe.deferred("interact", point)]
+    label = "装取造黑曜石的水"
+    for point in points:
+        if action := await route.interact(snap, point, "water", "bucket", label,
+                                         "gain", expected="water_bucket", nearby=True):
+            route.state["obsidian_water_source"] = list(point)
+            return action
+    if nearby:
+        return None
+    # The bucket must be able to aim down at the top of a source.
+    exposed = [point for point, above in zip(points, await asyncio.gather(
+        *(route.probe.block(snap, add(point, dy=1)) for point in points))) if dry_air(above)]
+    if surface:
+        return await approach_shore(route, snap, exposed, label)
+    for point in exposed[:4]:
+        if action := await route.approach_water(snap, point, label, nearby=False):
+            return action
+    if exposed:
+        return await route.strategy.plan_mining_approach(snap, inv, bag, exposed,
+                                                       can_interact=route.water_bucket_from_tunnel, liquid="water")
+    return None
+
+
+async def approach_shore(route, snap, sources, label):
+    home = cell(snap.pos)
+    liquid = set(sources)
+    by_stand = {}
+    for point in sources:
+        for stand in interaction_stands(point):
+            x, y, z = stand
+            if (abs(y - home[1]) <= VERTICAL_RANGE and max(abs(x - home[0]), abs(z - home[2])) <= HORIZONTAL_RANGE
+                    and stand not in liquid and add(stand, dy=-1) not in liquid):
+                by_stand.setdefault(stand, []).append(point)
+    terrain = Terrain(route.probe, snap)
+    stands = tuple(by_stand)
+    floors = await terrain.read([add(stand, dy=-1) for stand in stands], {})
+    supported = [stand for stand, floor in zip(stands, floors) if standing_support(floor) and not wet_block(floor)]
+    body = await terrain.read([p for stand in supported for p in (stand, add(stand, dy=1))], {})
+    dry_stands = [stand for stand, feet, head in zip(supported, body[::2], body[1::2])
+                  if dry_air(feet) and dry_air(head)]
+
+    async def reachable(state, terrain):
+        for point in by_stand[state.point]:
+            if await route.bucket_reachable(snap, point, origin=stand_position(state.point), terrain=terrain):
+                return True
+        return False
+
+    return await route.strategy.resource_route(snap, None, dry_stands, label, check=reachable)
+
+
+async def mine_obsidian(route, snap, inv, bag, *, opportunistic):
+    strategy = route.strategy
+    if strategy.allow_pickup and (action := await strategy.pickup(snap, "obsidian")):
+        if not opportunistic or (action.destination and math.dist(snap.pos, action.destination) <= 5):
+            return action
+    return await strategy.gather_mineral(snap, inv, bag, "obsidian", local_only=opportunistic)
+
+
+async def pour_obsidian(route, snap, inv, bag, lava, terrain, *, opportunistic, keep_lava):
+    placements = []
+    home = cell(snap.pos)
+    candidates = dict.fromkeys(add(source, dx, dy, dz) for source in lava
+                               for dy in (0, 1) for dx, dz in CARDINAL)
+    for point in candidates:
+        if (point in {home, add(home, dy=-1)} or return_cell_protected(route.strategy, point)
+                or route.probe.deferred("interact", point)):
+            continue
+        if keep_lava and keep_lava[1] <= point[1] and sum(abs(keep_lava[i] - point[i]) for i in (0, 2)) <= 8:
+            continue
+        block, below = await terrain.read((point, add(point, dy=-1)), {})
+        if block.get("name") not in AIR or not solid_ground(below.get("name")):
+            continue
+        if await route.pour_from_tunnel(snap, point, origin=snap.pos, terrain=terrain, edits={}):
+            if action := await route.interact(snap, point, "air", "water_bucket", "让水流接触岩浆源",
+                                             "route_pour", expected="bucket", nearby=True):
+                route.state["water_placement"] = list(point)
+                route.state["obsidian_batch"] = [list(source) for source in lava if math.dist(source, point) <= 8]
+                return action
+        if not opportunistic and (port := await route.obsidian_pour_port(
+                snap, point, origin=snap.pos, terrain=terrain, edits={})):
+            ready, equip = route.strategy.mining_pick(inv, bag, 1)
+            if ready:
+                opening, name = port
+                return route.strategy.dig_action(opening, name, "", "开出倒水的单格作业口",
+                                                 stationary=True, purpose="route_obsidian_port")
+            if equip:
+                return equip
+        placements.append(point)
+    if not opportunistic and placements:
+        return await route.strategy.plan_mining_approach(
+            snap, inv, bag, placements, can_interact=route.plan_obsidian_pour, liquid="water_pour", build_shell=True)
+    return None
+
+
+async def liquids(route, snap, inv, bag, done, *, opportunistic, reserve=OBSIDIAN_RESERVE):
+    route.state.pop("obsidian_advance", None)
     if bag["lava_bucket"]:
         route.state["lava_banked"] = True
-        point = route.state.get("lava_source")
-        if point and (action := await route.interact(
-                snap, tuple(point), "air", "lava_bucket", "倒回原位并收回空桶", "gain", expected="bucket")):
-            return action
-        if point:
-            block = await route.probe.block(snap, tuple(point), renewed=True)
-            if block.get("name") in AIR:
+        if not route.state.get("lava_retained"):
+            point = route.state.get("lava_source")
+            if point and (action := await route.interact(
+                    snap, tuple(point), "air", "lava_bucket", "倒回原位并收回空桶", "route_pour", expected="bucket")):
+                return action
+            if opportunistic:
                 return None
-        route.strategy.blocked_reason = "等待确认岩浆桶原位可安全倒回"
-        return None
+            route.state["lava_retained"] = True
+        if not (bag["bucket"] or bag["water_bucket"]):
+            return await route.need(snap, inv, bag, "bucket")
     pending = route.state.get("water_placement")
     if pending and (bag["bucket"] or bag["water_bucket"]):
         point = tuple(pending)
         block = await route.probe.block(snap, point, renewed=True)
-        if block.get("name") == "water" and bag["bucket"]:
+        if (block.get("name") == "water" and str((block.get("properties") or {}).get("level")) == "0"
+                and bag["bucket"]):
+            route.state["obsidian_poured"] = True
             poured_at = route.state.setdefault("water_poured_at", time.time())
             if time.time() - poured_at < 2:
                 return None
             return await route.interact(snap, point, "water", "bucket", "收回造黑曜石的水源",
-                                       "gain", expected="water_bucket")
+                                       "gain", expected="water_bucket", nearby=True)
         if (not bag["water_bucket"] or block.get("name") not in AIR
                 or route.state.get("water_poured_at")):
             route.state.pop("water_placement", None)
             route.state.pop("water_poured_at", None)
         elif action := await route.interact(snap, point, "air", "water_bucket", "让水流接触岩浆源",
-                                           "gain", expected="bucket"):
+                                           "route_pour", expected="bucket", nearby=True):
             return action
+    if not opportunistic and (trip := route.state.get("obsidian_water_trip")):
+        home = cell(snap.pos)
+        entrance = route.strategy.mine_exit.entrance
+        if bag["water_bucket"]:
+            if trip["surface"] and entrance:
+                if home != entrance:
+                    return (await route.strategy.resource_route(snap, entrance, {entrance}, "带水返回矿道入口",
+                                                                partial=True)
+                            or await route.strategy.follow_mine_route(snap, entrance, repair_with=bag))
+                trip["surface"] = False
+            stand = tuple(trip["stand"])
+            if home != stand:
+                return await route.strategy.follow_mine_route(snap, stand, repair_with=bag)
+            route.state.pop("obsidian_water_trip")
+        elif bag["bucket"]:
+            if not trip["surface"] and home != entrance:
+                return await route.strategy.return_to_mine_entrance(snap, bag)
+            trip["surface"] = True
+            return await collect_water(route, snap, inv, bag, surface=True) or await route.scout(snap)
     lava_done = LAVA_BUCKET in done or route.state.get("lava_banked")
     lava = await sources(route, snap, "lava", nearby=opportunistic) if not lava_done or bag["obsidian"] < reserve else []
     if not lava_done and bag["bucket"]:
-        for point in lava:
-            if action := await route.interact(snap, point, "lava", "bucket", "装取一桶岩浆",
-                                             "gain", expected="lava_bucket", nearby=opportunistic):
-                route.state["lava_source"] = list(point)
+        if action := await collect_lava(route, snap, lava):
+            return action
+        if not opportunistic and not bag["water_bucket"]:
+            targets = await route.mine_lava_targets(snap, lava)
+            if action := await route.approach_mine_lava(snap, inv, bag, targets):
                 return action
-    if not bag["diamond_pickaxe"] or bag["obsidian"] >= reserve:
+    if not lava_done and bag["water_bucket"] and bag["obsidian"] >= reserve:
+        if source := route.state.get("obsidian_water_source"):
+            point = tuple(source)
+            if action := await route.interact(snap, point, "air", "water_bucket", "倒回原水源并收回空桶",
+                                             "route_pour", expected="bucket", nearby=opportunistic):
+                return action
+    if bag["obsidian"] >= reserve or not any(bag[pick] for pick in pick_choices(4)):
         return None
-    if route.strategy.allow_pickup and (action := await route.strategy.pickup(snap, "obsidian")):
-        if not opportunistic or (action.destination and math.dist(snap.pos, action.destination) <= 5):
-            return action
-    for _, point in await route.hits(snap, {"obsidian"}, 5 if opportunistic else 24):
-        if action := await route.dig(snap, inv, bag, point, "obsidian", "obsidian", nearby=opportunistic):
-            return action
     usable_lava = lava if lava_done else lava[1:]
-    if not usable_lava:
+    keep_lava = None if lava_done or not lava else lava[0]
+    first_pour = (not opportunistic and bag["water_bucket"] and usable_lava
+                  and not route.state.get("obsidian_poured"))
+    if first_pour and (action := await pour_obsidian(route, snap, inv, bag, usable_lava,
+                                                    Terrain(route.probe, snap), opportunistic=False, keep_lava=keep_lava)):
+        return action
+    if action := await mine_obsidian(route, snap, inv, bag, opportunistic=opportunistic):
+        return action
+    if not usable_lava or first_pour:
         return None
     if not bag["water_bucket"]:
         if bag["bucket"]:
-            for point in await sources(route, snap, "water", nearby=opportunistic):
-                if action := await route.interact(snap, point, "water", "bucket", "装取造黑曜石的水",
-                                                 "gain", expected="water_bucket", nearby=opportunistic):
+            if action := await collect_water(route, snap, inv, bag, nearby=opportunistic):
+                return action
+            if lava_done and not opportunistic and route.in_mine(snap):
+                if action := await route.strategy.return_to_mine_entrance(snap, bag):
+                    route.state["obsidian_water_trip"] = {"stand": list(cell(snap.pos)), "surface": False}
                     return action
         return None
-    for source in usable_lava[:12]:
-        for dx, dz, dy in ((dx, dz, dy) for dy in (0, 1) for dx, dz in CARDINAL):
-            point = add(source, dx, dy, dz)
-            block, below = await asyncio.gather(route.probe.block(snap, point),
-                                                 route.probe.block(snap, add(point, dy=-1)))
-            if block.get("name") not in AIR or not solid_ground(below.get("name")):
-                continue
-            home = cell(snap.pos)
-            if home in {point, add(point, dy=1)} or route.probe.deferred("interact", point):
-                continue
-            if not lava_done:
-                kept = lava[0]
-                if abs(kept[0] - point[0]) + abs(kept[2] - point[2]) <= 8 and kept[1] <= point[1]:
-                    continue
-            if action := await route.interact(snap, point, "air", "water_bucket", "让水流接触岩浆源",
-                                             "gain", expected="bucket", nearby=opportunistic):
-                route.state["water_placement"] = list(point)
-                return action
-    return None
+
+    return await pour_obsidian(route, snap, inv, bag, usable_lava, Terrain(route.probe, snap),
+                               opportunistic=opportunistic, keep_lava=keep_lava)
 
 
 async def observe_crossing(route, snap):
@@ -156,6 +309,8 @@ async def choose_portal_site(route, snap):
             ramp = add(base, -dx, 0, -dz)
             walkup = add(ramp, -dx, 0, -dz)
             brace = site_point(base, axis, -1, 4)
+            if any(return_cell_protected(route.strategy, p) for p in (*frame, *corners, brace, ramp)):
+                continue
             required_air = [*frame, *inside, *corners, brace, ramp, add(ramp, dy=1), add(ramp, dy=2),
                             walkup, add(walkup, dy=1), add(walkup, dy=2)]
             if not all(route.probe.inside(snap, p, 1) for p in required_air):
@@ -165,6 +320,9 @@ async def choose_portal_site(route, snap):
             blocks = dict(zip(points, await asyncio.gather(*(route.probe.block(snap, p) for p in points))))
             if (all(solid_ground(blocks[p].get("name")) and not wet_block(blocks[p]) for p in ground)
                     and all(dry_air(blocks[p]) for p in required_air)):
+                if snap.scope[2] == "overworld" and not await route.strategy.mine_exit.open_to_sky(
+                        route.probe, snap, add(base, dy=3)):
+                    continue
                 return {"base": list(base), "axis": axis, "ramp": list(ramp)}
     return None
 
@@ -172,9 +330,20 @@ async def choose_portal_site(route, snap):
 async def place(route, snap, point, item, purpose="route_place"):
     if route.probe.deferred("place", point):
         return None
-    approach = await route.reach(snap, point, "走到可安全放置的位置")
-    if approach is not True:
-        return approach
+    label = "走到可安全放置的位置"
+    if purpose == "route_portal_frame":
+        if cell(snap.pos)[::2] == point[::2] or not await route.strategy.work_block_reachable(snap, point):
+            stands = {add(point, dx, dy, dz) for dx, dz in PLACEMENT_OFFSETS for dy in (-3, -2, -1, 0, 1)}
+
+            async def reachable(state, terrain):
+                return await route.strategy.work_block_reachable(
+                    snap, point, origin=stand_position(state.point), terrain=terrain)
+
+            return await route.strategy.resource_route(snap, point, stands, label, check=reachable)
+    else:
+        approach = await route.reach(snap, point, label)
+        if approach is not True:
+            return approach
     if not await route.probe.place_check(snap, point, any_support=True):
         return None
     return Action("place", {"pos": list(point), "item": item}, "放置 " + item, "place", item,
@@ -185,6 +354,10 @@ async def build_portal(route, snap, inv, bag):
     dim = snap.scope[2]
     sites = route.state.setdefault("portal_sites", {})
     site = sites.get(dim)
+    if site and dim == "overworld" and not await route.strategy.mine_exit.open_to_sky(
+            route.probe, snap, add(tuple(site["base"]), dy=3)):
+        sites.pop(dim, None)
+        site = None
     if site is None:
         site = await choose_portal_site(route, snap)
         if site is None:
@@ -199,6 +372,10 @@ async def build_portal(route, snap, inv, bag):
     if blocks[entry].get("name") in PORTAL_TYPES:
         route.state["portals"][dim] = {"pos": list(entry), "valid": True}
         return None
+    if any(blocks[p].get("name") in AIR and return_cell_protected(route.strategy, p)
+           for p in (*frame, *corners, brace, *([ramp] if ramp else []))):
+        sites.pop(dim, None)
+        return None
     if any(not blocks[p] for p in points):
         return await route.strategy.move_toward(snap, entry, "返回在建传送门", detour=True)
     if any(blocks[p].get("name") not in AIR | {"obsidian"} for p in frame):
@@ -212,16 +389,13 @@ async def build_portal(route, snap, inv, bag):
             return await route.strategy.move_toward(snap, frame[0], "让出传送门踏步位置")
         return await place(route, snap, ramp, support, "route_portal_frame")
     for point in (*frame[:2], *corners, *frame[2:-2], brace, *frame[-2:]):
-        is_corner = point in corners
-        if (solid_ground(blocks[point].get("name")) and (is_corner or point == brace)
+        needs_support = point in corners or point == brace
+        if (solid_ground(blocks[point].get("name")) and needs_support
                 or blocks[point].get("name") == "obsidian"):
             continue
-        item = "obsidian"
-        if point == brace or (is_corner and bag["obsidian"] < 12 - sum(
-                blocks[p].get("name") == "obsidian" for p in (*frame, *corners))):
-            item = support
-            if not item:
-                return await route.need(snap, inv, bag, "cobblestone")
+        item = support if needs_support else "obsidian"
+        if not item:
+            return await route.need(snap, inv, bag, "cobblestone")
         if not bag[item]:
             return None
         return await place(route, snap, point, item, "route_portal_frame")
@@ -246,11 +420,14 @@ async def first_round_trip(route, snap, inv, bag, done, scores):
         return await portal_travel(route, snap, "overworld", "first_return")
     if dim != "overworld":
         return None
-    if not bag["flint_and_steel"]:
-        return await gravel(route, snap, inv, bag) or await route.scout(snap, surface=True, bag=bag)
     if not route.state["portals"].get(dim, {}).get("valid"):
-        if route.strategy.mine_exit.entrance and cell(snap.pos) in route.strategy.passage_rooms:
-            return await route.strategy.return_to_mine_entrance(snap, bag)
+        home = cell(snap.pos)
+        if route.in_mine(snap) or not await route.strategy.mine_exit.open_to_sky(route.probe, snap, home):
+            return (await route.strategy.return_to_mine_entrance(snap, bag)
+                    or await route.strategy.climb_surface(snap, inv, bag, add(home, dy=16), stand_goal=True))
+    if not bag["flint_and_steel"]:
+        return await gravel(route, snap, inv, bag) or await route.scout(snap, surface=True, inventory=inv, bag=bag)
+    if not route.state["portals"].get(dim, {}).get("valid"):
         if action := await build_portal(route, snap, inv, bag):
             return action
     if route.state["portals"].get(dim, {}).get("valid"):
@@ -268,12 +445,14 @@ async def portal_travel(route, snap, destination, kind, *, point=None, names=POR
     home = cell(snap.pos)
     hits = await route.hits(snap, names, 10)
     current_block = await route.probe.block(snap, home)
+    nether_portal = names == PORTAL_TYPES
+    now = time.time()
     if current_block.get("name") in names:
         # Step out of the arrival portal before starting a return crossing.
         crossing = route.state.get("crossing")
         if crossing and crossing["kind"] == kind:
             route.strategy.blocked_reason = "等待传送门切换维度"
-            if time.time() - crossing["at"] < 18:
+            if now - crossing["at"] < 18:
                 return None
             route.state.pop("crossing", None)
         for dx, dz in CARDINAL:
@@ -281,8 +460,17 @@ async def portal_travel(route, snap, destination, kind, *, point=None, names=POR
                 stand = add(home, dx, dy, dz)
                 if (await route.probe.floor_check(snap, stand)).safe:
                     if action := await route.strategy.move_toward(snap, stand, "离开落点传送门，准备回程"):
+                        if nether_portal:
+                            route.state["portal_exiting"] = dim
                         return action
         return None
+    if nether_portal:
+        if route.state.pop("portal_exiting", None) == dim:
+            route.state["portal_clear_after"] = now + 2
+        if now < route.state.get("portal_clear_after", 0):
+            route.strategy.blocked_reason = "离开传送门，等待冷却"
+            return None
+        route.state.pop("portal_clear_after", None)
     targets = [p for _, p in hits if math.dist(p, point) <= 4]
     if not targets:
         block = await route.probe.block(snap, point, renewed=True)
@@ -295,36 +483,48 @@ async def portal_travel(route, snap, destination, kind, *, point=None, names=POR
             abs(home[0] - portal[0]) + abs(home[2] - portal[2]) == 2)
         if not await portal_step_safe(route, snap, portal, names, jump=jump):
             continue
-        dx, _, dz = (b - a for a, b in zip(home, portal))
+        dx, dz = portal[0] + .5 - snap.pos[0], portal[2] + .5 - snap.pos[2]
+        distance = math.hypot(dx, dz)
+        if nether_portal:
+            # The vertical portal is a thin plane. Aim for its center and release before crossing it.
+            duration = max(100, round(distance * 1000 / 4.3))
+        else:
+            dx, dz = portal[0] - home[0], portal[2] - home[2]
+            duration = round(160 + 115 * distance)
         yaw = math.atan2(-dx, -dz)
-        distance = math.hypot(snap.pos[0] - portal[0] - .5, snap.pos[2] - portal[2] - .5)
         route.state["crossing"] = {"from": dim, "to": destination, "kind": kind,
                                   "pos": list(portal), "at": time.time()}
-        if dim in {"overworld", "nether"} and names == PORTAL_TYPES:
+        if dim in {"overworld", "nether"} and nether_portal:
             route.state["portals"][dim] = {"pos": list(portal), "valid": True}
-        args = {"forward": True, "yaw": yaw, "ms": round(160 + 115 * distance), "wait": True}
+        args = {"forward": True, "yaw": yaw, "ms": duration, "wait": True}
         if jump:
             args.update(jump=True, ms=470)
         return Action("control", args,
                       "穿过已确认的传送门", "route_crossing", destination,
                       block=(await route.probe.block(snap, portal)).get("name", ""), evidence=portal)
+    stands = set()
+    steps = (1, 2) if names == {"end_portal"} else (1,)
     for portal in targets:
-        for dx, dz in CARDINAL:
-            for dy in (0, 1):
-                stand = add(portal, dx, dy, dz)
-                if (stand != home and route.probe.inside(snap, stand, 1)
-                        and (await route.probe.floor_check(snap, stand)).safe):
-                    if action := await route.strategy.move_toward(snap, stand, "靠近传送门入口", detour=True):
-                        return action
+        for distance in steps:
+            for dx, dz in CARDINAL:
+                for dy in (0, 1):
+                    stand = add(portal, dx * distance, dy, dz * distance)
+                    if stand not in stands and stand != home and await portal_step_safe(
+                            route, snap, portal, names, jump=distance == 2, stand=stand):
+                        if (await route.probe.floor_check(snap, stand)).safe:
+                            stands.add(stand)
+    if stands:
+        return await route.strategy.resource_route(snap, point, stands, "靠近传送门入口", partial=True, uphill=True)
     return None
 
 
-async def portal_step_safe(route, snap, point, names, *, jump=False, renewed=False):
-    home = cell(snap.pos)
+async def portal_step_safe(route, snap, point, names, *, jump=False, renewed=False, stand=None):
+    home = stand if stand is not None else cell(snap.pos)
     distance = abs(home[0] - point[0]) + abs(home[2] - point[2])
     if (distance != (2 if jump else 1)
             or home[1] - point[1] not in (0, 1)
-            or not route.probe.inside(snap, point, 1) or not snap.status.get("on_ground")):
+            or not route.probe.inside(snap, point, 1)
+            or (stand is None and not snap.status.get("on_ground"))):
         return False
     actual, head, ground = await asyncio.gather(*(route.probe.block(snap, p, renewed=renewed)
                                                 for p in (point, add(point, dy=1), add(point, dy=-1))))
@@ -378,14 +578,14 @@ async def dismantle(route, snap, inv, bag):
             return None
         remaining = [p for p, block in zip(points, blocks) if block.get("name") == "obsidian"]
         if len(remaining) < len(points):
-            route.state["portals"]["nether"] = {**record, "valid": False}
+            route.invalidate_nether_portal()
         for point in remaining:
             if point == add(cell(snap.pos), dy=-1):
                 continue
             if action := await route.dig(snap, inv, bag, point, "obsidian", "obsidian",
                                         purpose="route_dismantle"):
                 return action
-        if bag["obsidian"] < 10:
+        if bag["obsidian"] < PORTAL_OBSIDIAN:
             return await route.strategy.pickup(snap, "obsidian")
         route.state["salvaged"] = True
         route.state["portals"]["nether"] = {**record, "valid": False}

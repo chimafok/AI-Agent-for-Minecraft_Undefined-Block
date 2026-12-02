@@ -4,7 +4,7 @@ import itertools
 import math
 from dataclasses import dataclass, replace
 
-from .probe import CARDINAL, PASSABLE, WATER, opening_cells, ray_cells, standing_support, wet_block
+from .probe import CARDINAL, PASSABLE, WATER, opening_cells, ray_cells, solid_wall, standing_support, wet_block
 from .safety import unsafe_destination
 from .world import cell
 
@@ -153,6 +153,53 @@ class Terrain:
         body = await self.step(origin, landing, edits or {})
         return body is not None and all(map(dry_air, body))
 
+    async def tunnel_stand(self, stand, edits, *, full_walls=True):
+        x, y, z = stand
+        floor, feet, head, low_roof, high_roof = await self.read(
+            [(x, height, z) for height in range(y - 1, y + 4)], edits)
+
+        if (not standing_support(floor) or wet_block(floor) or not all(map(dry_air, (feet, head)))
+                or not (dry_wall(low_roof) or (dry_air(low_roof) and dry_wall(high_roof)))):
+            return False
+        sides = await self.read([(x + dx, y + dy, z + dz) for dx, dz in CARDINAL for dy in (0, 1)], edits)
+        wall = all if full_walls else any
+        return sum(wall(map(dry_wall, pair)) for pair in zip(sides[::2], sides[1::2])) >= 2
+
+    async def sheltered_work_stand(self, stand, edits):
+        if not await self.tunnel_stand(stand, edits, full_walls=False):
+            return False
+        x, y, z = stand
+        sides = [(x + dx, y, z + dz) for dx, dz in CARDINAL]
+        walls = await self.read([p for sx, sy, sz in sides for p in ((sx, sy, sz), (sx, sy + 1, sz))], edits)
+        for side, feet, head in zip(sides, walls[::2], walls[1::2]):
+            if dry_wall(feet) or dry_wall(head):
+                continue
+            if not (dry_air(feet) and dry_air(head)):
+                return False
+            if await self.tunnel_stand(side, edits):
+                continue
+            lower = side[0], y - 1, side[2]
+            if not (await self.dry_step(stand, lower, edits) and await self.tunnel_stand(lower, edits)):
+                return False
+        return True
+
+    async def lava_compartment(self, stand, source, edits):
+        return stand in await self.lava_compartment_stands(source, edits)
+
+    async def lava_compartment_stands(self, source, edits):
+        x, y, z = source
+        sides = tuple((x + dx, y + 1, z + dz) for dx, dz in CARDINAL)
+        roof, *walls = await self.read([(x, y + 2, z), *sides], edits)
+        if not dry_wall(roof):
+            return ()
+        exposed = tuple(point for point, block in zip(sides, walls) if not dry_wall(block))
+        if exposed:
+            below = await self.read([(px, py - 1, pz) for px, py, pz in exposed], edits)
+            # Open cells directly above adjoining lava are part of the same pool.
+            # The remaining dry opening must still lead back into the tunnel.
+            exposed = tuple(point for point, block in zip(exposed, below) if block.get("name") != "lava")
+        return sides if not exposed else exposed if len(exposed) == 1 else ()
+
     async def surface_lane(self, start, end, water_y, *, drift=0):
         dx, dz = end[0] - start[0], end[2] - start[2]
         length = math.hypot(dx, dz)
@@ -191,8 +238,13 @@ def dry_air(block):
     return block.get("name") in PASSABLE and not wet_block(block)
 
 
+def dry_wall(block):
+    return solid_wall(block.get("name")) and not wet_block(block)
+
+
 async def find_walk_route(terrain, start, goals, destinations_for, *, radius=HORIZONTAL_RANGE,
-                          avoid=(), check=None, clear_leaves=None, partial=False, progress_avoid=(), uphill=False):
+                          avoid=(), check=None, clear_leaves=None, partial=False, progress_avoid=(), uphill=False,
+                          sheltered=False):
     """Find a route through checked ground to a stand accepted by the caller."""
     probe, snap = terrain.probe, terrain.snap
 
@@ -217,6 +269,8 @@ async def find_walk_route(terrain, start, goals, destinations_for, *, radius=HOR
                 await terrain.read([(x, level - 1, z) for x, level, z in eligible[index:]], edits)
             body = await terrain.step(origin, landing, edits)
             if body is None:
+                continue
+            if sheltered and not await terrain.sheltered_work_stand(landing, edits):
                 continue
             blockers = [(point, block) for point, block in zip(opening_cells(origin, landing), body)
                         if not dry_air(block)]

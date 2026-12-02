@@ -2,10 +2,9 @@ import asyncio
 from collections import deque
 
 from .navigation import Terrain, adjacent_stands, dry_air, protected_walk_cells
-from .probe import CARDINAL, FLOORS, opening_cells, wet_block
+from .probe import CARDINAL, FLOORS, OVERWORLD_BUILD_LIMIT, opening_cells, wet_block
 from .world import cell
 
-OVERWORLD_BUILD_LIMIT = 320
 MINE_ENTRY_STEPS = {"mine_descent", "mine_approach", "passage_entry"}
 MINE_SUPPLY_RETURN = "mine_supply_return"
 MINE_RETURN_STEPS = {"mine_exit", "mine_retreat", MINE_SUPPLY_RETURN}

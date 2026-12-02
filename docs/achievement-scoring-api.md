@@ -32,7 +32,7 @@
 | 桶裝活魚 | 2／15 | 低至中。空桶加附近可裝桶活魚，留在容易上岸的水域。 [官方列](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L263) |
 | 岩漿桶 | 2／15 | 中。從安全站位對岩漿源使用空桶。 [官方列](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L137) |
 
-鐵器階段按鐵鎬（3 錠）、盾牌（1 錠）、鐵靴（4 錠）、桶（3 錠）的順序合成。做完桶後背包要有至少 2 個鐵錠，才進入鑽石階段。從零準備至少需 13 個鐵錠，木石到鐵器階段預計觸發五項共 25 分。表內睡床、播種、繁殖、釣魚、擊殺和桶裝魚，主線途中條件合適即可順手做，完成後接回主線。岩漿桶與造黑曜石也可沿途完成，兩項可交換順序，裝備達標後優先補做尚未完成的項目。 [方塊及生物互動](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L426-L459) · [原版釣魚觸發](https://github.com/misode/mcmeta/blob/1.21.11-data/data/minecraft/advancement/husbandry/fishy_business.json) · [原版鐵甲觸發](https://github.com/misode/mcmeta/blob/1.21.11-data/data/minecraft/advancement/story/obtain_armor.json)
+鐵器階段按鐵鎬（3 錠）、盾牌（1 錠）、鐵靴（4 錠）、兩個桶（6 錠）的順序合成。做完兩個桶後背包要有至少 2 個鐵錠，才進入鑽石階段。從零準備至少需 16 個鐵錠，木石到鐵器階段預計觸發五項共 25 分。表內睡床、播種、繁殖、釣魚、擊殺和桶裝魚，主線途中條件合適即可順手做，完成後接回主線。岩漿桶與造黑曜石也可沿途完成，兩項可交換順序，裝備達標後優先補做尚未完成的項目。 [方塊及生物互動](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L426-L459) · [原版釣魚觸發](https://github.com/misode/mcmeta/blob/1.21.11-data/data/minecraft/advancement/husbandry/fishy_business.json) · [原版鐵甲觸發](https://github.com/misode/mcmeta/blob/1.21.11-data/data/minecraft/advancement/story/obtain_armor.json)
 
 ## 鑽石主線與主世界成就
 
@@ -48,13 +48,13 @@
 | 完成村民交易 | 2／15（條件） | 低至中。最終表有計分，有可到達村民且負擔得起一筆交易。 [官方列](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L228) |
 | 螢光告示牌 | 3／30 | 低至中。已有螢光墨囊時，用在可近距離操作且已有文字的告示牌。 [官方列](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L252) |
 
-鑽石主線先做鑽石鎬（3 顆），再做鑽石劍（2 顆）及全套鑽石甲（24 顆）。穿齊後只檢查背包是否有至少 2 顆鑽石，先前取得的也算。從零合成並保留這個數量，合計至少需 31 顆鑽石。首次回程後若做附魔台，可用這兩顆鑽石，另備 4 塊黑曜石和 1 本書。建門預留的 12 塊留到造門。 [原版鑽石甲觸發](https://github.com/misode/mcmeta/blob/1.21.11-data/data/minecraft/advancement/story/shiny_gear.json) · [原版黑曜石觸發](https://github.com/misode/mcmeta/blob/1.21.11-data/data/minecraft/advancement/story/form_obsidian.json) · [附魔台操作](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L665-L695)
+鑽石主線先做鑽石鎬（3 顆），再做鑽石劍（2 顆）及全套鑽石甲（24 顆）。穿齊後只檢查背包是否有至少 2 顆鑽石，先前取得的也算。從零合成並保留這個數量，合計至少需 31 顆鑽石。首次回程後若做附魔台，可用這兩顆鑽石與建門後保留的 4 塊黑曜石，另備 1 本書。 [原版鑽石甲觸發](https://github.com/misode/mcmeta/blob/1.21.11-data/data/minecraft/advancement/story/shiny_gear.json) · [原版黑曜石觸發](https://github.com/misode/mcmeta/blob/1.21.11-data/data/minecraft/advancement/story/form_obsidian.json) · [附魔台操作](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L665-L695)
 
 ## 第 6 步　岩漿桶與黑曜石
 
 - **岩漿桶。** 對岩漿源用 `/interact` 和空桶，確認背包收到 `lava_bucket`，再對可放置的原位倒回，確認取回空桶。成就 ID 是 `minecraft:story/lava_bucket`。 [取放液體 API](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L449-L455) · [原版觸發](https://github.com/misode/mcmeta/blob/1.21.11-data/data/minecraft/advancement/story/lava_bucket.json)
 
-- **黑曜石。** 取水並讓水流接觸岩漿源。確認方塊已變成黑曜石，用鑽石鎬挖取並拾取 12 塊，留給下界門。成就 `minecraft:story/form_obsidian` 在首次取得黑曜石時觸發。 [Minecraft 黑曜石說明](https://www.minecraft.net/en-us/article/block-week-obsidian) · [挖掘 API](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L394-L409) · [原版觸發](https://github.com/misode/mcmeta/blob/1.21.11-data/data/minecraft/advancement/story/form_obsidian.json)
+- **黑曜石。** 取水並讓水流接觸岩漿源。確認方塊已變成黑曜石，用鑽石鎬挖取並拾取 14 塊，10 塊建下界門，4 塊合成附魔台。成就 `minecraft:story/form_obsidian` 在首次取得黑曜石時觸發。 [Minecraft 黑曜石說明](https://www.minecraft.net/en-us/article/block-week-obsidian) · [挖掘 API](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L394-L409) · [原版觸發](https://github.com/misode/mcmeta/blob/1.21.11-data/data/minecraft/advancement/story/form_obsidian.json)
 
 - **順序可互換。** 兩項都可使用地表或地下的岩漿源，優先選可安全到達的位置。有空桶時遇到岩漿源，便可順手完成岩漿桶。有鑽石鎬及可用的水源和岩漿源，也可在主線途中造並挖黑曜石。兩項按現場資源決定順序。先造黑曜石且岩漿桶尚未完成時，保留至少一格可安全舀取的岩漿源。
 

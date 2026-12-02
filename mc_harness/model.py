@@ -9,6 +9,14 @@ MODEL_UNKNOWN_GRACE = 300
 
 
 class Advisor:
+    @classmethod
+    def from_settings(cls, settings, journal):
+        token = settings["LLM_API_KEY"]
+        if not token:
+            raise ValueError("混合模式需要 LLM_API_KEY")
+        return cls(settings["LLM_BASE_URL"] or "https://api.nju-aia.com/v1",
+                   token, settings["LLM_MODEL"] or "qwen3.6-35b-a3b", journal)
+
     def __init__(self, url, key, model, journal, *, transport=None, limit=MODEL_WAIT_LIMIT):
         self.url = url.rstrip("/") + "/chat/completions"
         self.key = key

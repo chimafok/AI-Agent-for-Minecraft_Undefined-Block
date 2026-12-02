@@ -34,10 +34,12 @@ TERRAIN_REQUESTS_PER_SECOND = 64
 
 
 def action_wait_seconds(name, args):
-    uses_timeout = name == "move_to" or (name == "use_item" and (args or {}).get("item") == "fishing_rod")
+    fishing = name == "use_item" and (args or {}).get("item") == "fishing_rod"
+    uses_timeout = name == "move_to" or fishing
     milliseconds = (args or {}).get("timeout") if uses_timeout else None
     if type(milliseconds) is int:
-        return max(20, min(milliseconds, 60_000) / 1000 + 2)
+        # A fishing request can still reel in and confirm its catch after its cast deadline.
+        return max(20, min(milliseconds, 60_000) / 1000 + (5 if fishing else 2))
     return 20
 
 

@@ -138,13 +138,7 @@ async def run_live(args, journal):
         raise ValueError("计分模式须提供 --start-at 裁判时间")
     if any(name not in SCORE_TABLE or not SCORE_TABLE[name]["条件"] for name in args.conditional):
         raise ValueError("条件进度须来自草案 v2 的条件计分表")
-    advisor = None
-    if hybrid:
-        token = settings["LLM_API_KEY"]
-        if not token:
-            raise ValueError("混合模式需要 LLM_API_KEY")
-        advisor = Advisor(settings["LLM_BASE_URL"] or "https://api.nju-aia.com/v1",
-                          token, settings["LLM_MODEL"] or "qwen3.6-35b-a3b", journal)
+    advisor = Advisor.from_settings(settings, journal) if hybrid else None
     try:
         if lan:
             target = f"lan://{args.lan_host}:{args.lan_port}"

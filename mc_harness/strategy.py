@@ -20,7 +20,7 @@ from .minerals import (
 from .mine_exit import MINE_EXIT_FLOOR_REPAIR, MINE_FLOOR_REPLACEMENT, MINE_SUPPLY_RETURN, MineExit
 from .navigation import (
     DIG_COST, HORIZONTAL_RANGE, PLACE_COST, STEP_COST, SURFACE_RANGE, SURFACE_SWIM_DRIFT, WALK_COST,
-    Edge, Route, SearchState, SurfaceCrossing, Terrain, adjacent_stands, dry_air, find_walk_route, follows_surface,
+    Edge, Route, SearchState, SurfaceCrossing, Terrain, adjacent_stands, dry_air, dry_wall, find_walk_route, follows_surface,
     lower_bound, return_cell_protected, search, walk_prefix,
 )
 from .probe import (
@@ -59,6 +59,7 @@ MINED_DROP_RECOVERY_SECONDS = 8
 MINED_DROP_SETTLE_SECONDS = 0.6
 SURFACE_CLIMB_RETRY_SECONDS = 90
 ORE_APPROACH_RADIUS = 24
+PASSAGE_ORES = set(MINE_ORES)
 HUNT_SEARCH_RADII = (10, 20, 40, 64)
 SOIL_DROPS = {"grass_block": "dirt", "podzol": "dirt", "dirt": "dirt",
               "coarse_dirt": "coarse_dirt", "rooted_dirt": "rooted_dirt"}
@@ -143,9 +144,14 @@ LABELS = {"@log": "采木", "@planks": "采集木板", "@stone": "采石", "raw_
 class MiningPassage:
     origin: tuple
     landing: tuple
+    connect_dry: bool = False
+    liquid_source: tuple | None = None
+    liquid: str | None = "lava"
+    build_shell: bool = False
+    ore: tuple | None = None
 
     @classmethod
-    def for_ore(cls, origin, ore):
+    def for_ore(cls, origin, ore, *, block=None):
         x, y, z = ore
         height = y - origin[1]
         if abs(x - origin[0]) + abs(z - origin[2]) != 1 or not -1 <= height <= 2:
@@ -158,6 +164,16 @@ class MiningPassage:
         a, b, c = self.landing
         return (bool(point) and ((point[0] == a and point[2] == c and b <= point[1] <= max(y, b) + 1)
                                  or (b > y and tuple(point) == (x, y + 2, z))))
+
+    def liquid_opening(self):
+        if self.liquid_source is None:
+            return None
+        x, y, z = self.landing
+        tx, ty, tz = self.liquid_source
+        work_level = y if self.liquid == "obsidian_drop" else y - 1
+        if ty == work_level and abs(tx - x) + abs(tz - z) == 1:
+            return tx, y, tz
+        return None
 
     def layout(self):
         hx, hy, hz = self.origin
@@ -202,6 +218,11 @@ class Candidate:
 def eye_distance(snap, point):
     x, y, z = snap.pos
     return math.dist((x, y + 1.62, z), tuple(n + 0.5 for n in point))
+
+
+def interaction_stands(point):
+    x, y, z = point
+    return {(x + dx, y + dy, z + dz) for dy in (0, 1, 2) for dx, dz in PLACEMENT_OFFSETS}
 
 
 def wood_dig_in_reach(pos, point):
@@ -1473,7 +1494,7 @@ class Strategy:
                         return action
         return None
 
-    async def work_block_reachable(self, snap, point, *, renewed=False, origin=None, terrain=None):
+    async def work_block_reachable(self, snap, point, *, renewed=False, origin=None, terrain=None, edits=None):
         origin = snap.pos if origin is None else origin
         x, y, z = origin
         eye = x, y + 1.62, z
@@ -1487,12 +1508,13 @@ class Strategy:
                 face = axis + (.01 if viewer < axis else .99)
                 targets.append((*center[:index], face, *center[index + 1:]))
         for target in targets:
-            if all(map(dry_air, await terrain.read(tuple(ray_cells(eye, target)), {}))):
+            if all(map(dry_air, await terrain.read(tuple(ray_cells(eye, target)), edits or {}))):
                 return True
         return False
 
     async def resource_route(self, snap, target, stands, label, *, wood=False, pickup=None, avoid=(),
-                             check=None, walk_span=1, partial=False, descent=None, uphill=False, known_only=False):
+                             check=None, walk_span=1, partial=False, descent=None, uphill=False, known_only=False,
+                             sheltered=False):
         status = getattr(snap, "status", {})
         if status.get("on_ground") is False or status.get("in_water") or status.get("submerged"):
             return None
@@ -1530,7 +1552,8 @@ class Strategy:
         progress_avoid = set(self.probe.walked) if partial else ()
         route = await find_walk_route(
             terrain, home, stands, destinations_for, radius=radius, avoid=avoid, check=check,
-            clear_leaves=can_clear_leaves if wood else None, partial=partial, progress_avoid=progress_avoid, uphill=uphill)
+            clear_leaves=can_clear_leaves if wood else None, partial=partial, progress_avoid=progress_avoid,
+            uphill=uphill, sheltered=sheltered)
         if route is None:
             return None
         first = route.steps[0]
@@ -2120,10 +2143,11 @@ class Strategy:
             return await self.tunnel(snap, inventory, bag, item, toward=toward)
         return None
 
-    async def gather_mineral(self, snap, inventory, bag, item, *, local_only):
+    async def gather_mineral(self, snap, inventory, bag, item, *, local_only, preferred=(), explore=True):
         types, _ = MINERAL_TARGETS[item]
+        preferred = set(preferred)
         lock = self.mining_targets.get(item) if not local_only else None
-        if lock:
+        if lock and (not preferred or lock[1] in preferred):
             name, point = lock
             if (await self.probe.block(snap, point)).get("name") == name:
                 exposed = () if self.mining_route and self.mining_route[3] == point else (point,)
@@ -2136,12 +2160,12 @@ class Strategy:
         supplies = MINERAL_TARGETS["coal"][0] if (self.enclosed_mining and item in MINERAL_FUEL_RESERVE
                                                   and bag["coal"] < MINING_COAL_RESERVE) else set()
         scan_types = types | supplies
-        if local_only and self.probe.cube_batch:
+        if local_only and self.probe.cube_batch and item != "obsidian":
             hits = [hit for name in scan_types for hit in self.probe.recent_visible(snap, name)]
             exposed = ()
         elif self.probe.cube_batch:
             hits, exposed = await self.probe.ore_candidates(
-                snap, scan_types, scout_types=types if self.enclosed_mining else ())
+                snap, scan_types, scout_types=types if self.enclosed_mining and explore and not local_only else ())
         else:
             hits = await self.probe.visible(snap, scan_types)
             exposed = {point for _, point in hits}
@@ -2152,7 +2176,10 @@ class Strategy:
             names.update((point, name) for name, point in self.probe.mineral_hits(snap, nearby))
         names.update((point, name) for name, point in hits)
         hits = sorted(((name, point) for point, name in names.items()),
-                      key=lambda hit: (hit[0] not in types, math.dist(snap.pos, hit[1]), hit[1]))
+                      key=lambda hit: (hit[0] not in types, bool(preferred) and hit[1] not in preferred,
+                                       math.dist(snap.pos, hit[1]), hit[1]))
+        if preferred and any(point in preferred for _, point in hits):
+            hits = [(name, point) for name, point in hits if point in preferred]
         action, selected = await self.mine_candidates(snap, inventory, bag, item, hits, exposed, local_only=local_only)
         if action:
             if (not local_only and names.get(selected) in types
@@ -2162,7 +2189,7 @@ class Strategy:
         if local_only:
             return None
         home = cell(snap.pos)
-        if (home not in self.passage_rooms and not any(name in types for name in names.values())
+        if (explore and home not in self.passage_rooms and not any(name in types for name in names.values())
                 and (snap.scope[2] == "nether" or item not in {"gold_nugget", "quartz", "ancient_debris"})):
             if action := await self.tunnel(snap, inventory, bag, item, toward=None):
                 return action
@@ -2200,7 +2227,7 @@ class Strategy:
                 continue
             mining_purpose = purpose if drop == item else "opportunistic_mining"
             if self.enclosed_mining:
-                step = MiningPassage.for_ore(home, point)
+                step = MiningPassage.for_ore(home, point, block=block)
                 if step is None:
                     if action := await self.dry_cut(snap, inventory, bag, point, block,
                                                     LABELS.get(drop, "采集矿物"), purpose=mining_purpose):
@@ -2900,6 +2927,17 @@ class Strategy:
         if terrain is None and (home != cell(snap.pos)
                                 or not (await self.probe.floor_check(snap, home, renewed=renewed)).safe):
             return None
+        tunnel = terrain or Terrain(self.probe, snap, renewed=renewed)
+        if step.build_shell:
+            if not await tunnel.sheltered_work_stand(home, edits):
+                return None
+            # A dry, sheltered section may already have a low work opening.
+            # Keep it open when returning through the same section to collect drops.
+            if (await tunnel.dry_step(home, stand, edits)
+                    and await tunnel.sheltered_work_stand(stand, edits)):
+                if terrain is not None:
+                    return (), (), frozenset()
+                return step, "move_to", stand, "", 0
 
         async def read(point):
             if terrain is not None:
@@ -2914,12 +2952,55 @@ class Strategy:
         blocks = await asyncio.gather(*(read(point) for point in points))
         data = dict(zip(points, blocks))
         names = {point: block.get("name") for point, block in data.items()}
+        advancing_obsidian = step.ore == stand
         if any(not name or name in HAZARDS or (wet_block(data[point]) and name not in WATER)
                for point, name in names.items()):
             return None
-        cuttable = STAIR_OBSTRUCTIONS | MINE_ORES.keys() | FALLING_BLOCKS
+        if advancing_obsidian and (not standing_support(data[floor]) or wet_block(data[floor])
+                                  or names[stand] not in AIR | {"obsidian"}
+                                  or data[stand].get("diggable") is False and names[stand] == "obsidian"):
+            return None
+        if advancing_obsidian and names[(x + dx, y, z + dz)] == "obsidian":
+            # The next intact block already closes the lower half of the front wall.
+            head_opening = x + dx, y + 1, z + dz
+            if dry_air(data[head_opening]):
+                shell.remove(head_opening)
+        if step.connect_dry:
+            body_clear = {**edits, **dict.fromkeys(body, "air")}
+            if not step.build_shell and not await tunnel.tunnel_stand(stand, body_clear):
+                return None
+            if (step.liquid == "lava" and step.liquid_source
+                    and not await tunnel.lava_compartment(stand, step.liquid_source, body_clear)):
+                return None
+            if not step.build_shell and standing_support(data[floor]) and not wet_block(data[floor]) and all(
+                    dry_air(data[point]) for point in body):
+                if terrain is not None:
+                    return (), (), frozenset(body)
+                return step, "move_to", stand, "", 0
+            # A bucket stand may end at an open lip one block above its verified source.
+            # Keep checking the landing floor and swept body as for any other passage.
+            opening = step.liquid_opening()
+            if opening in shell and standing_support(data[floor]) and dry_air(data[opening]):
+                source = await read(step.liquid_source)
+                if step.build_shell:
+                    source_ok = (dry_air(source) if step.liquid in {None, "obsidian_drop", "water_pour"}
+                                 else source.get("name") == step.liquid)
+                    if source_ok:
+                        shell.remove(opening)
+                elif source.get("name") == step.liquid and str((source.get("properties") or {}).get("level")) == "0":
+                    shell = [point for point in shell if point[::2] != opening[::2] or not dry_air(data[point])]
+            # Keep existing dry connections open. A new cut still needs a supported floor and roof.
+            for sx, sz in ((dx, dz), (dz, -dx), (-dz, dx)):
+                opening = tuple((x + sx, level, z + sz) for level in range(y, max(home[1], y) + 2))
+                if all(dry_air(data[point]) for point in opening):
+                    support = await read((x + sx, y - 1, z + sz))
+                    if (standing_support(support) and not wet_block(support)
+                            and (not step.build_shell or await tunnel.tunnel_stand((x + sx, y, z + sz), body_clear))):
+                        shell = [point for point in shell if point not in opening]
+        cuttable = STAIR_OBSTRUCTIONS | PASSAGE_ORES | FALLING_BLOCKS
         if any(names[point] not in PASSABLE
-               and (names[point] not in WATER | cuttable or return_cell_protected(self, point))
+               and (return_cell_protected(self, point) or (names[point] not in WATER | cuttable
+                    and not (advancing_obsidian and point == stand and names[point] == "obsidian")))
                for point in body):
             return None
         opened = self.passage_air | self.mine_exit.openings | (state.opened if state else frozenset())
@@ -2928,7 +3009,9 @@ class Strategy:
             return point in opened or self.passage_cell_protected(point, excavated=point != floor)
 
         # A past cut can become a floor unless it is part of a passage or stand.
-        if protected(floor) or any(protected(point) and point not in opened for point in roofs):
+        if ((protected(floor) and not (step.build_shell and standing_support(data[floor]) and not wet_block(data[floor])))
+                or any(protected(point) and point not in opened
+                       and not (step.build_shell and dry_wall(data[point])) for point in roofs)):
             return None
         for point in shell:
             if names[point] not in FALLING_BLOCKS:
@@ -2944,6 +3027,8 @@ class Strategy:
             point in opened and names[point] in PASSABLE and not wet_block(data[point]))]
         required.extend(point for point in body if wet_block(data[point]))
         if required and not allow_placements:
+            return None
+        if step.connect_dry and required and (not step.build_shell or any(wet_block(data[p]) for p in required)):
             return None
         if any(protected(point) or names[point] not in AIR | WATER for point in required):
             return None
@@ -2961,15 +3046,37 @@ class Strategy:
             anchored = await asyncio.gather(*anchors)
             reachable = {point for point, exists in zip(possible, anchored) if exists}
             while required:
-                point = next((p for p in required if p in reachable), None)
+                point = None
+                for candidate in (*required, *braces):
+                    if candidate not in reachable or candidate in order:
+                        continue
+                    if step.build_shell and not await self.work_block_reachable(
+                            snap, candidate, origin=snap.pos if terrain is None else stand_position(home),
+                            terrain=tunnel, edits={**edits, **dict.fromkeys(order, "cobblestone")}):
+                        continue
+                    point = candidate
+                    break
                 if point is None:
-                    point = next((p for p in braces if p in reachable and p not in order), None)
-                    if point is None:
-                        return None
-                else:
+                    return None
+                if point in required:
                     required.remove(point)
                 order.append(point)
                 reachable.update(p for p in possible if math.dist(p, point) == 1)
+        if step.build_shell and not await tunnel.sheltered_work_stand(
+                stand, {**edits, **dict.fromkeys(order, "cobblestone"), **dict.fromkeys(body, "air")}):
+            return None
+        if advancing_obsidian:
+            # Finish the enclosure before removing the ore that closes off the next cell.
+            after = {**edits, **dict.fromkeys(order, "cobblestone")}
+            for point in body:
+                after[point] = "air"
+                if not await tunnel.sheltered_work_stand(home, after):
+                    return None
+            if names[stand] == "obsidian" and not await self.work_block_reachable(
+                    snap, stand, origin=snap.pos if terrain is None else stand_position(home),
+                    terrain=tunnel, edits={**after, stand: "obsidian"}):
+                return None
+        if order:
             point = order[0]
             part = ("底板" if point == floor else "顶板" if point in roofs else
                     "前端封墙" if point in cap else "侧壁" if point in sides else
@@ -3058,7 +3165,8 @@ class Strategy:
                 return await self.replenish_passage_materials(snap, inventory, bag, needed,
                                                              target=supply_target, step=step, local_only=local_only)
             material = next(block for block in BRIDGE_BLOCKS if bag[block])
-            if not wood_dig_in_reach(snap.pos, point) or eye_distance(snap, point) > 4.1:
+            if (not wood_dig_in_reach(snap.pos, point) or eye_distance(snap, point) > 4.1
+                    or (step.build_shell and not await self.work_block_reachable(snap, point))):
                 return None
             action = Action("place", {"item": material, "pos": list(point)}, f"搭建贯通矿道：{detail}",
                             "mining_passage", material, evidence=point)
@@ -3144,7 +3252,7 @@ class Strategy:
         home = cell(snap.pos)
         if self.enclosed_mining and block in MINE_ORES:
             if step is None or step.origin != home or not step.contains_body(point):
-                step = MiningPassage.for_ore(home, point)
+                step = MiningPassage.for_ore(home, point, block=block)
             if step is None:
                 return await self.safe_overhead_ore(snap, point, renewed=renewed)
             work = await self.passage_work(snap, step, renewed=renewed)
@@ -3248,29 +3356,54 @@ class Strategy:
     async def passage_precheck(self, snap, name, point):
         if not self.mining_passage:
             return False
-        work = await self.passage_work(snap, self.mining_passage, renewed=True)
-        return bool(work and (name, point) == work[1:3])
+        work = await self.passage_work(snap, self.mining_passage, renewed=self.mining_passage.connect_dry)
+        return bool(work and (name, point) == work[1:3]
+                    and (name != "place" or not self.mining_passage.build_shell
+                         or await self.work_block_reachable(snap, point, renewed=True)))
 
     async def build_mining_passage(self, snap, inventory, bag, toward, *, cut_supported=True):
         return await self.plan_mining_approach(snap, inventory, bag, (toward,), cut_supported=cut_supported)
 
-    async def plan_mining_approach(self, snap, inventory, bag, targets, *, cut_supported=True):
+    async def plan_mining_approach(self, snap, inventory, bag, targets, *, cut_supported=True, can_interact=None,
+                                   liquid="lava", build_shell=False):
         home = cell(snap.pos)
         if not snap.status.get("on_ground") or snap.status.get("in_water") or snap.status.get("submerged"):
             return None
         targets = tuple(sorted(set(targets)))
         if not targets:
             return None
-        if (self.mining_route and self.mining_route[3] in targets
+        connect_dry = can_interact is not None
+        if (self.mining_route and self.mining_route[0][-2:] == (build_shell, can_interact)
+                and self.mining_route[3] in targets
                 and self.mining_passage and self.mining_passage.origin == home):
             if action := await self.continue_mining_passage(snap, inventory, bag, supply_target=self.mining_route[3]):
                 return action
         terrain = Terrain(self.probe, snap)
         materials = stock(bag, "@bridge_blocks")
         can_cut = {tier for tier in set(PICK_TIERS.values()) if any(self.mining_pick(inventory, bag, tier))}
-        goals = {point for x, y, z in targets for dx, dz in CARDINAL for dy in (0, -1, 1)
-                 if (point := (x + dx, y + dy, z + dz)) != home}
-        goals.update(targets)
+        if connect_dry:
+            interaction_goals = {}
+            for target in targets:
+                if liquid == "lava":
+                    stands = await terrain.lava_compartment_stands(target, {})
+                elif liquid == "water":
+                    x, y, z = target
+                    stands = ((x + dx, y + 1, z + dz) for dx, dz in CARDINAL)
+                elif liquid == "obsidian_drop":
+                    x, y, z = target
+                    stands = ((x + dx, y, z + dz) for dx, dz in ((0, 0), *CARDINAL))
+                elif liquid == "water_pour":
+                    stands = (stand for stand in interaction_stands(target) if stand[1] > target[1])
+                else:
+                    stands = interaction_stands(target)
+                for stand in stands:
+                    if stand != home:
+                        interaction_goals.setdefault(stand, []).append(target)
+            goals = interaction_goals.keys()
+        else:
+            goals = {point for x, y, z in targets for dx, dz in CARDINAL for dy in (0, -1, 1)
+                     if (point := (x + dx, y + dy, z + dz)) != home}
+            goals.update(targets)
         shortage = None
         reached = {}
         lookahead = 2
@@ -3280,24 +3413,35 @@ class Strategy:
         async def accepts(state):
             nonlocal shortage
             edits = dict(state.edits)
+            if connect_dry:
+                for target in interaction_goals[state.point]:
+                    if await can_interact(snap, target, origin=stand_position(state.point),
+                                          terrain=terrain, edits=edits):
+                        reached[state.point] = target
+                        return True
+                return False
             for ore in targets:
                 if ore in state.opened and edits.get(ore) == "air":
                     reached[state.point] = ore
                     return True
-                step = MiningPassage.for_ore(state.point, ore)
-                block = (await terrain.block(ore, edits)).get("name") if step else None
-                if block not in MINE_ORES or MINE_ORES[block][1] not in can_cut:
+                if not MiningPassage.for_ore(state.point, ore):
+                    continue
+                block = (await terrain.block(ore, edits)).get("name")
+                step = MiningPassage.for_ore(state.point, ore, block=block)
+                if not step or block not in MINE_ORES or MINE_ORES[block][1] not in can_cut:
                     continue
                 x, y, z = state.point
                 eye = (x + 0.5, y + 1.62, z + 0.5)
                 center = tuple(n + .5 for n in ore)
                 if math.dist(eye, center) > 4.1:
                     continue
-                if not all(dry_air(b) for b in await terrain.read(tuple(ray_cells(eye, center)), edits)):
+                if not build_shell and not all(dry_air(b) for b in await terrain.read(tuple(ray_cells(eye, center)), edits)):
                     continue
                 preview = await self.passage_work(snap, step, terrain=terrain, state=state)
-                if (preview is None or not preview[1] or preview[1][0][0] != ore
-                        or self.probe.deferred("dig", ore)):
+                if not preview or not preview[1] or self.probe.deferred("dig", ore):
+                    continue
+                cuts = preview[1] if build_shell else preview[1][:1]
+                if not any(point == ore for point, _ in cuts):
                     continue
                 places = preview[0]
                 if places and self.probe.deferred("place", places[0]):
@@ -3311,6 +3455,23 @@ class Strategy:
                 return True
             return False
 
+        async def preview_passage(step, state):
+            work = await self.passage_work(snap, step, terrain=terrain, state=state)
+            if not connect_dry or (not build_shell and (work is not None or liquid is None)):
+                return step, work
+            for target in interaction_goals.get(step.landing, ()):
+                terminal = replace(step, liquid_source=target)
+                if not terminal.liquid_opening():
+                    continue
+                terminal_work = await self.passage_work(snap, terminal, terrain=terrain, state=state)
+                if terminal_work is None:
+                    continue
+                places, _, opened = terminal_work
+                edits = {**dict(state.edits), **dict.fromkeys(places, "cobblestone"), **dict.fromkeys(opened, "air")}
+                if await can_interact(snap, target, origin=stand_position(step.landing), terrain=terrain, edits=edits):
+                    return terminal, terminal_work
+            return step, work
+
         async def neighbors(state, only=None, *, advancing=False, build=True):
             nonlocal shortage
             origin = state.point
@@ -3318,7 +3479,7 @@ class Strategy:
             x, y, z = origin
             linked = self.passage_links.get(origin, ())
             possible = set(linked)
-            if build and state.sections < lookahead:
+            if connect_dry or (build and state.sections < lookahead):
                 possible.update((x + dx, y + dy, z + dz) for dx, dz in CARDINAL for dy in (0, -1, 1))
             if only is not None:
                 possible = (point for point in possible if point == only)
@@ -3333,15 +3494,16 @@ class Strategy:
                         or not self.probe.inside(snap, landing, 1)):
                     continue
                 cost = WALK_COST if landing[1] == y else STEP_COST
-                if landing in linked:
+                if landing in linked and not connect_dry:
                     if (self.probe.edge_deferred(origin, landing)
                             or (origin == home and not self.probe.waypoint_available(snap, landing))):
                         continue
                     body = await terrain.step(origin, landing, edits)
-                    if body is not None and all(map(dry_air, body)):
+                    if (body is not None and all(map(dry_air, body))
+                            and (not build_shell or await terrain.sheltered_work_stand(landing, edits))):
                         yield Edge(replace(state, point=landing), "walk", cost)
                     continue
-                if landing in self.passage_rooms:
+                if landing in self.passage_rooms and landing not in linked:
                     continue
                 if (self.probe.edge_deferred(origin, landing, "passage")
                         or self.probe.deferred("mining_passage", landing)):
@@ -3351,11 +3513,22 @@ class Strategy:
                     if solid_ground(site.cells[0]) and all(name in STAIR_BLOCKS | MINE_ORES.keys()
                                                            for name in site.cells[1:]):
                         continue
-                step = MiningPassage(origin, landing)
-                preview = await self.passage_work(snap, step, terrain=terrain, state=state)
+                if connect_dry and (not build or state.sections >= lookahead):
+                    if not await terrain.dry_step(origin, landing, edits):
+                        continue
+                step = MiningPassage(origin, landing, connect_dry=connect_dry, liquid=liquid, build_shell=build_shell)
+                step, preview = await preview_passage(step, state)
                 if preview is None:
                     continue
                 places, cuts, opened = preview
+                changes = len(places) + len(cuts)
+                if connect_dry and not changes:
+                    if origin != home or not self.probe.deferred("move_to", landing):
+                        interaction = (step.liquid_source,) if step.liquid_source is not None else ()
+                        yield Edge(replace(state, point=landing), "passage", cost, work=interaction)
+                    continue
+                if connect_dry and (not build or state.sections >= lookahead):
+                    continue
                 if origin == home:
                     first = ("place", places[0]) if places else ("dig", cuts[0][0]) if cuts else ("move_to", landing)
                     if self.probe.deferred(*first):
@@ -3371,11 +3544,12 @@ class Strategy:
                 next_edits = {**edits, **dict.fromkeys(places, "cobblestone"), **dict.fromkeys(opened, "air")}
                 next_state = SearchState(landing, frozenset(next_edits.items()), state.opened | opened,
                                          state.sections + 1, state.materials + len(places))
-                changes = len(places) + len(cuts)
-                yield Edge(next_state, "passage", cost + len(places) * PLACE_COST + len(cuts) * DIG_COST, changes)
+                interaction = (step.liquid_source,) if step.liquid_source is not None else ()
+                yield Edge(next_state, "passage", cost + len(places) * PLACE_COST + len(cuts) * DIG_COST,
+                           changes, interaction)
 
         # Every reused first edge is checked against current blocks and block changes from our own digs are expected.
-        signature = snap.scope, targets, cut_supported
+        signature = snap.scope, targets, cut_supported, liquid, build_shell, can_interact
         route = None
         selected = None
         if self.mining_route and self.mining_route[0] == signature:
@@ -3386,20 +3560,34 @@ class Strategy:
                 completed, remaining = previous.steps[:index], previous.steps[index:]
                 next_edge = remaining[0]
                 async for edge in neighbors(SearchState(home), only=next_edge.state.point):
-                    if edge.kind == next_edge.kind:
+                    if edge.kind == next_edge.kind and edge.work == next_edge.work:
                         route = replace(previous, steps=remaining, cost=previous.cost - sum(e.cost for e in completed))
                         selected = prior_target
                         break
-        if route is None and self.passage_links.get(home):
+        if route is None and (connect_dry or self.passage_links.get(home)):
             route = await search(home, goals, lambda state: neighbors(state, build=False), accepts)
+        if route is None and connect_dry and (liquid is not None or build_shell):
+            # Check the short opening behind the current wall before exploring new branches.
+            nearby_stands = (point for point, candidates in interaction_goals.items()
+                             if adjacent_stands(home, point)
+                             and any(MiningPassage(home, point, liquid_source=target).liquid_opening()
+                                     for target in candidates))
+            for stand in sorted(nearby_stands, key=lambda point: (abs(point[1] - home[1]), point)):
+                async for edge in neighbors(SearchState(home), only=stand):
+                    if await accepts(edge.state):
+                        route = Route((edge,), edge.cost, "找到可交互站位", stand)
+                        break
+                if route is not None:
+                    break
         can_reach_goal = any(max(abs(x - home[0]) + abs(z - home[2]), abs(y - home[1])) <= lookahead
                              for x, y, z in goals)
-        if route is None and not can_reach_goal and len(targets) == 1 and not self.passage_links:
+        if route is None and not connect_dry and not can_reach_goal and len(targets) == 1 and not self.passage_links:
             async for edge in neighbors(SearchState(home), advancing=True):
                 route = Route((edge,), edge.cost, "已核对下一段矿道", edge.state.point, complete=False)
                 break
         if route is None:
-            route = await search(home, goals, neighbors, accepts, allow_progress=True, progress_goals=targets,
+            route = await search(home, goals, neighbors, accepts, allow_progress=True,
+                                 progress_goals=goals if connect_dry else targets,
                                  allow_passage_plateau=True, progress_avoid=self.passage_rooms,
                                  protected_progress_cells=refill)
         if route is None:
@@ -3413,10 +3601,12 @@ class Strategy:
         edge = route.steps[0]
         landing = edge.state.point
         if edge.kind == "walk":
-            action = move(landing, "沿已核对的矿道接近矿面", purpose="mine_approach")
+            label = "沿已核对的矿道接近交互站位" if connect_dry else "沿已核对的矿道接近矿面"
+            action = move(landing, label, purpose="mine_approach")
             return self.routed_action(action, home, edge, route, selected)
-        return await self.continue_mining_passage(snap, inventory, bag, step=MiningPassage(home, landing),
-                                                  supply_target=selected)
+        step = MiningPassage(home, landing, connect_dry=connect_dry,
+                             liquid_source=edge.work[0] if edge.work else None, liquid=liquid, build_shell=build_shell)
+        return await self.continue_mining_passage(snap, inventory, bag, step=step, supply_target=selected)
 
     async def seal_ore_water(self, snap, bag, ore):
         material = next((name for name in BRIDGE_BLOCKS if bag[name]), None)
@@ -3436,7 +3626,7 @@ class Strategy:
                               "mining_seal", material, evidence=p)
         return None
 
-    async def descend(self, snap, inventory, bag, *, item="raw_iron", toward=None):
+    async def descend(self, snap, inventory, bag, *, item="raw_iron", toward=None, passage_only=False):
         x, y, z = cell(snap.pos)
         if not snap.status.get("on_ground") or snap.status.get("in_water") or snap.status.get("submerged"):
             return None
@@ -3448,7 +3638,7 @@ class Strategy:
         ores = GATHER[item][0] if dig_route_ores else set()
         if self.buried_routes and self.enclosed_mining and bag["coal"] < MINING_COAL_RESERVE:
             ores = ores | GATHER["coal"][0]
-        excavatable = STAIR_BLOCKS | MINE_ORES.keys() if dig_route_ores else STAIR_BLOCKS
+        excavatable = STAIR_BLOCKS | PASSAGE_ORES if dig_route_ores else STAIR_BLOCKS
         clearable = excavatable | STAIR_OBSTRUCTIONS
         collect_stone = item == "@stone"
         home = (x, y, z)
@@ -3456,7 +3646,7 @@ class Strategy:
         if passage and (passage.origin != home or passage.landing[1] != y - 1):
             passage = None
         # The swept entry can leave Y+2 open even inside a verified passage.
-        use_passage = self.enclosed_mining and (
+        use_passage = passage_only or self.enclosed_mining and (
             passage is not None or home in self.passage_rooms or not await self.probe.surface_step_open(snap))
         preferred = passage.landing if passage else None
         if preferred is None and collect_stone and self.stone_step:
@@ -3481,7 +3671,7 @@ class Strategy:
             if wet_block(below_support):
                 continue
             if use_passage:
-                step = MiningPassage(home, point)
+                step = MiningPassage(home, point, connect_dry=passage_only)
                 if work := await self.passage_work(snap, step):
                     _, name, tile, detail, _ = work
                     if name == "dig":
@@ -3535,6 +3725,8 @@ class Strategy:
             self.mining_passage = None
         if collect_stone:
             self.stone_step = None
+            return None
+        if passage_only:
             return None
 
         if toward:
@@ -3615,7 +3807,7 @@ class Strategy:
     async def dry_cut(self, snap, inventory, bag, point, block, description, *, collect_stone=False, step=None,
                       purpose="route_clearance", material_drop=""):
         if step is None and self.enclosed_mining and block in MINE_ORES:
-            if ore_step := MiningPassage.for_ore(cell(snap.pos), point):
+            if ore_step := MiningPassage.for_ore(cell(snap.pos), point, block=block):
                 return await self.continue_mining_passage(snap, inventory, bag, step=ore_step)
         if (self.probe.deferred("dig", point) or eye_distance(snap, point) > 4.1
                 or (step is None and not await self.passage_cut_allowed(snap, point, block, purpose=purpose))):
