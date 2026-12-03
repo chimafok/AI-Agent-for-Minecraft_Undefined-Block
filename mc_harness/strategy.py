@@ -5,7 +5,7 @@ from collections import Counter
 from dataclasses import dataclass, replace
 
 from .achievement_rules import IRON_ARMOR, UPGRADE_TOOLS
-from .actions import FOOD_SUPPLY, INVENTORY_CLEANUP, Action
+from .actions import FOOD_SUPPLY, INVENTORY_CLEANUP, PASSAGE_SHELL_CLEARANCE, Action
 from .api import GameError
 from .drops import collectible_drops
 from .furnace import FURNACE_COOK_SECONDS, take_action, view_action, view_is_current, view_sections
@@ -26,8 +26,8 @@ from .navigation import (
     lower_bound, return_cell_protected, search, walk_prefix,
 )
 from .probe import (
-    AIR, CARDINAL, EVADE_MAX_STEPS, FALLING_BLOCKS, FLOORS, HAZARDS, PASSABLE, PLACEMENT_OFFSETS, SPRINT_MAX_STEPS, SPRINT_MIN_STEPS,
-    STONE, WATER, WAYPOINT_RANGE,
+    AIR, CARDINAL, CAVE_SOLID_BLOCKS, EVADE_MAX_STEPS, FALLING_BLOCKS, FLOORS, HAZARDS, NON_REPLACEABLE_CAVE_COVER,
+    PASSABLE, PLACEMENT_OFFSETS, REPLACEABLE_CAVE_COVER, SPRINT_MAX_STEPS, SPRINT_MIN_STEPS, STONE, WATER, WAYPOINT_RANGE,
     pillar_site_safe, ray_cells, solid_ground, solid_wall, standing_support, walk_clearance, wet_block,
 )
 from .safety import (
@@ -39,11 +39,13 @@ from .world import cell, position, stand_position
 STAIR_EARTH = {"grass_block", "dirt", "coarse_dirt", "rooted_dirt", "podzol"}
 STAIR_ROCK = STONE | {"andesite", "diorite", "granite", "tuff", "calcite", "sandstone",
                      "netherrack", "basalt", "smooth_basalt"}
-STAIR_BLOCKS = STAIR_EARTH | STAIR_ROCK
+STAIR_BLOCKS = STAIR_EARTH | STAIR_ROCK | CAVE_SOLID_BLOCKS
 BRIDGE_ROCK_DROPS = {block: block for block in STAIR_ROCK.intersection(BRIDGE_BLOCKS)}
 BRIDGE_ROCK_DROPS.update(stone="cobblestone", deepslate="cobbled_deepslate")
 PASSAGE_RECESS_CUTS = {"workstation_clearance", "passage_material"}
-STAIR_OBSTRUCTIONS = STAIR_BLOCKS | {"snow"}
+CAVE_OBSTRUCTIONS = {"sculk_sensor", "calibrated_sculk_sensor", "sculk_shrieker", "moss_carpet"}
+STAIR_OBSTRUCTIONS = STAIR_BLOCKS | CAVE_OBSTRUCTIONS | {"snow"}
+PASSAGE_SHELL_OBSTRUCTIONS = NON_REPLACEABLE_CAVE_COVER | CAVE_OBSTRUCTIONS
 PASSAGE_LIQUIDS = WATER | {"lava"}
 ORE_SEAL_LIQUIDS = {"water", "lava"}
 WOOD_SEARCH_RADIUS = 12
@@ -2869,8 +2871,9 @@ class Strategy:
                         shell = [point for point in shell if point not in opening]
         cuttable = STAIR_OBSTRUCTIONS | PASSAGE_ORES | FALLING_BLOCKS
         if any(names[point] not in PASSABLE
-               and (return_cell_protected(self, point) or (point not in liquid_cells and names[point] not in cuttable
-                    and not (advancing_obsidian and point == stand and names[point] == "obsidian")))
+               and (return_cell_protected(self, point) or (point not in liquid_cells
+                    and (data[point].get("diggable") is False or (names[point] not in cuttable
+                         and not (advancing_obsidian and point == stand and names[point] == "obsidian")))))
                for point in body):
             return None
         opened = self.passage_air | self.mine_exit.openings | (state.opened if state else frozenset())
@@ -2900,7 +2903,11 @@ class Strategy:
             return None
         if step.connect_dry and required and (not step.build_shell or not liquid_cells.isdisjoint(required)):
             return None
-        if any(protected(point) or (point not in liquid_cells and names[point] not in AIR) for point in required):
+        clear_shell = {point for point in required if names[point] in PASSAGE_SHELL_OBSTRUCTIONS
+                       and data[point].get("diggable") is not False}
+        replaceable = AIR | REPLACEABLE_CAVE_COVER
+        if any(protected(point) or (point not in liquid_cells and point not in clear_shell
+                                   and names[point] not in replaceable) for point in required):
             return None
         order = []
         if required:
@@ -2948,13 +2955,16 @@ class Strategy:
                 return None
         if order:
             point = order[0]
+            if terrain is None and point in clear_shell:
+                return step, "dig", point, names[point], len(order)
             part = ("底板" if point == floor else "顶板" if point in roofs else
                     "前端封墙" if point in cap else "侧壁" if point in sides else
                     "填堵液体" if point in liquid_cells else "临时支撑")
             if terrain is None:
                 return step, "place", point, part, len(order)
         if terrain is not None:
-            cuts = tuple((point, names[point]) for point in body if names[point] not in PASSABLE or point in order)
+            cuts = tuple((point, names[point]) for point in order if point in clear_shell)
+            cuts += tuple((point, names[point]) for point in body if names[point] not in PASSABLE or point in order)
             return tuple(order), cuts, frozenset(body)
         for point in body:
             if names[point] not in PASSABLE:
@@ -3024,15 +3034,16 @@ class Strategy:
                     self.mining_passage = None
                 return None
         step, name, point, detail, needed = work
-        if self.probe.deferred(name, point):
+        clearing_shell = name == "dig" and not step.contains_body(point)
+        if self.probe.deferred(name, point) or (clearing_shell and self.probe.deferred("place", point)):
             self.probe.defer("mining_passage", step.landing)
             if previous and previous.landing == step.landing:
                 self.mining_passage = None
             return None
+        if needed > stock(bag, "@bridge_blocks"):
+            return await self.replenish_passage_materials(snap, inventory, bag, needed,
+                                                         target=supply_target, step=step, local_only=local_only)
         if name == "place":
-            if stock(bag, "@bridge_blocks") < needed:
-                return await self.replenish_passage_materials(snap, inventory, bag, needed,
-                                                             target=supply_target, step=step, local_only=local_only)
             material = next(block for block in BRIDGE_BLOCKS if bag[block])
             if (not wood_dig_in_reach(snap.pos, point) or eye_distance(snap, point) > 4.1
                     or (step.build_shell and not await self.work_block_reachable(snap, point))):
@@ -3042,6 +3053,8 @@ class Strategy:
         elif name == "dig":
             action = await self.dry_cut(snap, inventory, bag, point, detail, dig_summary,
                                         step=step, collect_stone=collect_stone)
+            if action and clearing_shell:
+                action = replace(action, purpose=PASSAGE_SHELL_CLEARANCE)
         else:
             action = move(point, "进入已核对的矿道", purpose="passage_entry")
         if action:
@@ -3066,7 +3079,9 @@ class Strategy:
                 self.excavated_cells.pop(point, None)
         if action.name == "dig" and point:
             self.passage_built.discard(point)
-            self.excavated_cells[point] = action.purpose
+            # A cleared wall site must remain available for the replacement block.
+            if action.purpose != PASSAGE_SHELL_CLEARANCE:
+                self.excavated_cells[point] = action.purpose
             if (action.block in MINE_ORES and action.purpose != "passage_clearance"
                     and self.mining_passage and self.mining_passage.contains_body(point)):
                 self.mining_passage = None
@@ -3309,7 +3324,9 @@ class Strategy:
                 preview = await self.passage_work(snap, step, terrain=terrain, state=state)
                 if not preview or not preview[1] or self.probe.deferred("dig", ore):
                     continue
-                cuts = preview[1] if build_shell else preview[1][:1]
+                cuts = tuple(cut for cut in preview[1] if step.contains_body(cut[0]))
+                if not build_shell:
+                    cuts = cuts[:1]
                 if not any(point == ore for point, _ in cuts):
                     continue
                 places = preview[0]
@@ -3401,6 +3418,9 @@ class Strategy:
                 if origin == home:
                     first = ("place", places[0]) if places else ("dig", cuts[0][0]) if cuts else ("move_to", landing)
                     if self.probe.deferred(*first):
+                        continue
+                    if (places and cuts and cuts[0][0] == places[0] and cuts[0][1] in PASSAGE_SHELL_OBSTRUCTIONS
+                            and self.probe.deferred("dig", places[0])):
                         continue
                 if any((tier := MINE_ORES.get(name, (None, int(name in STAIR_ROCK)))[1])
                        and tier not in can_cut for _, name in cuts):

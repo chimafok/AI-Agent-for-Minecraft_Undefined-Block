@@ -3,6 +3,7 @@ from dataclasses import asdict, dataclass, field
 LEGACY_PASSAGE_SUMMARY = "进入已确认干燥的贯通矿道"
 FOOD_SUPPLY = "food_supply"
 INVENTORY_CLEANUP = "inventory_cleanup"
+PASSAGE_SHELL_CLEARANCE = "passage_shell_clearance"
 
 
 @dataclass(frozen=True)

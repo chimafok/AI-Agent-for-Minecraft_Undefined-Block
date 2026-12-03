@@ -3,7 +3,7 @@ import math
 import time
 from dataclasses import asdict, dataclass, replace
 
-from .actions import INVENTORY_CLEANUP, LEGACY_PASSAGE_SUMMARY, Action, recorded_action
+from .actions import INVENTORY_CLEANUP, LEGACY_PASSAGE_SUMMARY, PASSAGE_SHELL_CLEARANCE, Action, recorded_action
 from .api import GameError, action_wait_seconds
 from .furnace import remember_view
 from .inventory import BRIDGE_BLOCKS, LOGS, PLANKS, count_items, inventory_cleanup_amounts, stock
@@ -605,7 +605,7 @@ class Executor:
                 return False
             if action.block.endswith("_leaves") and not wood_dig_in_reach(snap.pos, point):
                 return False
-            if action.purpose == "passage_clearance":
+            if action.purpose in {"passage_clearance", PASSAGE_SHELL_CLEARANCE}:
                 if not await self.strategy.passage_precheck(snap, action.name, point):
                     return False
             elif not route_structure and (

@@ -6,6 +6,8 @@ from .world import ARCHERS, position, stand_position
 NEUTRAL = {"enderman", "piglin", "zombified_piglin"}
 AVOID_ON_SIGHT = {"hoglin", "magma_cube", "slime", "warden"}
 ATTACK_ONLY = {"shulker"}
+# These threats are able to attack across cover or travel through it.
+THROUGH_TERRAIN_THREATS = {"warden", "vex"}
 DEFAULT_THREAT_REACH = 3.5
 URGENT_DISTANCE = {"creeper": 6.0, "warden": 12.0, "wither": 12.0}
 NIGHT_APPROACH_RANGE = {"creeper": (9.0, 2), "spider": (6.5, 2), "skeleton": (8.0, 6)}
@@ -98,17 +100,17 @@ def counted_threats(snap, probe, *, include=None, lanes=None, point=None, ranged
     approaches = probe.approach_evidence(snap, home)
     ranked = []
     for ident, mob in entities.items():
-        approach = approaches.get(ident, True)
-        if approach is False and ident not in ranged:
-            continue
         name = mob.get("name")
         if name == "ender_dragon" or name in ATTACK_ONLY or (name in NEUTRAL and name != include):
+            continue
+        approach = approaches.get(ident, not probe.mining_shelter_enabled or name in THROUGH_TERRAIN_THREATS)
+        if approach is not True and ident not in ranged:
             continue
         coord = position(mob.get("pos"))
         dist = math.dist(home, coord) if home and coord else (mob.get("dist") if point is None else None)
         if type(dist) not in (int, float) or not math.isfinite(dist) or dist < 0:
             continue
-        reach = threat_reach(snap, name, coord, origin=home, approach_verified=approach is True)
+        reach = threat_reach(snap, name, coord, origin=home)
         if ident in ranged:
             reach = max(reach, ARCHER_RANGE)
         if dist <= reach:

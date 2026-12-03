@@ -158,12 +158,17 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                                    health=20, food=20, on_ground=True, nearest_hostile=nearest)
                 if request.url.path.endswith("/get_entities"):
                     return self.ok(entities=[self.mob])
+                if request.url.path.endswith("/get_block"):
+                    point = json.loads(request.content)["pos"]
+                    if self.block(point) == "unknown":
+                        return self.ok()
                 return await super().__call__(request)
 
         async def idle_scan(_):
             await asyncio.Event().wait()
 
-        cases = (("creeper", 2, "stone"), ("creeper", 2, None),
+        cases = (("creeper", 6, "stone"), ("creeper", 6, "unknown"), ("creeper", 6, None),
+                 ("zombie", 3, "stone"), ("zombie", 3, None),
                  ("skeleton", ARCHER_RANGE, "stone"), ("skeleton", ARCHER_RANGE, None),
                  ("skeleton", ARCHER_RANGE, "oak_fence"))
         for name, distance, obstruction in cases:
@@ -1854,6 +1859,62 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         blocks[1, 62, 0] = "air"
         probe.invalidate((1, 62, 0))
         self.assertFalse(await strategy.passage_ore_face(snap, ore))
+
+    async def test_diamond_passage_uses_dry_cave_blocks_through_to_the_ore(self):
+        home, stand, ore = (0, -54, 0), (1, -54, 0), (2, -54, 0)
+        head, vein_wall, vine_wall = (1, -53, 0), (1, -54, 1), (1, -53, -1)
+        blocks = {
+            home: "air", (0, -53, 0): "air", stand: "sculk_sensor", head: "glow_lichen",
+            (1, -55, 0): "sculk", (1, -52, 0): "sculk_catalyst",
+            vein_wall: "sculk_vein", vine_wall: "vine", ore: "deepslate_diamond_ore", (2, -53, 0): "cave_vines",
+        }
+        waterlogged = {head}
+
+        async def observe(name, args):
+            if name == "find_blocks":
+                return {"blocks": [{"name": blocks[ore], "pos": ore}]}
+            self.assertEqual(name, "get_block")
+            point = tuple(args["pos"])
+            return {"name": blocks.get(point, "bedrock"), "properties": {"waterlogged": point in waterlogged}}
+
+        api = SimpleNamespace(session=1, observe=observe)
+        observer = Observer(api)
+        status = {"dimension": "overworld", "on_ground": True, "health": 20, "food": 20}
+        observer.publish({**status, "pos": stand_position(home)})
+        probe = Probe(api, cube_batch=1)
+        probe.enter(observer.latest)
+        strategy = Strategy(api, probe, allow_pickup=False, enclosed_mining=True)
+        strategy.passage_rooms.add(home)
+        strategy.passage_air.add((2, -53, 0))
+        executor = Executor(api, observer, probe, None, strategy)
+        pick = {"name": "iron_pickaxe", "count": 1}
+        inventory = {"held": pick, "items": [pick]}
+        bag = Counter(iron_pickaxe=1, cobblestone=2)
+        self.assertIsNone(await strategy.passage_work(observer.latest, MiningPassage(home, stand)))
+        waterlogged.clear()
+        probe.invalidate(head)
+
+        expected = [("dig", vein_wall), ("place", vein_wall), ("place", vine_wall),
+                    ("dig", stand), ("move_to", stand), ("dig", ore)]
+        for kind, point in expected:
+            snap = observer.latest
+            action = await strategy.gather(snap, inventory, bag, "diamond")
+            self.assertIsNotNone(action, (kind, point))
+            self.assertEqual((action.name, action.evidence), (kind, point))
+            self.assertTrue(await executor.precheck(action, snap), action)
+            if action.route:
+                self.assertTrue(action.route["complete"], action.route)
+            if kind == "place":
+                blocks[point] = action.item
+                bag[action.item] -= 1
+            elif kind == "dig":
+                blocks[point] = "air"
+            else:
+                observer.publish({**status, "pos": stand_position(point)})
+            probe.invalidate(point)
+            strategy.record_passage_action(action, snap.pos)
+        self.assertEqual(action.item, "diamond")
+        self.assertEqual(blocks[head], "glow_lichen")
 
     async def test_exposed_vein_ore_is_sealed_before_digging_after_pickup(self):
         home, ore = (-79, -9, 171), (-78, -10, 171)

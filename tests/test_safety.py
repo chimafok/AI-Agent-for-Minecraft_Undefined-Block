@@ -133,7 +133,7 @@ class MiningShelterTests(unittest.IsolatedAsyncioTestCase):
         self.openings.add((0, 66, 0))
         strategy = Strategy(None, self.probe, enclosed_mining=True)
         self.assertTrue(strategy.mining_crowded(self.snap, (-1, 64, 0)))
-        self.assertEqual(danger(self.snap, self.probe), "附近有敌对生物")
+        self.assertIsNone(danger(self.snap, self.probe))
         await self.probe.refresh_mining_shelter(self.snap)
         self.assertIsNone(danger(self.snap, self.probe))
         self.assertFalse(strategy.mining_crowded(self.snap, (-1, 64, 0)))
@@ -157,6 +157,8 @@ class MiningShelterTests(unittest.IsolatedAsyncioTestCase):
 
         crossed = replace(moved, hostiles=({**self.creeper, "pos": [0.5, 64, 1.5]}, self.zombie))
         self.assertEqual(self.probe.isolated_mobs(crossed), {8})
+        self.assertIsNone(danger(crossed, self.probe))
+        await self.probe.refresh_mining_shelter(crossed)
         self.assertEqual(danger(crossed, self.probe), "附近有敌对生物")
 
     async def test_mob_movement_requires_a_new_proof_when_the_search_reached_its_limit(self):
@@ -166,9 +168,9 @@ class MiningShelterTests(unittest.IsolatedAsyncioTestCase):
 
         moved = replace(self.snap, hostiles=({**self.creeper, "pos": [2.5, 64, 2.5]}, self.zombie))
         self.assertNotIn(7, self.probe.isolated_mobs(moved))
-        self.assertEqual(danger(moved, self.probe), "附近有敌对生物")
+        self.assertIsNone(danger(moved, self.probe))
 
-    async def test_side_passage_and_unknown_blocks_keep_threat_active(self):
+    async def test_only_a_confirmed_side_passage_counts_as_a_threat(self):
         self.openings.update({(1, 64, 2), (1, 65, 2)})
         await self.probe.refresh_mining_shelter(self.snap)
         self.assertEqual(danger(self.snap, self.probe), "附近有敌对生物")
@@ -176,7 +178,7 @@ class MiningShelterTests(unittest.IsolatedAsyncioTestCase):
         self.unknown.add((1, 64, 2))
         self.probe.invalidate()
         await self.probe.refresh_mining_shelter(self.snap)
-        self.assertEqual(danger(self.snap, self.probe), "附近有敌对生物")
+        self.assertIsNone(danger(self.snap, self.probe))
 
     async def test_low_opening_blocks_creeper_but_allows_spider(self):
         self.openings.add((1, 64, 0))
@@ -225,16 +227,57 @@ class MiningShelterTests(unittest.IsolatedAsyncioTestCase):
         await self.probe.refresh_mining_shelter(self.snap)
         self.observe.assert_not_awaited()
 
-    async def test_unknown_passage_does_not_exclude_a_mob_in_threat_range(self):
+    async def test_missing_terrain_does_not_turn_distance_into_a_threat(self):
         self.openings.add((1, 65, 0))
         self.unknown.add((1, 64, 0))
         distant = {**self.zombie, "pos": [3.75, 64, 0.5]}
         snap = replace(self.snap, hostiles=(distant,))
         await self.probe.refresh_mining_shelter(snap)
-        self.assertEqual(danger(snap, self.probe), "附近有敌对生物")
+        self.assertIsNone(danger(snap, self.probe))
         close = replace(snap, hostiles=({**self.zombie, "pos": [2.5, 64, 0.5]},))
         await self.probe.refresh_mining_shelter(close)
-        self.assertEqual(danger(close, self.probe), "附近有敌对生物")
+        self.assertIsNone(danger(close, self.probe))
+
+    async def test_ground_mobs_share_the_same_evidence_rules_at_their_range_boundary(self):
+        opening = (1, 64, 0)
+        self.openings.update((x, y, 0) for x in range(7) for y in (64, 65))
+        self.openings.remove(opening)
+        for name, reach in (("creeper", 6), ("zombie", 3.5), ("hoglin", 3.5)):
+            with self.subTest(name=name):
+                closest = {**mob(7, reach, name), "pos": [0.5 + reach, 64, 0.5]}
+                snap = replace(self.snap, hostiles=(closest,))
+                self.unknown.add(opening)
+                self.probe.invalidate(opening)
+                await self.probe.refresh_mining_shelter(snap)
+                self.assertIsNone(self.probe.approach_evidence(snap)[7])
+                self.assertFalse(counted_threats(snap, self.probe))
+
+                self.unknown.remove(opening)
+                self.probe.invalidate(opening)
+                await self.probe.refresh_mining_shelter(snap)
+                self.assertIs(self.probe.approach_evidence(snap)[7], False)
+                self.assertFalse(counted_threats(snap, self.probe))
+
+                self.openings.add(opening)
+                self.probe.invalidate(opening)
+                await self.probe.refresh_mining_shelter(snap)
+                for offset, expected in ((-0.01, True), (0, True), (0.01, False)):
+                    point = [0.5 + reach + offset, 64, 0.5]
+                    sample = replace(snap, hostiles=({**closest, "pos": point},))
+                    await self.probe.refresh_mining_shelter(sample)
+                    self.assertEqual(bool(counted_threats(sample, self.probe)), expected)
+                self.openings.remove(opening)
+
+    async def test_flying_mob_needs_clear_terrain_but_can_descend_to_the_bot(self):
+        self.openings.add((0, 68, 0))
+        phantom = {**mob(7, 3, "phantom"), "pos": [0.5, 67, 0.5]}
+        snap = replace(self.snap, hostiles=(phantom,))
+        await self.probe.refresh_mining_shelter(snap)
+        self.assertFalse(counted_threats(snap, self.probe))
+        self.openings.update((0, y, 0) for y in (66, 67))
+        self.probe.invalidate()
+        await self.probe.refresh_mining_shelter(snap)
+        self.assertEqual([row[2] for row in counted_threats(snap, self.probe)], [7])
 
     async def test_reachable_distant_mob_does_not_hide_the_separation_proof(self):
         self.openings.update((0, y, z) for y in (64, 65) for z in (4, 5))
@@ -454,7 +497,7 @@ class CombatTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await self.probe.evade_args(hit, (3, 64, 0)))
         self.assertTrue((await self.probe.evade_args(hit, (3, 64, 0), running=True))["forward"])
 
-    async def test_idle_planning_yields_when_three_mobs_approach(self):
+    async def test_idle_planning_yields_once_hostile_approach_is_confirmed(self):
         current = self.publish()
         runtime = Runtime(self.api, self.observer, self.probe, None)
         started = asyncio.Event()
@@ -469,7 +512,15 @@ class CombatTests(unittest.IsolatedAsyncioTestCase):
 
         pending = asyncio.create_task(runtime.plan_while_safe(current, self.observer.danger, plan()))
         await started.wait()
-        self.publish(mob(1, 2), mob(2, 2.1), mob(3, 2.2))
+        mobs = (mob(1, 2), mob(2, 2.1), mob(3, 2.2))
+        encountered = self.publish(*mobs)
+        self.assertIsNone(danger(encountered, self.probe))
+        corridor = {(x, y, 0) for x in range(3) for y in (64, 65)}
+        self.api.observe = AsyncMock(side_effect=lambda _, args: {
+            "name": "air" if tuple(args["pos"]) in corridor else "stone"
+        })
+        await self.probe.refresh_mining_shelter(encountered)
+        self.publish(*mobs)
         self.assertIsNone(await asyncio.wait_for(pending, 1))
         self.assertTrue(cancelled.is_set())
 
