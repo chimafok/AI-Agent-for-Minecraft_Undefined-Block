@@ -1,6 +1,6 @@
 # 开发与测试指南
 
-局域网启动环境为 Minecraft Java 1.21.11 和项目内安装的 `mc-agent-api` v1.3.27，计分按草案 v2。安装与启动示例见 [README](../README.md)。
+本页记录 `MC-final` 的开发入口、配置和验收方法。LAN 使用 Minecraft Java 1.21.11，安装示例固定到已用于联调的 `mc-agent-api` v1.3.27。计分按草案 v2 和场次启用条件核对。环境安装与启动示例见 [README](../README.md)。
 
 ## 实现概览
 
@@ -8,17 +8,19 @@
 | --- | --- |
 | 两种连接方式 | 官方测试服和正式服使用配置的 HTTP API。局域网练习自动启动本地 `mc-agent-api`，用 `direct` 适配器进入已开放的世界，支持 Microsoft 设备码和获准的离线登录。 |
 | 两路找矿 | `find_blocks` 查暴露矿。需要本地索引时，后台按需用 `get_block` 扫描 25 × 25 × 25 的立方体，每批最多 2 格，目标速率约 32 次/秒。两路结果按坐标合并，再检查站位、矿面、积水和敌情。 |
-| 矿物回收 | 开路顺带挖出的矿、新通道侧壁的矿和主动采矿共用续采规则。挖下的矿先登记掉落，再按背包增量核销。矿种差异集中在 `minerals.py`。完整条件见 [矿脉与叠矿](architecture.md#矿脉与叠矿)。 |
+| 矿物回收 | 开路顺带挖出的矿、新通道侧壁与下行台阶顶板和底板的矿共用检查和续采规则。底板矿须能安全回填。挖下的矿先登记掉落，再按背包增量核销。矿种差异集中在 `minerals.py`。完整条件见 [矿脉与叠矿](architecture.md#矿脉与叠矿)。 |
 | 叠矿与头顶采矿 | 侧面路线计算走到站位、回填底板和挖矿的总材料。缺料时补齐后继续处理原矿点。正上方矿物可在干燥站位和空腔边界检查通过后直接挖。 |
 | 采矿与补给 | 优先沿干燥岩层开短巷或台阶，避开积水和敌对生物集中的洞穴。地表缺石料时，从安全站位直接开下行台阶，确认落脚后优先沿同一方向开下一级，挖到的石料随手收集。下矿前尽量在地表收集 16 个原木。附近没有可安全采集的树时，用现有木料继续。熔炉依次优先使用煤炭、木炭和木板。有可达熔炉时，可以利用其中的余料。 |
 | 上行与开凿 | 高处的资源无法直接寻路时进入统一上行流程。优先沿已核对岩壁跳上、挖台阶或垫侧下方；没有侧面支撑时，可原地持续起跳并在脚下垫方块。两层陡壁先清上层再清下层。缺少采收工具时，普通岩层可仅为恢复通路而破开。矿物采集仍按实际掉落入包核对。 |
 | 拾取矿物 | 通用 `run` 会优先捡刚挖出的煤、粗铁或钻石，即使当前任务需要的是其他物品。短路段通过干燥、支撑和敌情检查后才走过去。矿块挖掉和掉落入包分别核对。 |
 | 工具与工作站 | 镐剩余耐久约 20% 时尝试提前制作备镐。备用镐留在背包，由 API 的 /dig 自动选用合适的工具。石镐还能用且正在准备铁镐时，保留合成所需的最后两根木棍。离开工作区时可回收自己放置、已使用的工作站。同一场次续跑时恢复已确认的放置和使用记录。依次取出熔炉的产物、原料和燃料，再拆除熔炉。 |
-| 生存与移动 | 单个近身威胁可触发接管，最多两只近处生物提供有界加成。主世界夜间的战斗撤离用 `control` 同时转向和移动。平地连续按键，台阶和窄路缩短步幅。一般采集和任务移动仍可用 `move_to`。 |
+| 生存与移动 | 普通敌怪按地形可达性、距离和种类计入敌情，射手另核对射线。撤退优先沿已核对的地面移动或横移躲避来袭弹射物，根据路面使用 `move_to` 或短时操控。 |
+| 成就主线 | 默认 `run` 推进 13 步，保存阶段、传送门和定位记录。第 6 步核对青金石开采，第 7 步从矿道返回地表后建门，第 8 步补做五项主世界成就。 |
+| 地表资源 | 燧石准备会检查可达的沙砾作业面，必要时先清理薄雪或安全返回地表。手头有沙砾时可找安全站位放下重挖，直到燧石实际入包。 |
 | 执行与日志 | 动作发送前保存意图，结束后用位置、方块、背包或容器核对。未知回执先核对再考虑重试。`run --from-empty` 会实时打印动作和结果，并写入独立的 JSONL 日志。 |
 | 模型时限 | Qwen 使用非思考模式，从规则生成的候选中返回一个 ID。决策目标 1 秒，最多等 3 秒，每个凭据同时最多 1 个在途请求。危险、超时或只有一个候选时由规则推进。 |
 
-已实现采石、石镐、铁锭、铁镐、铁制护甲、钻石和钻石护甲七条计分路线，钻石护甲选用 4 颗钻石制作靴子。正式计分按裁判时间窗与进度 ID 去重，场内其他进度能否计分由草案及场次配置决定。[草案 v2](https://github.com/Zyzzyva0381/mc-agent-api/blob/1ba4c9efd9401c79a76d9a8e15920d2fb4b31780/docs/RULES.md)
+七项装备成就可以分别通过 `run --goal-advancement` 定向验收，其中钻石护甲采用 4 颗钻石制作靴子。普通 `run` 沿 [完整成就任务线](achievement-route.md) 继续合成并穿齐四件钻石甲、保留两颗钻石。正式计分按裁判时间窗及进度 ID 去重。[草案 v2](https://github.com/Zyzzyva0381/mc-agent-api/blob/1ba4c9efd9401c79a76d9a8e15920d2fb4b31780/docs/RULES.md)
 
 ## 代码入口
 
@@ -29,6 +31,8 @@
 | [strategy.py](../mc_harness/strategy.py)、[navigation.py](../mc_harness/navigation.py) | 回推材料和工具，生成任务候选并规划路线。 |
 | [inventory.py](../mc_harness/inventory.py)、[minerals.py](../mc_harness/minerals.py)、[drops.py](../mc_harness/drops.py)、[furnace.py](../mc_harness/furnace.py) | 统一计算库存与工具等级，管理矿脉续采、掉落追踪和熔炉状态。 |
 | [mine_exit.py](../mc_harness/mine_exit.py) | 保存已走过的矿道路段和地表入口，标记返程需要保留的方块。 |
+| [achievement_route.py](../mc_harness/achievement_route.py)、[achievement_rules.py](../mc_harness/achievement_rules.py)、[achievement_branches.py](../mc_harness/achievement_branches.py) | 保存成就阶段、执行进入下一阶段的条件，准备和核对成就分支。 |
+| [achievement_portals.py](../mc_harness/achievement_portals.py)、[achievement_end.py](../mc_harness/achievement_end.py)、[surface_search.py](../mc_harness/surface_search.py) | 规划黑曜石、下界门和末地相关动作，并复用地表资源与侦察路线。 |
 | [safety.py](../mc_harness/safety.py)、[combat.py](../mc_harness/combat.py) | 评估附近威胁，规划主动战斗、盾防与撤退。 |
 | [runtime.py](../mc_harness/runtime.py)、[planning.py](../mc_harness/planning.py)、[model.py](../mc_harness/model.py) | 编排四条通道，处理候选选择、卡关改道和模型请求，核对进度与终止条件。 |
 | [actions.py](../mc_harness/actions.py)、[api.py](../mc_harness/api.py)、[execution.py](../mc_harness/execution.py)、[journal.py](../mc_harness/journal.py) | 定义动作和日志格式，请求公开 API，处理前置检查、`/stop`、结果核对及日志导出。容器查询 `window/view` 也经过动作通道。 |
@@ -58,7 +62,7 @@
 
 ## 夜间战斗
 
-- 采矿时从近处怪物的站位检查通路和高差。确认隔开时可以继续采矿，无法确认时按各怪物的威胁距离计数。挖到隔离用的墙前，会核对拆掉该格后是否会打通路径。[隔离与安全检查](../mc_harness/probe.py)
+- 采矿时从近处怪物的站位检查通路和高差，区分可达、已确认隔绝及证据不足。证据不足时继续观察，施工和接近目标仍独立检查风险。挖到隔离用的墙前，会核对拆掉该格后是否会打通路径。[隔离与安全检查](../mc_harness/probe.py)
 - 濒死且敌怪贴身，或苦力怕逼近时，直接用已有观察选方向短冲。优先走已知退路并避开缓存中的危险，必要时只尝试一格未知地面，移动后立即重判。
 - 观察层复用方块缓存，分批补齐射手指向 Bot 的射线。撤离路径按横移、距离和落脚安全选择。近期箭伤的来源和位置供横移选路使用。
 - Java 1.21.11 局域网桥从发射数据读取箭的初始位置和速度。执行器发现来箭会经过 Bot 时，在两侧已核对的落脚点中优先选择能挡箭的站位。短时横移保留指定目标，脱险后可继续接战。`躲避来箭` 日志记录交会时间、位移和血量。
@@ -68,7 +72,7 @@
 
 ## 连接与配置
 
-可以在本机的 `.env` 中按以下格式填写，或者在进程环境变量中设置同名字段。显式使用 `--env-file` 时，文件应为 UTF-8。路径、密码和 Key 均填自己的值。
+可以在本机 UTF-8 编码的 `.env` 中填写以下字段，并用 `--env-file .\.env` 明确加载。也可以设置同名进程环境变量，环境变量优先。路径、密码和 Key 均填自己的值。
 
 ```dotenv
 MC_AGENT_API_URL=https://your-game-api.example/api/v1
@@ -88,6 +92,17 @@ LLM_MODEL=qwen3.6-35b-a3b
 
 原 `main` 的 `dpapi:v1:` 密文可用于文件中的 `MC_AGENT_PASSWORD` 或 `LLM_API_KEY`，通常需要原 Windows 电脑和账户。更换环境时提供本机可用的凭据。提交代码时，`.env`、认证缓存、运行数据库和原始 JSONL 留在本地。[Windows DPAPI 文档](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata)
 
+全局参数放在子命令前，子命令选项放在命令名后。运行 `uv run --no-sync python -m mc_harness --help` 和 `uv run --no-sync python -m mc_harness run --help` 可查看当前参数与目标 ID。
+
+| 参数位置 | 常用选项 |
+| --- | --- |
+| 子命令前 | `--state-dir`、`--run-id`、`--env-file`、`--mc-api-dir` 和 `--lan-*`。`--run-id` 用于关联续跑、报告和导出。 |
+| `check-connection` 后 | `--timeout` 等待就绪秒数，默认 120。 |
+| `run` 后 | `--mode rules` 默认，或 `--mode hybrid`。`--duration` 以秒为单位，普通场次默认 28,800。LAN 或 `--practice` 可用 `--duration 0`。 |
+| `run` 后的定向目标 | 从 `--goal-item`、`--goal-advancement`、`--goal-mob` 和 `--from-empty` 中选一个。`--from-empty` 目标为粗铁，默认 1,200 秒。指定击杀由规则接战。 |
+| `run` 后的正式场次 | `--start-at` 和主世界 `--boundary` 必填，可重复添加各维度 `--boundary` 和条件分 `--conditional`。已核实的第 8 步限制用 `--unavailable-achievement '进度ID=原因'`，亦可重复添加。[可用成就 ID](achievement-scoring-api.md#stage-8) |
+| `export` 后 | 指定新的 `.jsonl` 输出路径，并以全局参数选定要导出的场次。 |
+
 ## 怎么测试
 
 按下面的顺序测试。进入真机前准备可独立操作的 Bot 和获授权的生存世界。记录游戏版本、上游 API 版本、场次编号、模式、初始背包以及结束原因，便于别人用同样的条件重试。
@@ -97,11 +112,26 @@ LLM_MODEL=qwen3.6-35b-a3b
 | 离线基础和回归 | `uv run --no-sync python -m mc_harness demo`，再运行 `uv run --no-sync python -m unittest discover -s tests -v`。 | 模拟世界获得铁镐，测试全部通过。全套回归含本机回环 HTTP 模拟。 |
 | 真机连通性 | 带相应连接参数运行 `check-connection`。 | 输出「连接就绪」及维度、坐标，随后按预期登出。 |
 | 空背包到粗铁 | 清空背包、手持物、副手与装备，运行 `run --from-empty`。测试模型时追加 `--mode hybrid`。 | 一块本场开采的粗铁实际入包。默认时限 20 分钟，终端和 JSONL 同时出现「目标完成」。 |
-| 空背包到七项成就 | 使用尚未取得目标成就的 Bot，清空背包及装备后运行普通 `run`。使用新的场次编号和足够时限。 | `report` 列出七项成就，合计 100 分。日志还应确认四件钻石甲穿齐、背包留两颗钻石，随后推进岩浆与黑曜石路线。[LAN 命令](../README.md#从空背包验收七项成就) |
+| 空背包到七项成就 | 使用尚未取得目标成就的 Bot，清空背包及装备后运行普通 `run`。使用新的场次编号和足够时限。 | `report` 中七项装备成就共 100 分，沿途可能还有其他得分。日志还应确认穿齐钻石装、背包留两颗钻石，随后开采青金石并进入黑曜石路线。[LAN 命令](../README.md#从空背包验收七项成就) |
 | 熔炼、制镐、采钻石 | 用 `run --goal-item iron_ingot`、`iron_pickaxe` 或 `diamond` 分别验收，设定有限时长。已有材料可以作为测试起点。 | 目标物品实际入包，终端显示「目标完成」。先记录已有物品，才能区分本轮新取得的产物。 |
 | 正式计分与续跑 | 按 README 设置裁判时间、边界和条件项。保留 `--state-dir` 与 `--run-id` 后重启，再执行 `report` 和 `export`。 | 续跑沿用原时间窗，确认过的进度按 ID 计一次，日志能对上实际动作。 |
 
-CLI 的全局参数 `--state-dir`、`--run-id`、`--env-file` 和全部 `--lan-*` 参数放在子命令前。`--mode`、`--duration` 和 `--goal-item` 放在对应子命令后。可以用 `python -m mc_harness --help` 和 `python -m mc_harness run --help` 检查参数。
+### 成就路线回归与 LAN 验收
+
+```powershell
+uv run --no-sync python -m unittest discover -s tests -p 'test_achievement_route.py' -v
+node --test tests/lan/movement.test.cjs
+```
+
+路线回归覆盖青金石前置、黑曜石库存、矿道返程、下界门低落脚点、第 8 步进展清零与三轮转进、夜间入睡后起床，以及末影之眼和末地门。LAN 战斗需要独立测试场景，命令与判定见 [LAN 怪物场景](lan-combat-fixture.md)。
+
+从授权的本机 LAN 世界验收整条路线时，使用主世界生存模式、空背包、空装备栏且尚未取得验收成就的角色。将示例端口换成实际游戏端口。脚本默认创建离线测试角色，需要 Microsoft 登录时追加 `--lan-auth microsoft`。脚本预先启用下界要塞、烈焰棒、主世界要塞与进入末地四项条件分。
+
+```powershell
+uv run --no-sync python -m tests.lan.run_local --lan-port 51234 --duration 28800
+```
+
+本轮文件位于 `.harness/local-full-test/local-*/`。查看 `result.json` 的缺项、下界回程、末地落点和最后阶段，再用 `report.json`、`events.jsonl` 与 `live.jsonl` 核对证据。完整脚本的 `PASS` 要求指定成就齐全、到达第 13 步并正常到时。验收第 8 步五项是否齐全时，另查成就清单与 `第 8 步结束` 事件。离线铁镐演示与全量回归可以用 `uv run --no-sync python -m tests.lan.run_local --offline` 一起执行。
 
 ### 采矿回归与 LAN 复测
 
@@ -170,6 +200,7 @@ uv run --no-sync python -m unittest discover -s tests -v @returnTests
 - `run --from-empty` 会打印本次启动的 JSONL 路径。行动时可用另一终端执行 `Get-Content -Encoding utf8 -LiteralPath $logPath -Tail 20 -Wait`，其中 `$logPath` 是输出里的完整路径。用 `编号` 对上「动作执行」和「动作结果」。移动时，「动作准备」里的 `before.pos` 是出发坐标，`action.evidence` 是目标格。
 - 当 `verify` 为 `break_block` 时，「已确认」表示目标方块已拆下。分析漏捡时继续看后续的拾取动作、背包数量或「合成材料进度」。钻石靴路线会记录当前钻石数量和 4 颗的配方需求。
 - 普通 `run` 的终端显示中文决策和动作摘要，按编号关联动作与结果。支持 ANSI 的交互终端用颜色区分模型、告警和确认结果，重定向时使用纯文本。也可以设置 `NO_COLOR=1` 关闭颜色。完整的动作意图、结果和事件保存在 `runtime.sqlite3`，用同一 `--state-dir` 和 `--run-id` 执行 `report` 与 `export`。每次导出使用尚未存在的文件路径。
+- 第 8 步连续停滞时查 `主世界成就卡关` 的尝试与缺项，转进时查 `第 8 步结束` 的原因，场次结束时查 `主世界成就结算` 的待核对标记。`report` 汇总事件数量，具体原因和成就 ID 可在导出的 JSONL 中检索。
 - 定向验收以「目标完成」及背包或进度核对为准。`run` 到达时限也会正常退出。测试结束后可保留报告和经过脱敏的摘录，供其他人复核。
 
 用 README 的 `lan-advancements-01` 场次编号启动测试后，可以这样查看报告和导出日志。
@@ -180,6 +211,8 @@ uv run --no-sync python -m mc_harness --run-id lan-advancements-01 export .\lan-
 ```
 
 ## 游戏实测记录
+
+以下记录对应各场启动时的工作区、游戏和 API 版本。当前版本的验证结果见 [变更报告](../CHANGE_REPORT.md)。
 
 ### 官方测试服钻石靴
 
@@ -203,12 +236,12 @@ uv run --no-sync python -m mc_harness --run-id lan-advancements-01 export .\lan-
 
 倒水与收回水源均成功：动作 `#1` 耗时 0.66 秒，动作 `#2` 耗时 0.64 秒，两笔均确认；测试脚本核对到调查范围内的 29 格岩浆已转成黑曜石。之后 Bot 连续执行了 41 个开道、移动和建壳动作，但黑曜石背包数一直为 0。最后成功动作是 `15:24:08` 的 `#43`，随后超过 60 秒只重复输出 `Waiting at (610, -55, -917)`，没有新的可执行候选，测试手动停止。
 
-先区分两个概念：黑曜石方块本身是干燥的实心方块，可以充当站位下方的地板或支撑；但「站位」是 Bot 脚和头所在的空气格，不能是黑曜石方块。[`tunnel_stand`](../mc_harness/navigation.py#L156) 会读取站位下方一格作为地板，要求站位脚部和头部都是干燥空气，并在上方或高一格有顶板、至少两侧有实心墙。自然湖转换后，目标旁边同层的格子多数仍是黑曜石，湖岸起点又不满足对目标的视线与遮蔽条件，所以规划需要另外开一条可站立的通道；测试调查表中「有支撑」的黑曜石格也不等于可直接站立的作业站位。
+黑曜石可用作站位下方的地板。`tunnel_stand` 另检查脚部与头部的干燥净空、顶板和侧墙。湖面转换后，同层相邻格多被黑曜石填满，起点的视线与遮蔽条件也不足，规划因此尝试另开通道。调查表中的「有支撑」只对应站位检查的一项条件。[站位检查](../mc_harness/navigation.py)
 
-直接原因不是单次寻路超时，而是以下循环：
+日志显示以下三种行为交替发生。
 
-1. [`obsidian_from_tunnel`](../mc_harness/achievement_route.py#L598) 只接受能站在干燥、有遮蔽且有支撑的站位开采的目标。自然湖转换成连续黑曜石面后，目标周围多数也是黑曜石，当前湖岸站位不能直接作业，规划因此尝试从下方或侧面建一条封闭通道。日志中的目标终站先后落在 `(610, -56, -915)`、`(611, -54, -915)` 等位置，就是这类绕行分支。
-2. [`search`](../mc_harness/navigation.py#L323) 未在 0.75 秒或 128 个节点内找到完整站位时，会回传一个只缩短距离的 `complete=False` 部分路线；[`plan_mining_approach`](../mc_harness/strategy.py#L3422) 随后仍直接执行它的第一步。因此 Bot 会继续挖通道，但从未到达可开采站位。
+1. `obsidian_from_tunnel` 要求干燥、有遮蔽且有支撑的站位。日志中的目标终站 `(610, -56, -915)` 与 `(611, -54, -915)` 对应从下方或侧面开通道的候选。[成就路线实现](../mc_harness/achievement_route.py)
+2. `search` 在 0.75 秒或 128 节点预算内找不到完整站位时，可回传 `complete=False` 的部分路线。`plan_mining_approach` 采用其第一步继续开路。本场的部分路线始终未抵达作业站位。[寻路实现](../mc_harness/navigation.py) · [采矿规划](../mc_harness/strategy.py)
 3. 每次重新规划都以当前地形和新目标重新搜索，日志中的目标在 `608`、`610`、`612` 等未开采面之间变化。部分路线没有稳定接续到同一个作业面，最终连能缩短距离的部分路线也没有，`liquids()` 返回 `None`，Bot 进入只输出 `Waiting` 的状态。
 
 这只是搜索预算内找不到可接受站位，不能据此断言黑曜石实际不可达；需要单独记录被 `obsidian_from_tunnel` 拒绝的站位和拒绝原因，才能区分几何不可达与搜索过早结束。

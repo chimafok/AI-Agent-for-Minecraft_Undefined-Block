@@ -1,6 +1,6 @@
-# Minecraft 竞赛 Harness 设计
+# Minecraft 竞赛 Harness 初版设计（归档）
 
-本文保留初版设计、选型和当时的接口版本。当前分支的行为与配置见 [架构设计](../architecture.md)和 [README](../../README.md)。复测命令和 LAN 验收结果见 [开发与测试指南](../development.md)。
+本文保存以赛事 API v1.3.16 为基准的初版设计。下文的「首版」「目前」与验收阶段均以当时的设计为准。现行启动方式见 [README](../../README.md)，模块与执行流程见 [架构设计](../architecture.md)，当前 13 步路线和各版本验收见 [成就任务线](../achievement-route.md)与 [变更报告](../../CHANGE_REPORT.md)。
 
 **目标是让一个 Bot 在 Minecraft Java Edition 1.21.11 自主跑完整场计分对局。** Harness 是管理 Bot 的程序。它负责看游戏状态、选目标、呼叫赛事 API，以及在受伤、卡路或断线后接续任务。程序规则负责维持整场运行，Qwen 只在有几个合理选项时帮忙选择。
 

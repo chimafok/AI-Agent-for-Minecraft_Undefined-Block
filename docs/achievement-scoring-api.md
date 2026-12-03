@@ -1,6 +1,6 @@
 # 成就分數、觸發條件與 API
 
-本頁以官方 `mc-agent-api` 的初賽規則草案 v2 為依據。各列的 Bot 難度是依材料、地形、動作、等待時間及失敗代價作出的規劃評估，須用賽前測試校正。
+分數與條件以官方 `mc-agent-api` 初賽規則草案 v2 為依據。Bot 難度反映材料、地形、動作、等待時間及失敗代價。場內流程見 [成就任務線](achievement-route.md)，程式採用的進度 ID 與分值見 [score_v2.json](../mc_harness/score_v2.json)。
 
 ## 官方計分分佈
 
@@ -13,7 +13,7 @@
 | 5 | 100 | 2 項／200 | 5 項／500 | 8 項 |
 | 合計 |  | 45 項／1,200 | 54 項／2,185 | 21 項 |
 
-120 項中固定計分的難度 1–2 有 26 項、合計 280 原始分。固定計分表示草案給分，完成仍取決於材料、地形和 API。五個根節點為 0 分，條件項待最終表確認。3,385 是所有條件都成立時的表面上限。 [計分規則](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L30-L69) · [草案計分表](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L121-L268)
+120 項中固定計分的難度 1–2 有 26 項、合計 280 原始分。五個根節點為 0 分，3,385 是所有條件都成立時的草案上限。最終表確認後，在 `run` 後以 `--conditional 進度ID` 逐項啟用條件分。程式接受 `score_v2.json` 內 `条件` 欄位有值的成就 ID。 [計分規則](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L30-L69) · [草案計分表](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L121-L268)
 
 ## 鐵器主線與短支線
 
@@ -32,7 +32,7 @@
 | 桶裝活魚 | 2／15 | 低至中。空桶加附近可裝桶活魚，留在容易上岸的水域。 [官方列](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L263) |
 | 岩漿桶 | 2／15 | 中。從安全站位對岩漿源使用空桶。 [官方列](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L137) |
 
-鐵器階段按鐵鎬（3 錠）、盾牌（1 錠）、鐵靴（4 錠）、兩個桶（6 錠）的順序合成。做完兩個桶後背包要有至少 2 個鐵錠，才進入鑽石階段。從零準備至少需 16 個鐵錠，木石到鐵器階段預計觸發五項共 25 分。表內睡床、播種、繁殖、釣魚、擊殺和桶裝魚，主線途中條件合適即可順手做，完成後接回主線。岩漿桶與造黑曜石也可沿途完成，兩項可交換順序，裝備達標後優先補做尚未完成的項目。 [方塊及生物互動](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L426-L459) · [原版釣魚觸發](https://github.com/misode/mcmeta/blob/1.21.11-data/data/minecraft/advancement/husbandry/fishy_business.json) · [原版鐵甲觸發](https://github.com/misode/mcmeta/blob/1.21.11-data/data/minecraft/advancement/story/obtain_armor.json)
+鐵器階段按鐵鎬（3 錠）、盾牌（1 錠）、鐵靴（4 錠）、兩個桶（6 錠）的順序合成。做完兩個桶後背包要有至少 2 個鐵錠，才進入鑽石階段。從零準備至少需 16 個鐵錠，木石到鐵器階段預計觸發五項共 25 分。睡床、播種、繁殖、釣魚、擊殺和桶裝魚可在適用階段順手完成。主線的黑曜石採集接在第 6 步的青金石前置之後。 [方塊及生物互動](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L426-L459) · [原版釣魚觸發](https://github.com/misode/mcmeta/blob/1.21.11-data/data/minecraft/advancement/husbandry/fishy_business.json) · [原版鐵甲觸發](https://github.com/misode/mcmeta/blob/1.21.11-data/data/minecraft/advancement/story/obtain_armor.json)
 
 ## 鑽石主線與主世界成就
 
@@ -50,33 +50,42 @@
 
 鑽石主線先做鑽石鎬（3 顆），再做鑽石劍（2 顆）及全套鑽石甲（24 顆）。穿齊後只檢查背包是否有至少 2 顆鑽石，先前取得的也算。從零合成並保留這個數量，合計至少需 31 顆鑽石。首次回程後若做附魔台，可用這兩顆鑽石與建門後保留的 4 塊黑曜石，另備 1 本書。 [原版鑽石甲觸發](https://github.com/misode/mcmeta/blob/1.21.11-data/data/minecraft/advancement/story/shiny_gear.json) · [原版黑曜石觸發](https://github.com/misode/mcmeta/blob/1.21.11-data/data/minecraft/advancement/story/form_obsidian.json) · [附魔台操作](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L665-L695)
 
-## 第 6 步　岩漿桶與黑曜石
+## 第 6 步　青金石、岩漿桶與黑曜石
+
+- **青金石前置。** 先用 `/dig` 挖掉一塊 `lapis_ore` 或 `deepslate_lapis_ore`，再確認背包有 `lapis_lazuli`。Bot 分開保存第 6 步的開採證據和檢查背包庫存，青金石用於後續附魔。
 
 - **岩漿桶。** 對岩漿源用 `/interact` 和空桶，確認背包收到 `lava_bucket`，再對可放置的原位倒回，確認取回空桶。成就 ID 是 `minecraft:story/lava_bucket`。 [取放液體 API](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L449-L455) · [原版觸發](https://github.com/misode/mcmeta/blob/1.21.11-data/data/minecraft/advancement/story/lava_bucket.json)
 
 - **黑曜石。** 取水並讓水流接觸岩漿源。確認方塊已變成黑曜石，用鑽石鎬挖取並拾取 14 塊，10 塊建下界門，4 塊合成附魔台。成就 `minecraft:story/form_obsidian` 在首次取得黑曜石時觸發。 [Minecraft 黑曜石說明](https://www.minecraft.net/en-us/article/block-week-obsidian) · [挖掘 API](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L394-L409) · [原版觸發](https://github.com/misode/mcmeta/blob/1.21.11-data/data/minecraft/advancement/story/form_obsidian.json)
 
-- **順序可互換。** 兩項都可使用地表或地下的岩漿源，優先選可安全到達的位置。有空桶時遇到岩漿源，便可順手完成岩漿桶。有鑽石鎬及可用的水源和岩漿源，也可在主線途中造並挖黑曜石。兩項按現場資源決定順序。先造黑曜石且岩漿桶尚未完成時，保留至少一格可安全舀取的岩漿源。
+- **順序可互換。** 主線從地下選可安全操作的岩漿源。先造黑曜石且岩漿桶尚未完成時，保留至少一格可安全舀取的岩漿源。詳細站位和取水流程見 [成就任務線](achievement-route.md)。
 
 ## 第 7 步　首次往返下界
 
 進入下界值 30 分。用普通黑曜石搭門、以打火石點門並實際穿過。進門前記下主世界門，切到下界後記下下界門，再用下界門座標確認首次回程。兩側紀錄各包含維度、X、Y、Z。 [主世界計分](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L125-L143) · [打火石 API](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L512-L518)
 
-### 第 8 步　首次回程後的成就排序
+<a name="stage-8"></a>
 
-**首次附魔（30 分）**列為第 8 階段盡量完成的成就。已有附魔台、青金石和足夠經驗時，就實際附魔一次。自行做台另需 2 顆鑽石、4 塊普通黑曜石和 1 本書。材料未齊時先做其他可行的主世界成就，之後有材料再補做。 [主世界計分](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L125-L143) · [附魔台操作](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L665-L695)
+## 第 8 步　首次回程後的成就排序
 
-預設先做主世界可完成的成就。磁石指南針（15）、播種（5）、睡床（5）、繁殖（5）、釣魚（15）、桶裝魚（15）、馴服（15）和擊殺敵怪（5）全未完成時合計最多 80 分。對照 `/advancements` 扣除沿途已完成的項目，再按材料、位置與時機挑選。 [主世界候選成就](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L218-L268)
+| 項目 | 進度 ID | 原始分 | 操作及核對 |
+| --- | --- | ---: | --- |
+| 首次附魔 | `minecraft:story/enchant_item` | 30 | `/window/act` 一次提交放入物品與青金石、選擇方案、取回物品。Bot 優先附魔未附魔的鑽石鎬，並按附魔台回報補足經驗。 |
+| 播種 | `minecraft:husbandry/plant_seed` | 5 | 用 `/interact` 持鋤頭翻土，再持小麥種子對空耕地播種。已有可用耕地時直接播種。 |
+| 釣魚 | `minecraft:husbandry/fishy_business` | 15 | 在安全岸邊以 `/use_item` 使用魚竿，核對釣獲鱈魚、鮭魚、河豚或熱帶魚。 |
+| 睡床 | `minecraft:adventure/sleep_in_bed` | 5 | 白天可準備床，夜間以 `/interact` 入睡。收到 `slept` 後，確認睡眠狀態再安排起床。 |
+| 繁殖 | `minecraft:husbandry/breed_an_animal` | 5 | 對一對同種動物分別用 `/interact` 餵食。牛與羊用小麥，豬用胡蘿蔔，雞用小麥種子。 |
+| 桶裝魚（順路） | `minecraft:husbandry/tactical_fishing` | 15 | 從安全站位手持水桶對可裝的活魚使用 `/interact`。此項獨立計分。 |
 
-主世界任務暫時做不了時，有已知缺件就先補，例如到已知礦點補青金石。缺位置線索時，在主世界走一段未探索的安全路線找資源。找到線索就接回第 8 步，偵察仍沒有收穫則轉去做第 9 步的下界任務。
+前五項合計 60 分，也是 `--unavailable-achievement '進度ID=已核實原因'` 接受的 ID。場次限制只作用於第 8 步的必做清單。沿途已完成的成就以 `/advancements` 結果核對，計分仍取決於場次時間窗。轉進條件與卡關紀錄見 [第 8 步流程](achievement-route.md#stage-8)。附魔與互動介面見 [附魔台操作](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L665-L695) · [方塊及生物互動](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L426-L459)。
 
 ## 第 9 步　回收傳送門並找下界要塞
 
-已定位且可安全抵達的遠古殘骸（60），或最終表確認計分的要塞，可優先安排。主世界偵察仍沒收穫時，就轉做下界尚未完成的任務，按可用裝備、可達性和計分條件挑目標。要塞、烈焰棒和釀一瓶藥水合計 75 分，按未完成項目計。用已保存的主世界門前往下界。第 9 步回程使用在下界重建的門。 [下界候選成就](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L145-L170)
+第 8 步結束且時限與維度邊界允許時，使用已保存的主世界門前往下界。下界任務按裝備、可達性和計分條件安排。要塞、烈焰棒和釀一瓶藥水合計最多 75 分，按已啟用且實際完成的項目計。第 9 步回程使用在下界重建的門。 [下界候選成就](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L145-L170)
 
-進入下界後，使用鑽石鎬和 `/dig` 採集原下界門框，按背包確認足夠重建的普通黑曜石，並保存門已拆除的狀態。找下界要塞取得烈焰棒，沿途可收末影珍珠並做已可行的下界成就。 [挖掘 API](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L394-L409) · [下界門說明](https://www.minecraft.net/en-us/article/visit-nether-)
+裝備和時限允許時，使用鑽石鎬和 `/dig` 採集原下界門框，按背包確認足夠重建的普通黑曜石，並保存門已拆除的狀態。找下界要塞取得烈焰棒，沿途可收末影珍珠並做已可行的下界成就。 [挖掘 API](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L394-L409) · [下界門說明](https://www.minecraft.net/en-us/article/visit-nether-)
 
-回程在安全位置用 `/place` 搭門框，再用 `/interact` 帶 `flint_and_steel` 點火。記下重建的下界門座標。回到主世界後，從 `GET /status` 的 `dimension` 核對維度，確認出口在本島，再保存實際的主世界門座標，備齊 14 顆末影之眼後，接第 10 步掃末地門框。 [放置 API](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L410-L424) · [切維度回報](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L364-L378)
+若原門已拆除，回程在安全位置用 `/place` 搭門框，再用 `/interact` 帶 `flint_and_steel` 點火，並記下重建的下界門座標。回到主世界後，從 `GET /status` 的 `dimension` 核對維度，確認出口在本島，再保存實際的主世界門座標。啟用主世界要塞或進入末地條件分時，備齊 14 顆末影之眼後接第 10 步。 [放置 API](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L410-L424) · [切維度回報](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L364-L378)
 
 ## 第 10 步　備齊末影之眼並找到主世界要塞
 
@@ -84,9 +93,9 @@
 
 最終表確認計分且背包達標後，先在主世界地表呼叫 `POST /find_blocks`，參數用 `{"types":["end_portal_frame"],"radius":128,"limit":12}`。掃描以 Bot 為中心，使用已載入區塊及三維距離。門框毗鄰空氣或透明方塊時可被掃到。找到後記下回傳的 `pos`。 [方塊搜尋 API](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L243-L277)
 
-掃不到時，先記 Bot 的 X、Z，在站定時用 `/use_item` 投擲一次 `ender_eye`。確認回傳實體是末影之眼，才用 `bearing_deg` 選路。約每前進 32–64 格、附近區塊載入後重新掃描。 [末影之眼 API](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L483-L518) · [方向回傳實作](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/src/session.js#L3482-L3499)
+掃不到時，先記投擲位置，站在乾地用 `/use_item` 投擲 `ender_eye`。確認回傳實體是末影之眼，才用 `bearing_deg` 選路。與上次掃描的水平距離達 32 格後重新掃描。 [末影之眼 API](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L483-L518) · [方向回傳實作](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/src/session.js#L3482-L3499)
 
-沿途多次沒掃到，或地形迫使 Bot 大幅繞路時，再選有橫向偏移的第二個投擲點。用兩個方位估算 X、Z 搜尋範圍，移到附近再次掃門框。保存門框的實測座標及安全入口。 [原版定位目標](https://github.com/misode/mcmeta/blob/1.21.11-data/data/minecraft/tags/worldgen/structure/eye_of_ender_located.json)
+第二次投擲時，與首投點的水平距離須至少 48 格，已有首投方位時還須偏離方位線至少 20 格。用兩個有效方位估算 X、Z 搜尋範圍，再掃門框並保存實測座標及安全入口。 [原版定位目標](https://github.com/misode/mcmeta/blob/1.21.11-data/data/minecraft/tags/worldgen/structure/eye_of_ender_located.json)
 
 實際進入要塞後用 `/advancements` 核對 `minecraft:story/follow_ender_eye`。到達後接續第 11 步。 [官方計分](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L125-L143) · [原版觸發條件](https://github.com/misode/mcmeta/blob/1.21.11-data/data/minecraft/advancement/story/follow_ender_eye.json)
 
@@ -135,4 +144,4 @@
 
 ## 成功判斷
 
-動作回傳成功只確認該動作。Bot 收到 `/advancements` 的指定 ID 為 `completed` 才登記原始分，同一成就只記一次。若回報暫缺，先更新觀察及查進度，並保留待確認狀態。裁判以伺服器紀錄為準。 [進度 API](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L348-L354) · [計分規則](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L38-L69)
+動作回傳成功只確認該動作。Bot 以 `/advancements` 回報的 `id` 和 `status: completed` 確認已完成的成就。登記原始分還要求該項已啟用計分，且 `completed_at` 落在場次起止時間內。同一成就在一個場次只記一次。若回報暫缺，先更新觀察並保留待確認狀態。裁判以伺服器紀錄為準。 [進度 API](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L348-L354) · [計分規則](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L38-L69)

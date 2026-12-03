@@ -1,12 +1,12 @@
 # Minecraft 竞赛 Harness
 
-面向 Minecraft Java 1.21.11 长时间计分对局的 Bot 控制程序。观察通道持续更新世界状态，动作通道串行操作，紧急控制可中断危险动作。规则负责规划、选路和验证。混合模式可请 Qwen 在可行候选中选一步，目标 1 秒，最多等 3 秒。
+面向 Minecraft Java 1.21.11 的 Bot 控制程序。默认 `run` 按 13 步成就路线准备装备、往返下界、完成主世界成就，并在场次条件允许时继续探索要塞与末地。观察通道持续更新世界状态，动作通道串行操作，紧急控制可中断危险动作。规则负责选路和核对结果，混合模式可请 Qwen 协助选择候选，决策目标 1 秒，最多等 3 秒。
 
 ## 仓库结构
 
-- [mc_harness/](mc_harness/) 存放 Bot 实现，[tests/](tests/) 存放自动回归。
-- [开发与测试指南](docs/development.md)包含配置、回归命令和 LAN 场景。[架构设计](docs/architecture.md)记录规划、观测和执行规则。[修改报告](CHANGE_REPORT.md)记录版本与验收结果。[初版设计](docs/archive/initial-design.md)保留历史方案。
-- [Minecraft Bot 成就任務線](docs/achievement-route.md)记录已定稿的 13 步比赛计划，[成就分數、觸發條件與 API](docs/achievement-scoring-api.md)提供计分和接口说明。
+- 运行参数、复测命令和故障排查见 [开发与测试指南](docs/development.md)。战斗场景及判定证据见 [LAN 怪物场景](docs/lan-combat-fixture.md)。
+- 13 步流程见 [成就任务线](docs/achievement-route.md)。成就 ID、原始分和接口见 [计分与 API 参考](docs/achievement-scoring-api.md)。
+- 实现位于 [mc_harness/](mc_harness/)，回归位于 [tests/](tests/)。模块关系见 [架构设计](docs/architecture.md)，各版本的验收结果见 [变更报告](CHANGE_REPORT.md)，早期方案见 [初版设计](docs/archive/initial-design.md)。
 - `.harness/` 存放本地运行状态。历史实测资料归档在 `.harness/archive/`，`.env` 用于本地配置。Git 会忽略本地状态目录和配置文件。
 
 ## 安装与快速验证
@@ -22,7 +22,7 @@ uv run --no-sync python -m unittest discover -s tests -v
 
 ## 连接局域网世界
 
-局域网桥接需要 Node.js 20 或更新版本。项目默认从 `.harness/mc-agent-api` 启动 API v1.3.27，也可用 `--mc-api-dir` 指定已有安装。首次安装时运行下面的前三条命令。API 通过独立的临时配置启动，HTTP 监听本机。Minecraft 游戏端口填「对局域网开放」后聊天栏显示的值。[赛方 API 仓库](https://github.com/Zyzzyva0381/mc-agent-api) · [Minecraft 局域网联机指南](https://www.minecraft.net/en-us/article/how-play-minecraft-server)
+局域网桥接需要 Node.js 20 或更新版本。项目默认从 `.harness/mc-agent-api` 启动 API，以下前三条命令安装已用于联调的 v1.3.27。已有安装时，可跳过这三条命令并把 `--mc-api-dir` 和安装目录加到 `$lanArgs`。桥接自动启动独立的本机 HTTP 服务。把 `$lanPort` 改为 Minecraft「对局域网开放」后聊天栏显示的游戏端口。[赛方 API 仓库](https://github.com/Zyzzyva0381/mc-agent-api) · [Minecraft 局域网联机指南](https://www.minecraft.net/en-us/article/how-play-minecraft-server)
 
 ```powershell
 git clone https://github.com/Zyzzyva0381/mc-agent-api.git .harness\mc-agent-api
@@ -71,7 +71,7 @@ Bot 把第一次确认进入矿道前的站位记作矿口，并记住走过的�
 
 普通敌怪要先核对地形可达性，再按各类怪物的威胁距离计入，阈值本身也计入。骷髅的远程判定还会核对射线，实际来袭的弹射物走即时防御流程。能穿过掩体或隔着掩体攻击的敌怪按自身能力判断。
 
-主手有武器、血量至少 12、计入的敌怪不超过两只时接战，否则撤离。盾牌可用时举盾后反击，无盾时靠走位寻找机会。苦力怕计入威胁后优先撤离，来不及才举盾。遇到已进入反弹窗口的恶魂火球，可以就地回击。
+常规接战要求持近战武器、血量至少 12、计入的敌怪不超过两只。满足其他接战条件时，Bot 可以先换上背包里的剑或斧。盾牌可用时举盾后反击，无盾时靠走位寻找机会。苦力怕计入威胁后优先撤离，来不及才举盾。遇到已进入反弹窗口的恶魂火球，可以就地回击。
 
 僵尸猪灵、猪灵和末影人默认中立。疣猪兽、岩浆怪、史莱姆和监守者进入各自的威胁距离时直接躲避。女巫、幻翼和溺尸使用与僵尸相同的近战规则。
 
@@ -94,14 +94,20 @@ uv run --no-sync python -m mc_harness --env-file .\.env check-connection
 uv run --no-sync python -m mc_harness --env-file .\.env run --from-empty
 ```
 
-直接使用 `run` 会启动 13 步成就路线。Bot 依序准备装备、首次往返下界、处理主世界成就，再在条件计分与现场资源允许时推进下界要塞、主世界要塞和末地。收尾按剩余时间选任务。保持相同 `--run-id` 和场次参数可续跑，阶段、有效传送门与投眼记录随场次保存。只使用服务器回报的已完成成就核分。
+上面的 `run --from-empty` 是粗铁验收。运行完整成就路线时，使用下面的正式场次命令。四件钻石甲穿齐并留两颗钻石后，Bot 会亲自开采青金石，再处理岩浆桶与黑曜石。首次下界回程后，第 8 步优先做附魔、播种、钓鱼、睡床和繁殖，桶装鱼可顺路完成。混合模式在必做缺项卡住时每轮至多询问模型一次搜索方向。有效进展会清零，连续三轮无进展会记录缺项并转入第 9 步。具体转进条件见 [第 8 步](docs/achievement-route.md#stage-8)。
 
-正式计分使用裁判公布的起始时间和活动边界。`$matchStart` 采用带时区的 ISO 8601 时间。边界格式为 `维度,中心X,中心Z,半径`。下界路线使用公布的 `nether` 边界，共用末地可另外配置边界。最终计分表确定后，用 `--conditional 进度ID` 逐项启用条件分。主世界要塞或进入末地计分时才会启动要塞定位，实际进入末地需启用 `minecraft:story/enter_the_end`。[计分草案 v2](https://github.com/Zyzzyva0381/mc-agent-api/blob/1ba4c9efd9401c79a76d9a8e15920d2fb4b31780/docs/RULES.md)
+正式计分使用裁判公布的起始时间和活动边界。将示例变量换成该场的实际值。`$matchStart` 采用带时区的 ISO 8601 时间。边界格式为 `维度,中心X,中心Z,半径`，主世界边界必填，前往下界时提供公布的 `nether` 边界，共用末地可另外配置边界。最终计分表确定后，用 `--conditional 进度ID` 逐项启用条件分。主世界要塞或进入末地计分时才会启动要塞定位，实际进入末地需启用 `minecraft:story/enter_the_end`。[计分草案 v2](https://github.com/Zyzzyva0381/mc-agent-api/blob/1ba4c9efd9401c79a76d9a8e15920d2fb4b31780/docs/RULES.md)
 
 ```powershell
+$matchStart = '2026-12-03T09:00:00+08:00'
+$overworldBoundary = 'overworld,0,0,256'
+$netherBoundary = 'nether,0,0,128'
 uv run --no-sync python -m mc_harness --env-file .\.env --run-id round-1 run --start-at $matchStart --boundary $overworldBoundary --boundary $netherBoundary
 uv run --no-sync python -m mc_harness --run-id round-1 report
+uv run --no-sync python -m mc_harness --run-id round-1 export .\round-1.jsonl
 ```
+
+开局前已核实第 8 步的场次限制时，可在 `run` 后追加 `--unavailable-achievement 'minecraft:adventure/sleep_in_bed=裁判确认本场禁用床'`。该参数可重复使用，记录原因并在第 8 步跳过对应任务。已完成成就和得分按服务器回报核对。可用 ID 见 [第 8 步成就表](docs/achievement-scoring-api.md#stage-8)。
 
 ## 日志与续跑
 
@@ -109,7 +115,7 @@ uv run --no-sync python -m mc_harness --run-id round-1 report
 
 混合模式也会检测移动、装备切换和工作站摆放回收的短循环。相同序列重复三轮，位置、背包和成就仍没有推进时，会记录 `[循环检测]`，暂时排除重复动作，从已校验的备选中脱困。模型超时走规则备选，暂时没有安全备选就继续观察。
 
-默认状态目录为 `.harness/`。SQLite 中的 `runtime.sqlite3` 保存场次和动作，`lan-microsoft/` 保存认证缓存，`test-logs/` 保存新验收日志。续跑、`report` 和 `export` 使用相同的 `--run-id` 与 `--state-dir`。要使用仓库外的状态目录，把 `--state-dir` 放在子命令前。
+默认状态目录为 `.harness/`。`runtime.sqlite3` 保存场次、动作、成就和路线检查点，`lan-microsoft/` 保存认证缓存，`test-logs/` 保存空背包验收日志。续跑、`report` 和 `export` 使用相同的 `--run-id` 与 `--state-dir`，续跑也需保留原连接、目标、边界、计分条件及已声明的场次限制。全局参数放在子命令前。`report` 查看汇总，`export` 将逐条证据写入新 JSONL 文件。
 
 LAN 或私人练习可以在原启动命令的 `run` 后用 `--duration 0` 取消场次时限。续跑时使用原来的 `--run-id` 和 `--state-dir`，会保存新的不限时设置并沿用原进度。
 

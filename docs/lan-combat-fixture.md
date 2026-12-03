@@ -1,20 +1,32 @@
 # 6859 怪物场景复测
 
-场地位于主世界 `(1632, 230, 1600)`。脚本逐场清理怪物、掉落和临时方块，保留地板和外墙供复测。专用测试 Bot 默认使用钻石剑、副手盾和全套钻石护甲。血量、空手和无盾场景会调整相应条件。可以在房间内用旁观模式观看。
+默认测试房间位于主世界 `(1632, 230, 1600)`。脚本会搭建房间，并逐场清除房内的非玩家实体、掉落和临时方块。请在获授权的专用测试世界运行，并保持房间内只有测试角色和旁观者。测试 Bot 默认使用钻石剑、副手盾和全套钻石护甲，单场按预期调整血量与装备。实际接战与撤退规则见 [开发与测试指南](development.md#夜间战斗)。
 
-从仓库根目录运行。需要已安装依赖的本地 `mc-agent-api`、仓库的 Python `.venv`，以及可用离线账号加入的 Java 1.21.11 测试世界。
+## 准备与运行
+
+从仓库根目录运行。需要 Node.js、仓库的 Windows `.venv`、已安装依赖的本地 `mc-agent-api`，以及本机可用离线账号加入的 Java 1.21.11 世界。管理员角色须有权限运行传送、场地布置和游戏规则指令，且与测试 Bot 使用不同名字。环境安装见 [README](../README.md#连接局域网世界)。
 
 ```powershell
 node tests/lan/combat_fixture.cjs --list
+node tests/lan/combat_fixture.cjs --setup
 node tests/lan/combat_fixture.cjs
 node tests/lan/combat_fixture.cjs skeleton-shield creeper-shield
-node tests/lan/combat_fixture.cjs --night-land
+node tests/lan/combat_fixture.cjs --night-land skeleton-shield creeper-escape
 node tests/lan/combat_fixture.cjs --reset
 ```
 
-`--setup` 只搭建或复位场地。默认连接本机 6859，管理员用 `Route1201A6859`，测试角色用 `MobFixture6859`。使用其他测试世界时，可分别通过 `MC_FIXTURE_PORT`、`MC_FIXTURE_OP`、`MC_FIXTURE_BOT` 和 `MC_API_DIR` 指定端口、已有权限的管理员、专用测试角色和 API 目录。
+| 入口 | 用途 |
+| --- | --- |
+| `--list` | 列出场景键和预期结果，可离线运行。 |
+| `--setup` / `--reset` | 只建置或复位房间。`--reset` 要求现有场地标记。 |
+| 无选项或指定场景名 | 无场景名时运行全部场景。可依次列出要重跑的场景名。 |
+| `--night-land` | 在配置的天然陆地点位运行。可追加要重跑的场景名。 |
 
-`--night-land` 在 6859 的现成平地、天然死角、隔绝点和树旁复测。只布置测试怪物和装备，场景布置使用现有地形。可以在选项后指定场景名。每场核对午夜和天然地面开局。苦力怕场景会暂时关闭怪物对方块的破坏，保留对实体的爆炸效果。收尾移除本批测试怪物并恢复原来的时钟与游戏规则，恢复结果写在 `environment.json`。
+默认连接 `127.0.0.1:6859`，管理员用 `Route1201A6859`，测试角色用 `MobFixture6859`。可用 `MC_FIXTURE_PORT`、`MC_FIXTURE_OP`、`MC_FIXTURE_BOT` 和 `MC_API_DIR` 覆盖端口、管理员、测试角色和 API 目录。
+
+`--night-land` 的点位按 6859 测试世界的实际地形配置。切换端口时先确认这些坐标的地面和净空条件。每场核对午夜和天然落脚点。苦力怕场景会暂时关闭怪物对方块的破坏，保留对实体的爆炸效果。收尾移除带测试标记的怪物并恢复时钟与游戏规则，恢复证据写在 `environment.json`。
+
+## 场景和通过条件
 
 | 场景 | 核对证据 |
 | --- | --- |
@@ -36,4 +48,6 @@ node tests/lan/combat_fixture.cjs --reset
 | `zombie-target` | 指定接战无掉落的僵尸，核对服务端死亡和 Bot 在重新查询后的击杀结果。 |
 | `ghast-reflect` / `ghast-retreat` | 核对火球回执匹配实际实体，并验证 11 血撤退时只尝试回击一次已进入挥击距离的火球。 |
 
-每批日志保存在 `.harness/lan-combat-fixture/` 对应的时间目录下。`summary.json` 记录各场判定和进程结果，单场目录的 `events.jsonl` 保留动作和事件证据，`console.log` 用于查看连接与运行输出。任何一场证据未达预期时，命令返回非零状态。
+## 日志与排查
+
+每批日志保存在 `.harness/lan-combat-fixture/` 下的时间目录。先查看 `summary.json` 里的 `pass` 和场景目录，再用该场的 `events.jsonl` 核对动作、伤害与追击证据，或用 `console.log` 检查连接及运行输出。任一场景失败时，命令返回非零状态。启动前若提示测试 Bot 已在线，先结束原测试再重跑。提示天然落脚点变化时，检查对应地形或改用默认测试房间。过往真机结果见 [变更报告](../CHANGE_REPORT.md#2026-年-12-月-1-日怪物战斗-lan-验收)。
