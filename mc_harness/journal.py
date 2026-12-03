@@ -98,13 +98,18 @@ class Journal:
         await self._run(work)
 
     async def open_run(self, start, duration, profile):
+        finish = float("inf") if duration == 0 else start + duration
+
         def work(db):
             data = encode(profile)
             db.execute("INSERT OR IGNORE INTO runs VALUES (?,?,?,?)",
-                       (self.run_id, start, start + duration, data))
+                       (self.run_id, start, finish, data))
             row = db.execute("SELECT * FROM runs WHERE name=?", (self.run_id,)).fetchone()
             if row["profile"] != data:
                 raise ValueError("场次设置与检查点不一致，请使用原设置或新场次编号")
+            if duration == 0:
+                db.execute("UPDATE runs SET finish=? WHERE name=? AND finish<>?", (finish, self.run_id, finish))
+                return row["start"], finish
             return row["start"], row["finish"]
         return await self._run(work)
 
@@ -189,15 +194,6 @@ class Journal:
                 SELECT action FROM latest_stops WHERE occurrence=1 ORDER BY id DESC LIMIT 24
             """, (self.run_id,))
             return [json.loads(row["action"]) for row in rows][::-1]
-        return await self._run(work)
-
-    async def workbench_trail_records(self):
-        def work(db):
-            rows = db.execute("""
-                SELECT action, json_extract(result, '$.workbench_trail') AS trail
-                FROM actions WHERE run=? AND json_type(result, '$.workbench_trail')='object' ORDER BY id
-            """, (self.run_id,))
-            return [(json.loads(row["action"])["before"], json.loads(row["trail"])) for row in rows]
         return await self._run(work)
 
     async def confirmed_mining_actions(self, legacy_passage_summary):

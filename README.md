@@ -22,14 +22,14 @@ uv run --no-sync python -m unittest discover -s tests -v
 
 ## 连接局域网世界
 
-局域网桥接需要 Node.js 20 或更新版本，以及已经安装依赖的 `mc-agent-api`。本分支的联调基准为 API v1.3.21。已有对应版本时，可直接让 `--mc-api-dir` 指向该目录。以下示例把 API 仓库克隆到相邻目录。上游通过独立的临时配置启动，HTTP 监听本机，Minecraft 游戏端口填「对局域网开放」后聊天栏显示的值。[赛方 API 仓库](https://github.com/Zyzzyva0381/mc-agent-api) · [Minecraft 局域网联机指南](https://www.minecraft.net/en-us/article/how-play-minecraft-server)
+局域网桥接需要 Node.js 20 或更新版本。项目默认从 `.harness/mc-agent-api` 启动 API v1.3.27，也可用 `--mc-api-dir` 指定已有安装。首次安装时运行下面的前三条命令。API 通过独立的临时配置启动，HTTP 监听本机。Minecraft 游戏端口填「对局域网开放」后聊天栏显示的值。[赛方 API 仓库](https://github.com/Zyzzyva0381/mc-agent-api) · [Minecraft 局域网联机指南](https://www.minecraft.net/en-us/article/how-play-minecraft-server)
 
 ```powershell
-git clone https://github.com/Zyzzyva0381/mc-agent-api.git ..\mc-agent-api
-npm.cmd --prefix ..\mc-agent-api install
-$apiDir = (Resolve-Path ..\mc-agent-api).Path
+git clone https://github.com/Zyzzyva0381/mc-agent-api.git .harness\mc-agent-api
+git -C .harness\mc-agent-api checkout --detach 703cf9763abd051d60db602c1c7f22cf9f52718a
+npm.cmd --prefix .harness\mc-agent-api install
 $lanPort = 51234
-$lanArgs = @('--mc-api-dir', $apiDir, '--lan-port', $lanPort)
+$lanArgs = @('--lan-port', $lanPort)
 uv run --no-sync python -m mc_harness @lanArgs check-connection
 ```
 
@@ -63,7 +63,7 @@ uv run --no-sync python -m mc_harness @lanArgs --run-id lan-ore-01 run --goal-it
 
 续采叠矿时，Bot 可以规划走到侧面、回填底板再挖上层。符合干燥和支撑条件的正上方矿物可以直接挖。方块挖除与掉落入包分别确认。精确回归命令、场景布局和通过条件见 [采矿回归与 LAN 复测](docs/development.md#采矿回归与-lan-复测)。
 
-Bot 记住从地表下矿的入口和走过的台阶。采矿选路会保留回程底板。有安全支路就绕行，找不到支路时可以沿已核对的矿道短退，再从安全站位找路。目标完成后，若 Bot 仍在矿内且已记录入口，会先返回入口。场次到时仍在返程时，报告会写明尚未到达。[矿道返程与测试](docs/development.md#矿道返程与工作台回收)
+Bot 把第一次确认进入矿道前的站位记作矿口，并记住走过的台阶。采矿选路会保留回程底板。有安全支路就绕行，找不到支路时可以沿已核对的矿道短退，再从安全站位找路。目标完成后，若 Bot 仍在矿内且已记录入口，会先返回入口。场次到时仍在返程时，报告会写明尚未到达。[矿道返程与测试](docs/development.md#矿道返程与工作台回收)
 
 ### 战斗验收
 
@@ -109,4 +109,6 @@ uv run --no-sync python -m mc_harness --run-id round-1 report
 
 默认状态目录为 `.harness/`。SQLite 中的 `runtime.sqlite3` 保存场次和动作，`lan-microsoft/` 保存认证缓存，`test-logs/` 保存新验收日志。续跑、`report` 和 `export` 使用相同的 `--run-id` 与 `--state-dir`。要使用仓库外的状态目录，把 `--state-dir` 放在子命令前。
 
-同一场次可恢复已确认的矿道路段、矿洞入口和工作台返程记录。旧场次照常从原进度续跑。有可用的旧落脚记录时可短退，重新确认入口后才可按记录返程。[探路与续跑](docs/development.md#探路与续跑)
+LAN 或私人练习可以在原启动命令的 `run` 后用 `--duration 0` 取消场次时限。续跑时使用原来的 `--run-id` 和 `--state-dir`，会保存新的不限时设置并沿用原进度。
+
+同一场次可恢复已确认的矿道路段、矿洞入口和自用工作站位置。旧场次照常从原进度续跑。有可用的旧落脚记录时可短退，重新确认入口后才可按记录返程。[探路与续跑](docs/development.md#探路与续跑)

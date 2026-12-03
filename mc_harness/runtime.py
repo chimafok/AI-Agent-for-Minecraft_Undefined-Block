@@ -1,5 +1,6 @@
 import asyncio
 import json
+import math
 import time
 from dataclasses import replace
 from datetime import datetime
@@ -12,8 +13,12 @@ from .execution import Executor, same_world
 from .inventory import count_items, stock
 from .console import format_decision
 from .planning import HybridPlanner
-from .safety import HOSTILE_REASONS, INCOMING_ARROW, PURSUIT_DANGER, RANGED_DANGER, danger
-from .mine_exit import MINE_EXIT_FLOOR_REPAIR, MINE_SUPPLY_RETURN
+from .probe import MINING_SHELTER_STAND_STEPS, MINING_SHELTER_TIMEOUT
+from .safety import (
+    HOSTILE_REASONS, IMMEDIATE_THREAT_RADIUS, INCOMING_ARROW, PURSUIT_DANGER, RANGED_DANGER,
+    danger, immediate_danger, nearby_archers, needs_air, threat_reach,
+)
+from .mine_exit import MINE_EXIT_FLOOR_REPAIR, MINE_SUPPLY_RETURN, at_mine_entrance
 from .strategy import DIAMOND_GOALS, LABELS, RECIPES, ROUTES, STAIR_BLOCKS, Strategy, action_key, retreat_edge
 from .world import cell
 
@@ -40,6 +45,7 @@ class Runtime:
                  buried_routes=True, continuous_approach=True, competition_route=False):
         self.api = api
         self.observer = observer
+        observer.hostile_radius = max(observer.hostile_radius, IMMEDIATE_THREAT_RADIUS + MINING_SHELTER_STAND_STEPS)
         self.probe = probe
         self.journal = journal
         self.advisor = advisor
@@ -79,10 +85,7 @@ class Runtime:
         if self.logger is not None:
             self.logger(format_decision(data))
 
-    @staticmethod
-    def at_mine_entrance(snap, entrance):
-        return (cell(snap.pos) == tuple(entrance) and snap.status.get("on_ground")
-                and not snap.status.get("in_water") and not snap.status.get("submerged"))
+    at_mine_entrance = staticmethod(at_mine_entrance)
 
     async def begin_mine_return(self, snap, outcome):
         entrance = self.strategy.mine_exit.entrance
@@ -199,10 +202,12 @@ class Runtime:
                     pass
             await asyncio.sleep(0.08)
 
-    async def plan_while_safe(self, snap, serial, work):
+    async def plan_while_safe(self, snap, serial, work, *, unsafe_check=None):
+        if unsafe_check is None:
+            def unsafe_check(latest):
+                return danger(latest, self.probe) or self.combat.incoming_shulker_bullet(latest)
         planning = asyncio.create_task(work)
-        unsafe = asyncio.create_task(self.observer.wait_until_unsafe(
-            snap.scope, serial, lambda latest: danger(latest, self.probe) or self.combat.incoming_shulker_bullet(latest)))
+        unsafe = asyncio.create_task(self.observer.wait_until_unsafe(snap.scope, serial, unsafe_check))
         try:
             done, _ = await asyncio.wait((planning, unsafe), return_when=asyncio.FIRST_COMPLETED)
             if unsafe in done:
@@ -214,6 +219,32 @@ class Runtime:
                 if not task.done():
                     task.cancel()
             await asyncio.gather(planning, unsafe, return_exceptions=True)
+
+    async def assess_hostile_threats(self, snap):
+        combat, probe, observer = self.combat, self.probe, self.observer
+        threats = combat.threats(snap)
+        if combat.retreating:
+            return snap, threats
+        near_mobs = any(math.dist(snap.pos, coord) <= threat_reach(snap, name, coord)
+                        for _, coord, name in probe.shelter_mobs(snap))
+        if not near_mobs and not nearby_archers(snap):
+            return snap, threats
+
+        def urgent(latest):
+            return immediate_danger(latest, probe, combat)
+
+        if urgent(snap):
+            return snap, threats
+        try:
+            async with asyncio.timeout(MINING_SHELTER_TIMEOUT):
+                await self.plan_while_safe(snap, observer.danger, probe.refresh_hostile_cover(snap),
+                                           unsafe_check=urgent)
+        except TimeoutError:
+            pass
+        latest = observer.latest
+        if not observer.usable(latest) or latest.scope != snap.scope or latest.status.get("busy") is not None:
+            return None, ()
+        return latest, combat.threats(latest)
 
     async def perform_bow_defense(self, shot, snap, inventory, deadline):
         combat, executor = self.combat, self.executor
@@ -277,7 +308,7 @@ class Runtime:
         combat = self.combat
         observer.poll_combat(self.goal_mob is not None)
         if self.goal_mob == "ghast":
-            observer.hostile_radius = 24
+            observer.hostile_radius = max(observer.hostile_radius, 24)
         await executor.load()
         if self.route:
             await self.route.load()
@@ -352,7 +383,8 @@ class Runtime:
                     current = latest
                     nearest = current.status.get("nearest_hostile") or {}
                     distance = nearest.get("dist")
-                    if (not retreating and type(nearest.get("id")) is int and type(distance) in (int, float) and distance <= 14
+                    if (not retreating and type(nearest.get("id")) is int and type(distance) in (int, float)
+                            and distance <= IMMEDIATE_THREAT_RADIUS
                             and all(mob.get("id") != nearest["id"] for mob in current.hostiles)):
                         try:
                             async with asyncio.timeout(0.25):
@@ -366,7 +398,6 @@ class Runtime:
                         current = latest
                     combat.enter(current)
                     observer.retreat_radius = combat.retreat_search_radius
-                    combat.update_equipment(current, inventory)
                     bag = count_items(inventory)
                     if self.route and not retreating:
                         await self.route.refresh(current)
@@ -383,9 +414,12 @@ class Runtime:
                         await self.journal.event("空背包开局")
                         await executor.reconcile(current)
                     # 生存优先于进度查询和模型。
+                    current, threats = await self.assess_hostile_threats(current)
+                    if current is None:
+                        continue
                     serial = observer.danger
+                    combat.update_equipment(current, inventory)
                     planned_attack = None
-                    threats = combat.threats(current)
                     must_retreat = combat.must_retreat(current, threats)
                     flight = combat.ghast_flight(current)
                     was_active = combat.active(current)
@@ -434,13 +468,6 @@ class Runtime:
                             emergency = combat.engagement_danger(current, threats)
                         else:
                             emergency = danger(current, self.probe, threats=threats) or emergency
-                            if emergency in HOSTILE_REASONS and threats:
-                                # A permitted encounter with no approach can be a sealed passage.
-                                # The retreat-required branch never waits for this terrain proof.
-                                await self.probe.refresh_mining_shelter(current)
-                                isolated = self.probe.isolated_mobs(current)
-                                if any(ident in isolated for _, _, ident, _ in threats):
-                                    continue
                     if flight and (emergency is None or emergency in HOSTILE_REASONS or emergency == INCOMING_ARROW):
                         if combat.retreating or must_retreat:
                             emergency = emergency or "附近有敌对生物"
@@ -512,28 +539,45 @@ class Runtime:
                                 await asyncio.sleep(0.05)
                             continue
                         emergency = RANGED_DANGER
+                    if emergency in HOSTILE_REASONS and must_retreat:
+                        weapon = combat.prepare_weapon(current, threats, bag)
+                        if weapon:
+                            await self.report_decision("接战准备", weapon, "规则")
+                            result = await executor.perform(weapon, current, inventory, deadline)
+                            if result == "success":
+                                await observer.status_after(current.scope, observer.clock())
+                                continue
+                            if result not in {"failed", "blocked"}:
+                                await asyncio.sleep(0.04)
+                                continue
                     if emergency:
                         if planner:
                             planner.recent_steps.clear()
-                        observer.poll_combat(True)
-                        combat.start_retreat(threats)
-                        if emergency in HOSTILE_REASONS:
-                            self.probe.defer("avoid_return", cell(current.pos), 35)
-                        action = await combat.retreat_action(current, inventory, emergency)
+                        recovering_air = needs_air(current.status)
+                        if recovering_air:
+                            action = await self.strategy.recover_air(current, emergency=True)
+                        else:
+                            observer.poll_combat(True)
+                            combat.start_retreat(threats)
+                            if emergency in HOSTILE_REASONS:
+                                self.probe.defer("avoid_return", cell(current.pos), 35)
+                            action = await combat.retreat_action(current, inventory, emergency)
                         if action and not self.probe.deferred(action.name, action_key(action)):
                             if executor.can_keep_moving(action):
                                 await self.perform_retreat(action, current, inventory, deadline, reuse=True)
                                 continue
+                            water_status = ({"氧气": current.status.get("oxygen"), "潜水": current.status.get("submerged")}
+                                            if recovering_air else {})
                             await self.journal.event("生存接管", 原因=emergency, 坐标=current.pos,
-                                                     血量=current.status.get("health"),
+                                                     血量=current.status.get("health"), **water_status,
                                                      计入敌怪=[ident for _, _, ident, _ in threats],
                                                      敌情=[{"名称": entity.get("name"), "坐标": entity.get("pos")}
                                                            for entity in current.hostiles[:5]])
                             await self.report_decision(f"生存（{emergency}）", action, "规则")
                             await self.perform_retreat(action, current, inventory, deadline)
                         else:
-                            await self.report_wait("危险尚未解除，暂无可执行的撤离动作", current,
-                                                   危险=emergency, 血量=current.status.get("health"))
+                            message = "等待上浮换气" if recovering_air else "危险尚未解除，暂无可执行的撤离动作"
+                            await self.report_wait(message, current, 危险=emergency, 血量=current.status.get("health"))
                             await asyncio.sleep(0.1)
                         continue
                     if combat.retreating:
@@ -566,6 +610,14 @@ class Runtime:
                                 combat.guard_ready = True
                             if result == "skipped":
                                 await asyncio.sleep(0.04)
+                        elif (self.goal_mob and not combat.active(current) and not combat.kill
+                              and not executor.pending and not retreating
+                              and (cleanup := self.strategy.inventory_cleanup_candidate(current, inventory, bag))):
+                            await self.report_decision(cleanup.objective, cleanup.action, "规则")
+                            result = await executor.perform(cleanup.action, current, inventory, deadline,
+                                                            expected_danger=serial)
+                            if result != "success":
+                                await asyncio.sleep(0.15)
                         else:
                             await self.report_wait("等待可安全接战的目标或击杀证据", current, 目标=self.goal_mob)
                             try:
@@ -713,7 +765,7 @@ class Runtime:
                     mining = departure.name == "dig" and departure.block in STAIR_BLOCKS
                     crafting = departure.name == "craft"
                     if (not departure.emergency
-                            and departure.purpose not in {"recover_station", "workbench_return", "workstation_approach",
+                            and departure.purpose not in {"recover_station", "workstation_approach",
                                                           MINE_SUPPLY_RETURN}
                             and (mining or crafting or departure.verify in {"move", "sprint", "evade"})
                             and (reclaim := await self.strategy.reclaim_station(

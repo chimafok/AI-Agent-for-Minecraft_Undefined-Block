@@ -9,7 +9,7 @@ from itertools import chain, islice, product
 
 from .api import GameError
 from .minerals import MINE_ORES
-from .safety import nearby_archers
+from .safety import IMMEDIATE_THREAT_RADIUS, hostile_entities, nearby_archers
 from .world import ARROW_FLIGHT_MAX_AGE, cell, position, stand_position
 
 AIR = {"air", "cave_air", "void_air"}
@@ -25,6 +25,7 @@ FLOORS = {"stone", "cobblestone", "cobbled_deepslate", "deepslate", "grass_block
           "end_stone_bricks", "purpur_block", "purpur_pillar"}
 FLOORS.update(MINE_ORES)
 FALLING_BLOCKS = {"sand", "red_sand", "gravel"}
+ICE_FLOORS = {"ice", "packed_ice", "blue_ice"}
 PASSABLE = AIR | {"short_grass", "tall_grass", "short_dry_grass", "tall_dry_grass", "fern", "large_fern",
                   "leaf_litter", "wildflowers", "bush", "firefly_bush", "pink_petals", "torch", "wall_torch"}
 TORCHES = {"torch", "wall_torch"}
@@ -53,7 +54,9 @@ EVADE_MAX_STEPS = 3
 COVER_BLOCKS = {"bricks", "stone_bricks", "mossy_stone_bricks", "deepslate_bricks",
                 "deepslate_tiles", "smooth_stone", "packed_mud", "mud_bricks", "blackstone"}
 CARDINAL = ((1, 0), (-1, 0), (0, 1), (0, -1))
-MINING_THREAT_STEPS = 14
+# Grid edges can be longer than the direct distance. Converting positions to cells
+# can add one edge per axis.
+MINING_THREAT_STEPS = math.ceil(math.sqrt(3) * IMMEDIATE_THREAT_RADIUS) + 3
 MINING_SHELTER_READS = 256
 MINING_SHELTER_REFRESH = 0.75
 MINING_SHELTER_AGE = 1.5
@@ -90,6 +93,15 @@ def wet_block(block):
             or (block.get("properties") or {}).get("waterlogged") in (True, "true"))
 
 
+def walk_clearance(block):
+    name = block.get("name")
+    if name == "snow":
+        # A single snow layer has no movement collision.
+        layers = (block.get("properties") or {}).get("layers")
+        return str(layers) == "1" and not wet_block(block)
+    return name in PASSABLE and not wet_block(block)
+
+
 def pillar_site_safe(floor, feet, head):
     support = floor.get("name")
     return (solid_ground(support) and support not in FALLING_BLOCKS and not wet_block(floor)
@@ -98,7 +110,7 @@ def pillar_site_safe(floor, feet, head):
 
 def standing_support(block):
     name = block.get("name")
-    if solid_ground(name):
+    if solid_ground(name) or name in ICE_FLOORS:
         return True
     if name and name.endswith("_leaves"):
         props = block.get("properties") or {}
@@ -159,6 +171,18 @@ class MobApproach:
     walls: frozenset
     checked_blocks: frozenset
     can_approach: bool | None
+    fully_explored: bool
+
+    def covers_origin(self, origin):
+        return origin == self.origin or (self.fully_explored and origin in self.reached)
+
+    def reaches(self, origin, target, *, local):
+        if self.covers_origin(origin):
+            if target in self.reached:
+                return True
+            if self.can_approach is False and (local or self.fully_explored):
+                return False
+        return None
 
 
 class Probe:
@@ -246,13 +270,13 @@ class Probe:
         entry = self.cache.get((scope, point))
         return entry[1] if entry else {}
 
-    def shelter_mobs(self, snap):
-        if not (self.mining_shelter_enabled and snap.pos
-                and not snap.status.get("in_water") and not snap.status.get("submerged")):
+    def shelter_mobs(self, snap, *, target=None):
+        target = snap.pos if target is None else target
+        if not self.mining_shelter_enabled or target is None:
             return ()
-        return tuple((mob["id"], pos, mob["name"]) for mob in snap.hostiles
-                     if mob.get("name") in WALL_MOVERS and type(mob.get("id")) is int
-                     and (pos := position(mob.get("pos"))) and math.dist(snap.pos, pos) <= 12)
+        return tuple((ident, pos, mob["name"]) for ident, mob in hostile_entities(snap).items()
+                     if mob.get("name") in WALL_MOVERS and (pos := position(mob.get("pos")))
+                     and math.dist(target, pos) <= IMMEDIATE_THREAT_RADIUS)
 
     def shelter_key(self, snap):
         return snap.scope, cell(snap.pos), self.block_revision
@@ -267,24 +291,32 @@ class Probe:
             return routes
         return None
 
+    def approach_evidence(self, snap, target=None, *, work=False):
+        target = snap.pos if target is None else target
+        if not snap.pos or target is None:
+            return {}
+        destination = cell(target)
+        local = math.dist(cell(snap.pos), destination) <= MINING_SHELTER_STAND_STEPS + int(work)
+        in_water = snap.status.get("in_water") or snap.status.get("submerged")
+        routes = {} if in_water else (self.current_shelter(snap) or {})
+        return {ident: route.reaches(cell(pos), destination, local=local) if (route := routes.get(ident)) else None
+                for ident, pos, _ in self.shelter_mobs(snap, target=target)}
+
     def isolated_mobs(self, snap, point=None, *, work=False):
-        routes = self.current_shelter(snap)
-        if not routes:
-            return set()
-        home = cell(snap.pos)
-        target = home if point is None else point
-        if math.dist(home, target) > MINING_SHELTER_STAND_STEPS + int(work):
-            return set()
-        return {ident for ident, pos, _ in self.shelter_mobs(snap)
-                if (route := routes.get(ident)) and route.origin == cell(pos)
-                and route.can_approach is False and target not in route.reached
-                and math.dist(route.origin, target) <= MINING_THREAT_STEPS}
+        target = None if point is None else stand_position(point)
+        return {ident for ident, reachable in self.approach_evidence(snap, target, work=work).items()
+                if reachable is False}
+
+    async def refresh_hostile_cover(self, snap):
+        await self.refresh_mining_shelter(snap)
+        await self.refresh_archer_lanes(snap)
 
     async def refresh_mining_shelter(self, snap):
         mobs = self.shelter_mobs(snap)
         if not mobs:
             return
         if (self.scope != snap.scope
+                or snap.status.get("in_water") or snap.status.get("submerged")
                 or snap.status.get("in_lava") or snap.status.get("on_fire")
                 or self.incoming_arrow(snap)):
             return
@@ -292,7 +324,7 @@ class Probe:
             key = self.shelter_key(snap)
             cached = self.current_shelter(snap)
             if (cached and time.monotonic() - self.mining_shelter[1] < MINING_SHELTER_REFRESH
-                    and all((route := cached.get(ident)) and route.origin == cell(pos)
+                    and all((route := cached.get(ident)) and route.covers_origin(cell(pos))
                             for ident, pos, _ in mobs)
                     and (self.mining_shelter[0] == key or
                          all(cached[ident].can_approach is False for ident, _, _ in mobs))):
@@ -411,17 +443,20 @@ class Probe:
                     can_approach = None if uncertain else False
         except TimeoutError:
             pass
-        return MobApproach(origin, frozenset(reached), frozenset(walls), frozenset(checked_blocks), can_approach)
+        # A step at the search limit was reached, but its exits were never checked.
+        fully_explored = can_approach is False and max(reached.values()) < MINING_THREAT_STEPS
+        return MobApproach(origin, frozenset(reached), frozenset(walls), frozenset(checked_blocks),
+                           can_approach, fully_explored)
 
     async def preserves_mining_shelter(self, snap, point):
         routes = self.current_shelter(snap) or {}
         isolated = self.isolated_mobs(snap)
-        for ident, _, name in self.shelter_mobs(snap):
+        for ident, pos, name in self.shelter_mobs(snap):
             if ident not in isolated:
                 continue
             route = routes[ident]
             if point in route.walls:
-                after = await self.read_mob_approach(snap, route.origin, name, removed=point)
+                after = await self.read_mob_approach(snap, cell(pos), name, removed=point)
                 if after.can_approach is not False:
                     return False
         return True
@@ -445,16 +480,21 @@ class Probe:
             else:
                 yield (None if unknown or partial else True), unknown
 
+    def reachable_shooters(self, snap, target, shooters):
+        if not self.mining_shelter_enabled or not shooters:
+            return shooters
+        approaches = self.approach_evidence(snap, target)
+        entities = hostile_entities(snap)
+        return tuple((ident, shooter) for ident, shooter in shooters
+                     if entities.get(ident, {}).get("name") not in WALL_MOVERS or approaches.get(ident) is True)
+
     def archer_lanes(self, snap, target=None, *, shooters=None):
-        # True 表示有畅通射线，False 表示两条射线都有已知实心遮挡。
         target = snap.pos if target is None else target
+        if target is None:
+            return []
         shooters = nearby_archers(snap, target) if shooters is None else shooters
-        lanes = []
-        for ident, shooter in shooters:
-            rays = [exposed for exposed, _ in self.shot_lanes(snap, shooter, target)]
-            exposed = True if True in rays else (False if all(ray is False for ray in rays) else None)
-            lanes.append((ident, shooter, exposed))
-        return lanes
+        return [(ident, shooter, any(exposed is True for exposed, _ in self.shot_lanes(snap, shooter, target)))
+                for ident, shooter in self.reachable_shooters(snap, target, shooters)]
 
     def incoming_arrow(self, snap, target=None):
         if not snap.arrows or snap.pos is None:
@@ -491,19 +531,25 @@ class Probe:
                 threats.append(ArrowThreat(ident, impact, (vx / speed, vz / speed), t - age))
         return min(threats, key=lambda arrow: arrow.seconds, default=None)
 
+    async def refresh_archer_lanes(self, snap, *, limit=None):
+        if snap.scope != self.scope or snap.pos is None:
+            return
+        missing = {}
+        shooters = self.reachable_shooters(snap, snap.pos, nearby_archers(snap))
+        for _, shooter in shooters:
+            for _, unknown in self.shot_lanes(snap, shooter, snap.pos):
+                for point in unknown:
+                    if self.inside(snap, point) and not self.cached_block(snap.scope, point):
+                        missing.setdefault(point, None)
+        batch = tuple(islice(missing, limit))
+        if batch:
+            await asyncio.gather(*(self.block(snap, point) for point in batch))
+
     async def scan_archer_lanes(self, observer):
         while True:
             snap = observer.latest
-            if observer.usable(snap) and snap.scope == self.scope:
-                missing = {}
-                for _, shooter in nearby_archers(snap):
-                    for _, unknown in self.shot_lanes(snap, shooter, snap.pos):
-                        for point in unknown:
-                            if self.inside(snap, point) and not self.cached_block(snap.scope, point):
-                                missing.setdefault(point, None)
-                batch = tuple(islice(missing, 10))
-                if batch:
-                    await asyncio.gather(*(self.block(snap, point) for point in batch))
+            if observer.usable(snap):
+                await self.refresh_archer_lanes(snap, limit=10)
             await asyncio.sleep(0.15)
 
     async def block(self, snap, point, *, renewed=False):
@@ -738,9 +784,8 @@ class Probe:
         x, y, z = point
         values = await asyncio.gather(*(self.block(snap, (x, y + dy, z), renewed=renewed) for dy in (-1, 0, 1)))
         names = tuple(entry.get("name") for entry in values)
-        _, feet, head = names
-        safe = (standing_support(values[0]) and feet in PASSABLE and head in PASSABLE
-                and not any(wet_block(block) for block in values[1:]) and self.inside(snap, point, 1))
+        safe = (standing_support(values[0]) and all(map(walk_clearance, values[1:]))
+                and self.inside(snap, point, 1))
         return Hazard(tuple(point), names, safe, None in names)
 
     async def retreat_margin(self, snap, point, *, heading=None):
@@ -779,12 +824,12 @@ class Probe:
             if any(math.dist(end, foe) <= 2 for foe in threats):
                 return True
             body = await asyncio.gather(*(self.block(snap, part) for part in opening_cells(home, point)))
-            return any(block.get("name") and (block["name"] not in PASSABLE or wet_block(block)) for block in body)
+            return any(block.get("name") and not walk_clearance(block) for block in body)
 
         exits = ((x + dx, y + dy, z + dz) for dx, dz in CARDINAL for dy in (0, 1, -1))
         return all(await asyncio.gather(*(exit_blocked(point) for point in exits)))
 
-    async def place_check(self, snap, point, *, renewed=False, any_support=False):
+    async def place_check(self, snap, point, *, renewed=False, any_support=False, item=""):
         x, y, z = point
         home = cell(snap.pos)
         if (x, z) == (home[0], home[2]) or not self.inside(snap, point, 1):
@@ -794,6 +839,14 @@ class Probe:
             self.block(snap, point, renewed=renewed),
             *(self.block(snap, neighbor, renewed=renewed) for neighbor in neighbors),
         )
+        if item in FALLING_BLOCKS:
+            floor, above, *sides = supports
+            name = target.get("name")
+            replaceable = name in AIR or (name == "snow" and walk_clearance(target))
+            support = floor.get("name")
+            return (replaceable and (solid_wall(support) or support in ICE_FLOORS) and not wet_block(floor)
+                    and walk_clearance(above)
+                    and all(block and block.get("name") not in HAZARDS and not wet_block(block) for block in sides))
         if target.get("name") not in PASSABLE:
             return False
         if any_support:
@@ -867,7 +920,7 @@ class Probe:
             return None
         if b < y:
             ceiling = await self.block(snap, (a, y + 1, c))
-            if ceiling.get("name") not in PASSABLE or wet_block(ceiling):
+            if not walk_clearance(ceiling):
                 return None
         dx, dz = a + 0.5 - snap.pos[0], c + 0.5 - snap.pos[2]
         yaw = math.atan2(-dx, -dz)
@@ -891,8 +944,7 @@ class Probe:
         x, y, z = point
         floor, feet, head = [self.cached_block(snap.scope, (x, y + dy, z)) for dy in (-1, 0, 1)]
         if ((floor.get("name") and not standing_support(floor))
-                or any(block.get("name") and (block["name"] not in PASSABLE or wet_block(block))
-                       for block in (feet, head))):
+                or any(block.get("name") and not walk_clearance(block) for block in (feet, head))):
             return False
         return True if point in self.walked or all(block.get("name") for block in (floor, feet, head)) else None
 
@@ -938,7 +990,7 @@ class Probe:
                 or not snap.status.get("on_ground")):
             return False
         ceiling = await self.block(snap, (x, y + 2, z))
-        return ceiling.get("name") in PASSABLE and not wet_block(ceiling)
+        return walk_clearance(ceiling)
 
     async def covered_mining_stand(self, snap, point):
         x, y, z = point
@@ -1024,11 +1076,10 @@ class Probe:
                         and not self.deferred("explore", point) and standing_support(landing)):
                     if drop > 3 and not solid_ground(landing.get("name")):
                         continue
-                    if not all(column[level].get("name") in PASSABLE
-                               and not wet_block(column[level]) for level in range(-drop, 1)):
+                    if not all(walk_clearance(column[level]) for level in range(-drop, 1)):
                         continue
                     head = column[1].get("name")
-                    if head in PASSABLE and not wet_block(column[1]):
+                    if walk_clearance(column[1]):
                         candidates.append((not solid_ground(landing.get("name")), drop, point))
                         break
                     leaf = point[0], y + 1, point[2]
@@ -1071,7 +1122,7 @@ class Probe:
                     or self.edge_deferred(home, point) or not (await self.floor_check(snap, point)).safe):
                 continue
             clearance = await self.block(snap, (point[0], y + 1, point[2]))
-            if clearance.get("name") in PASSABLE and not wet_block(clearance):
+            if walk_clearance(clearance):
                 return point
         for dx, dz in CARDINAL:
             near, far = await self.pit_check(snap, (dx, dz))

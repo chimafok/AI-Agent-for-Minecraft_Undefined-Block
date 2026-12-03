@@ -24,6 +24,8 @@ DIAMOND_ARMOR = (
     ("legs", "legs", "diamond_leggings"),
     ("feet", "feet", "diamond_boots"),
 )
+IRON_ARMOR = STORY + "obtain_armor"
+UPGRADE_TOOLS = STORY + "upgrade_tools"
 PORTAL_TYPES = {"nether_portal"}
 SLOT_NAMES = {item: observed for observed, _, item in DIAMOND_ARMOR}
 SLOT_NAMES["iron_boots"] = "feet"
@@ -33,3 +35,8 @@ CITY_BLOCKS = {"purpur_block", "purpur_pillar", "purpur_stairs", "end_rod"}
 
 def add(point, dx=0, dy=0, dz=0):
     return point[0] + dx, point[1] + dy, point[2] + dz
+
+
+def wearing_diamond_armor(inventory):
+    armor = inventory.get("armor") or {}
+    return all((armor.get(slot) or {}).get("name") == item for slot, _, item in DIAMOND_ARMOR)

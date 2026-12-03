@@ -5,7 +5,7 @@ from copy import deepcopy
 
 from .actions import Action
 from .api import GameError
-from .inventory import count_items, stock
+from .inventory import count_items, meets_pick_requirement, obsolete_pickaxes, stock
 from .achievement_branches import optional
 from .achievement_end import explore_end, gateway, gateway_pending, observe_gateway, prepare_eyes, stronghold
 from .achievement_rules import (
@@ -17,11 +17,14 @@ from .achievement_rules import (
     ENTER_END,
     FORTRESS,
     FORTRESS_BLOCKS,
+    IRON_ARMOR,
     LAVA_BUCKET,
     PORTAL_TYPES,
     SLOT_NAMES,
     STRONGHOLD,
+    UPGRADE_TOOLS,
     add,
+    wearing_diamond_armor,
 )
 from .achievement_portals import (
     LAVA_SCAN_RADII,
@@ -35,7 +38,9 @@ from .achievement_portals import (
     gravel,
     lava_bucket_surfaces,
     liquids,
+    low_floor_landing,
     observe_crossing,
+    portal_exit_floor,
     portal_step_safe,
     portal_travel,
     sources,
@@ -101,6 +106,7 @@ class AchievementRoute:
             self.state.pop("obsidian_advance", None)
             self.state.pop("obsidian_poured", None)
             self.state.pop("obsidian_batch", None)
+            self.state.pop("gravel_work", None)
 
     def note_receipt(self, action, receipt, snap):
         if action.name.startswith("window/") and action.purpose.startswith("route_"):
@@ -161,9 +167,11 @@ class AchievementRoute:
         if action.verify == "route_crossing":
             return await portal_step_safe(self, snap, point, {action.block},
                                           jump=action.args.get("jump", False), renewed=True)
+        if action.verify == "route_portal_exit":
+            return (await portal_exit_floor(self, snap, point, renewed=True)) == action.block
         if action.purpose in {"route_place", "route_portal_frame"}:
             return (await self.strategy.work_block_reachable(snap, point, renewed=True)
-                    and await self.probe.place_check(snap, point, renewed=True, any_support=True))
+                    and await self.probe.place_check(snap, point, renewed=True, any_support=True, item=action.item))
         if action.purpose == "route_block":
             block = await self.probe.block(snap, point, renewed=True)
             name = block.get("name")
@@ -208,6 +216,12 @@ class AchievementRoute:
             status = await observer.status_after(snap.scope, observed_after or observer.clock())
             pos = position(status.get("pos")) if status else None
             return bool(pos and cell(pos)[::2] == tuple(action.evidence)[::2])
+        if kind == "route_portal_exit":
+            status = await observer.status_after(snap.scope, observed_after or observer.clock())
+            if not status:
+                return None
+            return (status.get("on_ground") is True and not status.get("in_water") and not status.get("submerged")
+                    and low_floor_landing(position(status.get("pos")), tuple(action.evidence), action.block))
         if kind == "route_fill_eye":
             block = await self.probe.block(snap, tuple(action.evidence), renewed=True)
             return (block.get("properties") or {}).get("eye") is True
@@ -266,9 +280,7 @@ class AchievementRoute:
         return await self.strategy.need(snap, inv, bag, item, count)
 
     def in_mine(self, snap):
-        home = cell(snap.pos)
-        entrance = self.strategy.mine_exit.entrance
-        return home in self.strategy.passage_rooms or (entrance is not None and home[1] < entrance[1])
+        return self.strategy.mine_exit.in_mine(snap, self.strategy.passage_rooms)
 
     async def underground_lava(self, snap, bag, done):
         if not bag["bucket"] or LAVA_BUCKET in done or self.state.get("lava_banked"):
@@ -371,9 +383,7 @@ class AchievementRoute:
             return self.choice("第 6 步 补齐取水工具", await self.need(snap, inv, bag, "bucket"))
         if stage <= 6 and dim == "overworld":
             if stage < 6:
-                armor = inv.get("armor") or {}
-                diamond_set = all((armor.get(slot) or {}).get("name") == item for slot, _, item in DIAMOND_ARMOR)
-                if diamond_set or bag["lava_bucket"]:
+                if wearing_diamond_armor(inv) or bag["lava_bucket"]:
                     if not bag["lava_bucket"] and (side := await self.underground_lava(snap, bag, done)):
                         return self.choice("矿道内先找岩浆源", side)
                     if side := await liquids(self, snap, inv, bag, done, opportunistic=True):
@@ -428,7 +438,7 @@ class AchievementRoute:
         return [(objective, action, 1000)] if action else []
 
     async def early(self, snap, inv, bag, done, scores, remaining):
-        action = await self.equipment(snap, inv, bag)
+        action = await self.equipment(snap, inv, bag, completed=done)
         if self.state["stage"] >= 6:
             return self.choice("第 6 步 岩浆桶与黑曜石",
                                await liquids(self, snap, inv, bag, done, opportunistic=False)
@@ -445,9 +455,10 @@ class AchievementRoute:
             action = action or await self.strategy.change_mining_stand(snap) or await self.scout(snap)
         return self.choice(f"第 {self.state['stage']} 步 装备主线", action)
 
-    async def equipment(self, snap, inv, bag, *, repair=False):
+    async def equipment(self, snap, inv, bag, *, repair=False, completed=()):
         armor = inv.get("armor") or {}
         stage = self.state["stage"]
+        obsolete_picks = obsolete_pickaxes(inv, bag)
         early = (
             (1, "stone_pickaxe", 1),
             (1, "furnace", 1),
@@ -460,6 +471,10 @@ class AchievementRoute:
         diamond = ((3, "diamond_pickaxe", 1), (3, "diamond_sword", 1),
                    *((4, item, 1) for _, _, item in DIAMOND_ARMOR), (5, "diamond", 2))
         for step, item, count in (diamond[:-1] if repair else (*early, *diamond)):
+            if item == "iron_boots" and IRON_ARMOR in completed and wearing_diamond_armor(inv):
+                continue
+            if item in obsolete_picks and (step < stage or UPGRADE_TOOLS in completed):
+                continue
             if not repair and step < stage:
                 # Recheck missing tools even if a later equipment step was checkpointed.
                 if item in {"furnace", "iron_ingot", "iron_boots"} or (item == "stone_pickaxe" and bag["iron_pickaxe"]):
@@ -478,9 +493,6 @@ class AchievementRoute:
                 continue
             if not repair:
                 self.state["stage"] = max(self.state["stage"], step)
-            if item.endswith("_pickaxe") and (inv.get("offhand") or {}).get("name") == item and not bag[item]:
-                return self.strategy.restore_mining_pick(inv, bag, {"stone_pickaxe": 2, "iron_pickaxe": 3,
-                                                                  "diamond_pickaxe": 4}[item])
             if bag[item] < count:
                 return await self.need(snap, inv, bag, item, count)
             if slot and (step == 4 or stage <= 2):
@@ -615,7 +627,7 @@ class AchievementRoute:
         blocks = await terrain.read(bucket_ray_cells(eye, aim), edits)
         return all(map(dry_air, blocks))
 
-    async def dig(self, snap, inv, bag, point, block, item, *, nearby=False, tier=4, purpose="", renewed=False):
+    async def dig(self, snap, bag, point, block, item, *, nearby=False, tier=4, purpose="", renewed=False):
         if self.probe.deferred("dig", point) or point == add(cell(snap.pos), dy=-1):
             return None
         target, above, *around = await asyncio.gather(*(self.probe.block(snap, p, renewed=renewed) for p in
@@ -629,9 +641,8 @@ class AchievementRoute:
         approach = await self.reach(snap, point, "靠近已观察到的材料", nearby=nearby, renewed=renewed)
         if approach is not True:
             return approach
-        ready, equip = self.strategy.mining_pick(inv, bag, tier)
-        if not ready:
-            return equip
+        if not meets_pick_requirement(bag, tier):
+            return None
         return self.strategy.dig_action(point, block, item, f"开采{block}", stationary=True, purpose=purpose)
 
     async def overworld(self, snap, inv, bag, done, scores, remaining):

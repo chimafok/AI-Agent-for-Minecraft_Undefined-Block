@@ -6,11 +6,19 @@ from .world import ARCHERS, position, stand_position
 NEUTRAL = {"enderman", "piglin", "zombified_piglin"}
 AVOID_ON_SIGHT = {"hoglin", "magma_cube", "slime", "warden"}
 ATTACK_ONLY = {"shulker"}
+DEFAULT_THREAT_REACH = 3.5
 URGENT_DISTANCE = {"creeper": 6.0, "warden": 12.0, "wither": 12.0}
 NIGHT_APPROACH_RANGE = {"creeper": (9.0, 2), "spider": (6.5, 2), "skeleton": (8.0, 6)}
 ARCHER_RANGE = 14
+APPROACH_MARGIN = 1
+IMMEDIATE_THREAT_RADIUS = math.ceil(max(ARCHER_RANGE, APPROACH_MARGIN + max(
+    DEFAULT_THREAT_REACH, *URGENT_DISTANCE.values(),
+    *(distance for distance, _ in NIGHT_APPROACH_RANGE.values()),
+)))
 PURSUIT_DANGER = "仍在敌怪追击范围"
 INCOMING_ARROW = "检测到来箭"
+LOW_OXYGEN = "缺氧"
+SUBMERGED = "水下换气"
 RANGED_DANGER = "正在遭受远程射击"
 ARCHER_EXPOSURE = "进入射手视线"
 RANGED_REASONS = {RANGED_DANGER, ARCHER_EXPOSURE}
@@ -49,11 +57,11 @@ def pursuit_reach(name):
     return math.ceil(base * 1.11485 * multiplier)
 
 
-def threat_reach(snap, name, coord=None, *, origin=None):
-    reach = URGENT_DISTANCE.get(name, 3.5)
+def threat_reach(snap, name, coord=None, *, origin=None, approach_verified=True):
+    reach = URGENT_DISTANCE.get(name, DEFAULT_THREAT_REACH)
     night_range = NIGHT_APPROACH_RANGE.get(name)
     origin = snap.pos if origin is None else origin
-    if night_range and coord and origin and snap.status.get("is_day") is False:
+    if approach_verified and night_range and coord and origin and snap.status.get("is_day") is False:
         distance, height = night_range
         if abs(coord[1] - origin[1]) <= height:
             reach = max(reach, distance)
@@ -76,31 +84,31 @@ def counted_threats(snap, probe, *, include=None, lanes=None, point=None, ranged
     home = snap.pos if projected is None else projected
     if lanes is None:
         lanes = probe.archer_lanes(snap, projected)
-    ranged = {ident for ident, _, exposed in lanes if exposed is not False}
+    ranged = {ident for ident, _, exposed in lanes if exposed is True}
     ranged_sources = set(snap.blazes).union(ranged_attackers) - ranged
     if ranged_sources:
         shooters = tuple((ident, coord) for ident in ranged_sources
                          if (coord := position(entities.get(ident, {}).get("pos"))))
         ranged.update(ident for ident, _, exposed in probe.archer_lanes(snap, projected, shooters=shooters)
-                      if exposed is not False)
+                      if exposed is True)
     ranged.update(flight.shooter for flight in snap.ghast_flights)
-    screened = probe.isolated_mobs(snap, point) - ranged
-    nearest = snap.status.get("nearest_hostile")
-    nearest_id = nearest.get("id") if isinstance(nearest, Mapping) else None
+    if (snap.arrow_hit and type(attacker := snap.arrow_hit[0]) is int
+            and entities.get(attacker, {}).get("name") in ARCHERS):
+        ranged.add(attacker)
+    approaches = probe.approach_evidence(snap, home)
     ranked = []
     for ident, mob in entities.items():
-        if ident in screened:
+        approach = approaches.get(ident, True)
+        if approach is False and ident not in ranged:
             continue
         name = mob.get("name")
         if name == "ender_dragon" or name in ATTACK_ONLY or (name in NEUTRAL and name != include):
             continue
-        dist = mob.get("dist")
         coord = position(mob.get("pos"))
-        if home and coord and (point is not None or ident != nearest_id):
-            dist = math.dist(home, coord)
+        dist = math.dist(home, coord) if home and coord else (mob.get("dist") if point is None else None)
         if type(dist) not in (int, float) or not math.isfinite(dist) or dist < 0:
             continue
-        reach = threat_reach(snap, name, coord, origin=home)
+        reach = threat_reach(snap, name, coord, origin=home, approach_verified=approach is True)
         if ident in ranged:
             reach = max(reach, ARCHER_RANGE)
         if dist <= reach:
@@ -113,9 +121,8 @@ def nearby_archers(snap, target=None):
     if target is None:
         return ()
     attacker = snap.arrow_hit[0] if snap.arrow_hit else None
-    archers = [(mob.get("id"), coord) for mob in snap.hostiles
-               if mob.get("name") in ARCHERS and type(mob.get("id")) is int
-               and (coord := position(mob.get("pos"))) is not None
+    archers = [(ident, coord) for ident, mob in hostile_entities(snap).items()
+               if mob.get("name") in ARCHERS and (coord := position(mob.get("pos"))) is not None
                and math.dist(target, coord) <= ARCHER_RANGE]
     return tuple(sorted(archers, key=lambda archer: (archer[0] != attacker, math.dist(target, archer[1]))))
 
@@ -143,22 +150,24 @@ def unsafe_destination(snap, point, *, ignore=None, probe=None):
     target = stand_position(point)
     screened = probe.isolated_mobs(snap, point) if probe is not None else ()
     return (crowded_mining_area(snap, target, ignore=ignore, screened=screened)
-            or approaching_hostile(snap, target, ignore=ignore, screened=screened))
+            or approaching_hostile(snap, target, ignore=ignore, probe=probe))
 
 
-def approaching_hostile(snap, target, *, ignore=None, screened=()):
+def approaching_hostile(snap, target, *, ignore=None, probe=None):
     if not snap.pos:
         return True
-    for mob in snap.hostiles:
-        ident = mob.get("id")
-        if ident in screened or (ignore is not None and ident == ignore):
+    approaches = probe.approach_evidence(snap, target) if probe is not None else {}
+    for ident, mob in hostile_entities(snap).items():
+        approach = approaches.get(ident, True)
+        if approach is False or ident == ignore:
             continue
         name = mob.get("name")
         coord = position(mob.get("pos"))
         if name in NEUTRAL or name in ATTACK_ONLY or name == "ender_dragon" or not coord:
             continue
         distance = math.dist(target, coord)
-        if distance <= threat_reach(snap, name, coord) + 1 and math.dist(snap.pos, coord) - distance >= 0.3:
+        reach = threat_reach(snap, name, coord, origin=target, approach_verified=approach is True)
+        if distance <= reach + APPROACH_MARGIN and math.dist(snap.pos, coord) - distance >= 0.3:
             return True
     return False
 
@@ -169,14 +178,25 @@ def low_oxygen(status, threshold=8):
             and isinstance(oxygen, (int, float)) and oxygen <= threshold)
 
 
+def needs_air(status, threshold=8):
+    return not status.get("in_lava") and (bool(status.get("submerged")) or low_oxygen(status, threshold))
+
+
 def environmental_danger(snap, probe, *, protected_burn=False):
     status = snap.status
     if status.get("in_lava") or (status.get("on_fire") and not protected_burn):
         return "岩浆或着火"
     if low_oxygen(status):
-        return "缺氧"
+        return LOW_OXYGEN
+    if status.get("submerged"):
+        return SUBMERGED
     if snap.pos and not probe.inside(snap, snap.pos, 1):
         return "接近活动边界"
+
+
+def immediate_danger(snap, probe, combat=None):
+    return (danger(snap, probe, threats=()) or
+            (combat and (combat.ghast_flight(snap) or combat.incoming_shulker_bullet(snap))))
 
 
 def danger(snap, probe, *, threats=None):

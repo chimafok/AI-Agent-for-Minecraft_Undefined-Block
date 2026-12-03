@@ -82,7 +82,7 @@ async def mine_visible(route, snap, inv, bag, item, nearby):
         if not nearby or math.dist(snap.pos, action.destination) <= 5:
             return action
     for block, point in await route.hits(snap, {item}, 5 if nearby else 32):
-        if action := await route.dig(snap, inv, bag, point, block, item, nearby=nearby):
+        if action := await route.dig(snap, bag, point, block, item, nearby=nearby):
             return action
     return None
 

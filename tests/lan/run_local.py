@@ -38,7 +38,7 @@ def options():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--lan-port", type=int, metavar="PORT", help="本機遊戲連接埠")
     mode.add_argument("--offline", action="store_true", help="執行離線鐵鎬模擬及全部 unittest 回歸")
-    parser.add_argument("--mc-api-dir", type=Path, default=ROOT.parent / "mc-agent-api")
+    parser.add_argument("--mc-api-dir", type=Path, help="默认使用项目的 .harness/mc-agent-api")
     parser.add_argument("--lan-auth", choices=("offline", "microsoft"), default="offline",
                         help="Bot 登入方式，預設使用離線角色")
     parser.add_argument("--lan-bot-name", help="離線模式預設為每次建立一個新角色名")

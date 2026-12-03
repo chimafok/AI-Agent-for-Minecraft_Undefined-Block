@@ -39,13 +39,14 @@ def options(argv=None):
     parser.add_argument("--env-file", type=Path, help="游戏启动时读取的 .env，可用 Windows DPAPI 格式")
     parser.add_argument("--lan-port", type=int, help="聊天栏显示的 Java 版局域网游戏端口")
     parser.add_argument("--lan-host", default="127.0.0.1", help="局域网游戏主机地址，默认是本机")
-    parser.add_argument("--mc-api-dir", type=Path, help="已安装依赖的 mc-agent-api 本地目录")
+    parser.add_argument("--mc-api-dir", type=Path, help="指定其他 mc-agent-api 安装目录，默认用项目的 .harness/mc-agent-api")
     parser.add_argument("--lan-auth", choices=["microsoft", "offline"], default="microsoft", help="Bot 的局域网认证方式")
     parser.add_argument("--lan-bot-name", help="局域网角色名。离线模式默认读取 MC_AGENT_USERNAME，未设置时用 HarnessBot")
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run", help="连接获授权的 Minecraft API")
     run.add_argument("--mode", choices=["rules", "hybrid"], default="rules", help="规划模式")
-    run.add_argument("--duration", type=int, help="场次时长，单位为秒。默认 8 小时，空背包验收默认 20 分钟")
+    run.add_argument("--duration", type=int,
+                     help="场次时长，单位为秒。默认 8 小时，空背包验收默认 20 分钟，练习用 0 取消时限")
     run.add_argument("--start-at", help="裁判公布的起点，ISO 8601 格式，包含时区")
     run.add_argument("--boundary", action="append", type=boundary, default=[], help="维度,中心X,中心Z,半径")
     run.add_argument("--conditional", action="append", default=[], help="本场适用的条件计分进度 ID")
@@ -57,7 +58,7 @@ def options(argv=None):
     goals.add_argument("--from-empty", action="store_true", help="从空背包自主开采第一块粗铁并记录测试日志")
     sub.add_parser("demo", help="在离线模拟世界完成铁镐")
     mining = sub.add_parser("mine-iron", help="兼容旧脚本的空背包挖铁入口")
-    mining.add_argument("--duration", type=int, default=1200, help="测试时限，单位为秒")
+    mining.add_argument("--duration", type=int, default=1200, help="测试时限，单位为秒，0 为不限时")
     mining.add_argument("--mode", choices=["rules", "hybrid"], default="hybrid", help="规划模式，默认启用模型")
     mining.set_defaults(from_empty=True, practice=True, goal_item="raw_iron", goal_advancement=None, goal_mob=None,
                         start_at=None, boundary=(), conditional=())
@@ -125,9 +126,11 @@ async def run_live(args, journal):
     lan = args.lan_port is not None
     practice = args.practice or lan
     hybrid = args.mode == "hybrid" and goal_mob is None
+    if args.duration < 0:
+        raise ValueError("场次时长不能小于零")
+    if args.duration == 0 and not practice:
+        raise ValueError("仅练习模式支持用 --duration 0 取消时限")
     settings = load_settings(args.env_file, hybrid=hybrid, lan=lan)
-    if args.duration <= 0:
-        raise ValueError("场次时长须大于零")
     bounds = dict(args.boundary)
     if not practice and "overworld" not in bounds:
         raise ValueError("计分模式需要已公布的主世界边界，私人练习可用 --practice")

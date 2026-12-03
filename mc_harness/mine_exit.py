@@ -5,11 +5,18 @@ from .navigation import Terrain, adjacent_stands, dry_air, protected_walk_cells
 from .probe import CARDINAL, FLOORS, OVERWORLD_BUILD_LIMIT, opening_cells, wet_block
 from .world import cell
 
-MINE_ENTRY_STEPS = {"mine_descent", "mine_approach", "passage_entry"}
+MINE_DESCENT_STEPS = {"mine_descent", "passage_entry"}
+MINE_ENTRY_STEPS = MINE_DESCENT_STEPS | {"mine_approach"}
 MINE_SUPPLY_RETURN = "mine_supply_return"
 MINE_RETURN_STEPS = {"mine_exit", "mine_retreat", MINE_SUPPLY_RETURN}
 MINE_FLOOR_REPLACEMENT = "mine_floor_replacement"
 MINE_EXIT_FLOOR_REPAIR = "mine_exit_floor_repair"
+
+
+def at_mine_entrance(snap, entrance):
+    return (entrance is not None and snap.pos is not None and cell(snap.pos) == tuple(entrance)
+            and snap.status.get("on_ground") and not snap.status.get("in_water")
+            and not snap.status.get("submerged"))
 
 
 class MineExit:
@@ -17,10 +24,21 @@ class MineExit:
 
     def __init__(self):
         self.entrance = None
+        self.inside = False
+        self.mine_stands = set()
         self.links = {}
         self.protected = set()
         self.openings = set()
         self.floor_repair = None
+
+    def in_mine(self, snap, passage_rooms):
+        if at_mine_entrance(snap, self.entrance):
+            self.inside = False
+        elif snap.pos is not None:
+            home = cell(snap.pos)
+            if home != self.entrance and (home in self.mine_stands or home in passage_rooms):
+                self.inside = True
+        return self.inside
 
     @staticmethod
     def supported_stand(floor):
@@ -45,14 +63,15 @@ class MineExit:
                 and await terrain.dry_step(supported, stand, edits))
 
     async def entrance_for(self, probe, snap, action):
-        if (snap.scope[2] != "overworld" or action.emergency or action.name != "move_to"
+        if (self.entrance is not None or snap.scope[2] != "overworld"
+                or action.emergency or action.name != "move_to"
                 or action.purpose not in MINE_ENTRY_STEPS
                 or not snap.status.get("on_ground") or snap.status.get("in_water")
                 or snap.status.get("submerged")):
             return None
         origin = cell(snap.pos)
         steps = self.walk_steps(origin, action)
-        if not steps or (self.entrance and (origin == self.entrance or origin[1] < self.entrance[1])):
+        if not steps:
             return None
         terrain = Terrain(probe, snap, renewed=True)
         for previous, landing in zip((origin, *steps), steps):
@@ -63,8 +82,7 @@ class MineExit:
                 roofs = await terrain.read(((x, y + 2, z), (x, y + 3, z)), {})
                 if not any(roof.get("name") in FLOORS and not wet_block(roof) for roof in roofs):
                     continue
-            if (await terrain.dry_step(previous, landing) and await terrain.dry_step(landing, previous)
-                    and await self.open_to_sky(probe, snap, previous)):
+            if await terrain.dry_step(previous, landing):
                 return previous
         return None
 
@@ -105,14 +123,24 @@ class MineExit:
             return
         if entrance:
             self.entrance = tuple(entrance)
+            self.inside = False
+            self.mine_stands.clear()
             self.links.clear()
             self.protected.clear()
             self.openings.clear()
             steps = steps[(origin, *steps).index(self.entrance):]
             origin = self.entrance
+        # An approach to a mineable block can also run entirely above ground.
+        entering = entrance is not None or action.purpose in MINE_DESCENT_STEPS
         for previous, step in zip((origin, *steps), steps):
             self.links.setdefault(previous, set()).add(step)
             self.links.setdefault(step, set()).add(previous)
+            if previous == self.entrance or step == self.entrance:
+                self.inside = False
+            if step != self.entrance and (entering or self.inside
+                                          or previous in self.mine_stands or step in self.mine_stands):
+                self.inside = True
+                self.mine_stands.add(step)
             if self.entrance is not None:
                 self.protected.update(protected_walk_cells(previous, step))
                 self.openings.update((*opening_cells(previous, step), *opening_cells(step, previous)))

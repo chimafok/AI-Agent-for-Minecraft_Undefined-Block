@@ -21,7 +21,7 @@ from .strategy import DEFENSE_WEAPONS, action_key, retreat_edge, shield_action
 from .world import ARCHERS, cell, position, stand_position
 
 MOB_TARGETS = ("zombie", "spider", "skeleton", "blaze", "wither_skeleton", "ghast", "enderman")
-RETREAT_MOVEMENT = {"sprint", "evade", "burst", "move"}
+RETREAT_MOVEMENT = {"sprint", "evade", "burst", "move", "surface_move"}
 ATTACK_REACH = 3.2
 ATTACK_WINDOW_MS = 3200
 KILL_SEARCH_RADIUS = 64
@@ -181,17 +181,35 @@ class Combat:
     def update_equipment(self, snap, inventory):
         self.held = snap.status.get("held", inventory.get("held"))
 
-    def can_fight(self, snap, threats):
+    def can_fight(self, snap, threats, *, weapon=None):
         held = snap.status.get("held", self.held) or {}
-        return (held.get("name") in DEFENSE_WEAPONS and snap.status.get("health", 0) >= MIN_FIGHT_HEALTH
+        return ((weapon or held.get("name")) in DEFENSE_WEAPONS and snap.status.get("health", 0) >= MIN_FIGHT_HEALTH
                 and len(threats) <= MAX_FIGHT_THREATS)
 
-    def must_retreat(self, snap, threats, *, attack_only=False):
+    def must_retreat(self, snap, threats, *, attack_only=False, weapon=None):
         if attack_only and not threats:
             return False
-        return (not self.can_fight(snap, threats)
+        return (not self.can_fight(snap, threats, weapon=weapon)
                 or any(mob.get("name") == "creeper" or mob.get("name") in AVOID_ON_SIGHT
                        for _, _, _, mob in threats))
+
+    def can_prepare_weapon(self, snap, threats, item):
+        return (bool(threats) and not self.retreating and snap.status.get("on_ground") is True
+                and not snap.status.get("in_water") and not self.must_retreat(snap, threats, weapon=item)
+                and not environmental_danger(snap, self.probe)
+                and not (snap.arrows and self.probe.incoming_arrow(snap))
+                and not self.ghast_flight(snap) and self.incoming_shulker_bullet(snap) is None)
+
+    def prepare_weapon(self, snap, threats, bag):
+        held = snap.status.get("held", self.held) or {}
+        if held.get("name") in DEFENSE_WEAPONS:
+            return None
+        item = next((weapon for weapon in DEFENSE_WEAPONS if bag[weapon]
+                     and not self.probe.deferred("equip", weapon)), None)
+        if item and self.can_prepare_weapon(snap, threats, item):
+            return Action("equip", {"item": item, "slot": "hand"}, "接战前切换主手武器", "held", item,
+                          emergency=True, purpose="engagement_weapon")
+        return None
 
     @property
     def target_kind(self):

@@ -5,7 +5,7 @@ const { join, resolve } = require('node:path')
 const { setTimeout: pause } = require('node:timers/promises')
 
 const root = resolve(__dirname, '../..')
-const api = resolve(process.env.MC_API_DIR || join(root, '../mc-agent-api'))
+const api = resolve(process.env.MC_API_DIR || join(root, '.harness', 'mc-agent-api'))
 const port = Number(process.env.MC_FIXTURE_PORT || 6859)
 const operator = process.env.MC_FIXTURE_OP || 'Route1201A6859'
 const actor = process.env.MC_FIXTURE_BOT || 'MobFixture6859'

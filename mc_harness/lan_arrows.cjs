@@ -1,6 +1,7 @@
 'use strict'
 
 const path = require('node:path')
+const { installMovementApi, usesWaterCorridor } = require('./lan_movement.cjs')
 const BOW_MOBS = new Set(['skeleton', 'stray', 'bogged', 'parched'])
 
 function limitLongMoves (bot, session) {
@@ -10,7 +11,7 @@ function limitLongMoves (bot, session) {
   const walk = async function (goal, ...args) {
     const origin = bot.entity?.position.floored()
     const movements = pathfinder.movements
-    if (session.busy?.name !== 'move_to' || !movements || !origin ||
+    if (session.busy?.name !== 'move_to' || !movements || !origin || usesWaterCorridor(bot) ||
         !(Math.hypot(goal.x - origin.x, goal.z - origin.z) > 24)) {
       return goto.call(this, goal, ...args)
     }
@@ -42,6 +43,7 @@ function limitLongMoves (bot, session) {
 }
 
 exports.create = (session, options) => {
+  installMovementApi(require(path.join(options.apiDir, 'src', 'session.js')))
   const direct = require(path.join(options.apiDir, 'src', 'readiness', 'direct.js')).create(session)
   return {
     ...direct,

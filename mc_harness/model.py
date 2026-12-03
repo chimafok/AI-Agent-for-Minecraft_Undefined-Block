@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import math
 import time
 
 import httpx
@@ -40,7 +41,8 @@ class Advisor:
         context = f"血量={status.get('health')}，饱食度={status.get('food')}"
         if bag is not None:
             inventory = "、".join(f"{item}×{count}" for item, count in sorted(bag.items()) if count)
-            context += f"，剩余 {int(remaining)} 秒\n背包：{inventory or '空'}"
+            time_limit = f"剩余 {int(remaining)} 秒" if math.isfinite(remaining) else "本场不限时"
+            context += f"，{time_limit}\n背包：{inventory or '空'}"
         inputs = []
         for index, (label, candidate) in enumerate(zip(labels, candidates)):
             option = f"{label} {candidate.objective}"
