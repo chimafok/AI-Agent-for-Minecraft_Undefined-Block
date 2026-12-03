@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from .api import GameClient, GameError
+from .achievement_rules import OVERWORLD_REQUIRED
 from .combat import MOB_TARGETS
 from .config import game_credentials, load_settings
 from .journal import Journal, LiveTestLog, lease, print_live_event
@@ -32,6 +33,13 @@ def boundary(value):
     return dimension_name(dimension), Boundary(x, z, radius)
 
 
+def unavailable_achievement(value):
+    ident, _, reason = value.partition("=")
+    if ident not in OVERWORLD_REQUIRED or not reason.strip():
+        raise argparse.ArgumentTypeError("不可完成项目须为第 8 步成就 ID=已核实的场次限制")
+    return ident, reason.strip()
+
+
 def options(argv=None):
     parser = argparse.ArgumentParser(description="Minecraft 竞赛 Harness")
     parser.add_argument("--state-dir", type=Path, default=Path(".harness"), help="状态目录")
@@ -50,6 +58,8 @@ def options(argv=None):
     run.add_argument("--start-at", help="裁判公布的起点，ISO 8601 格式，包含时区")
     run.add_argument("--boundary", action="append", type=boundary, default=[], help="维度,中心X,中心Z,半径")
     run.add_argument("--conditional", action="append", default=[], help="本场适用的条件计分进度 ID")
+    run.add_argument("--unavailable-achievement", action="append", type=unavailable_achievement, default=[],
+                     help="记录已核实的第 8 步成就限制，格式为成就 ID=原因")
     run.add_argument("--practice", action="store_true", help="在获授权的私人测试世界练习")
     goals = run.add_mutually_exclusive_group()
     goals.add_argument("--goal-item", help="按背包实物确认的调试目标")
@@ -156,6 +166,9 @@ async def run_live(args, journal):
         }
         if goal_mob:
             profile["击杀目标"] = goal_mob
+        unavailable = dict(getattr(args, "unavailable_achievement", ()))
+        if unavailable:
+            profile["不可完成成就"] = unavailable
         if lan:
             profile["认证"] = args.lan_auth
         if from_empty:
@@ -165,6 +178,7 @@ async def run_live(args, journal):
             result = await Runtime(api, Observer(api), Probe(api, bounds, cube_batch=4), journal, advisor=advisor,
                                    goal=args.goal_item, advancement=args.goal_advancement, goal_mob=goal_mob,
                                    conditional=args.conditional, from_empty=from_empty,
+                                   unavailable_achievements=unavailable,
                                    competition_route=not (args.goal_item or args.goal_advancement or goal_mob),
                                    logger=None if journal.live_log is not None else print).run(start, finish)
             print(f"{result}（场次 {journal.run_id}）" if journal.live_log is not None else result)

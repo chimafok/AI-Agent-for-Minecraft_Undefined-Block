@@ -1,4 +1,5 @@
 import asyncio
+import json
 import math
 import time
 from copy import deepcopy
@@ -19,6 +20,7 @@ from .achievement_rules import (
     FORTRESS_BLOCKS,
     IRON_ARMOR,
     LAVA_BUCKET,
+    OVERWORLD_REQUIRED,
     PORTAL_TYPES,
     SLOT_NAMES,
     STRONGHOLD,
@@ -46,11 +48,26 @@ from .achievement_portals import (
     sources,
 )
 from .inventory import FOOD_POINTS
+from .minerals import MINERAL_TARGETS
 from .navigation import Terrain, dry_air
 from .probe import AIR, CARDINAL, FALLING_BLOCKS, HAZARDS, WATER, ray_cells, solid_ground, thin_snow, wet_block
-from .strategy import STAIR_ROCK, MiningPassage, has_shield, interaction_stands
+from .strategy import STAIR_ROCK, Candidate, MiningPassage, action_key, has_shield, interaction_stands
 from .surface_search import SURFACE_DIG
 from .world import cell, position, stand_position
+
+OVERWORLD_ROUND_SECONDS = 90
+OVERWORLD_RECHECK_SECONDS = 10
+OVERWORLD_STALLED_ROUNDS = 3
+OVERWORLD_SUPPLIES = {"book": 1, "paper": 3, "sugar_cane": 3, "leather": 1,
+                      "lapis_lazuli": 1, "diamond": 2, "obsidian": 4, "enchanting_table": 1,
+                      "bucket": 1, "water_bucket": 1, "wheat_seeds": 3, "wooden_hoe": 1,
+                      "fishing_rod": 1, "string": 2, "stick": 3, "wheat": 2, "carrot": 2,
+                      "iron_ingot": 3, "wooden_sword": 1, "@planks": 6}
+
+
+def overworld_attempt(action):
+    return json.dumps([action.name, action_key(action), action.args.get("item"), action.verify, action.block],
+                      ensure_ascii=False)
 
 
 def bucket_ray_cells(eye, aim):
@@ -60,7 +77,7 @@ def bucket_ray_cells(eye, aim):
 
 
 class AchievementRoute:
-    def __init__(self, strategy, journal):
+    def __init__(self, strategy, journal, *, unavailable=None):
         self.strategy = strategy
         self.probe = strategy.probe
         self.api = strategy.api
@@ -69,6 +86,8 @@ class AchievementRoute:
         self.saved = None
         self.window_view = None
         self.mob = None
+        self.overworld_advisor = None
+        self.unavailable = dict(unavailable or {})
 
     async def load(self):
         self.saved = await self.journal.achievement_checkpoint()
@@ -86,6 +105,10 @@ class AchievementRoute:
     async def refresh(self, snap):
         self.enter(snap)
         await observe_crossing(self, snap)
+        if self.state["stage"] == 8:
+            active = self.state.get("overworld_work", {}).get("round", {})
+            if active and time.time() >= active["until"]:
+                self.mob = None
         if snap.scope[2] == "end":
             await observe_gateway(self, snap)
         await self.save()
@@ -113,8 +136,13 @@ class AchievementRoute:
             self.state.pop("obsidian_batch", None)
             self.state.pop("gravel_work", None)
             self.state.pop("gravel_search", None)
+            self.state.pop("sleep_bed", None)
 
     def note_receipt(self, action, receipt, snap):
+        if action.verify == "route_sleep" and receipt.get("slept") is True:
+            self.state["sleep_bed"] = {"pos": list(action.evidence), "block": action.block}
+        if action.verify == "route_wake" and receipt.get("woke") is True:
+            self.state.pop("sleep_bed", None)
         if action.name.startswith("window/") and action.purpose.startswith("route_"):
             result = receipt if action.name == "window/view" else receipt.get("window")
             if isinstance(result, dict):
@@ -131,12 +159,29 @@ class AchievementRoute:
                 and type(bearing) in (int, float) and math.isfinite(bearing)):
             self.state["eyes"][-1]["bearing"] = bearing % 360
 
+    async def note_enchant_requirement(self, action, snap, error):
+        level = (error.details.get("option") or {}).get("level_required")
+        if type(level) is not int or level <= (snap.status.get("xp_level") or 0):
+            return
+        self.state["enchant_level"] = level
+        active = self.state.get("overworld_work", {}).get("round", {})
+        attempted = active.get("attempted", [])
+        key = overworld_attempt(action)
+        if key in attempted:
+            attempted.remove(key)
+        await self.save()
+
     async def before_dispatch(self, action, snap):
         if action.verify == "route_eye":
             self.state["eyes"].append({"origin": list(snap.pos), "bearing": None})
             await self.save()
 
     async def note_confirmed(self, action):
+        if (self.state.get("stage") == 6 and not self.state.get("lapis_mined_for_obsidian")
+                and action.name == "dig" and action.item == "lapis_lazuli"
+                and action.block in MINERAL_TARGETS["lapis_lazuli"][0]):
+            self.state["lapis_mined_for_obsidian"] = True
+            await self.save()
         if (action.verify == "route_pour" and action.args.get("item") == "water_bucket"
                 and list(action.evidence) == self.state.get("water_placement")):
             self.state["water_poured_at"] = time.time()
@@ -188,11 +233,15 @@ class AchievementRoute:
         if action.purpose in {"route_place", "route_portal_frame"}:
             return (await self.strategy.work_block_reachable(snap, point, renewed=True)
                     and await self.probe.place_check(snap, point, renewed=True, any_support=True, item=action.item))
+        if action.purpose == "route_bed":
+            return await self.bed_site(snap, point, renewed=True)
         if action.purpose == "route_block":
             block = await self.probe.block(snap, point, renewed=True)
             name = block.get("name")
             if name != action.block and not (action.block == "air" and name in AIR):
                 return False
+            if action.verify == "route_wake":
+                return (await self.api.observe("status")).get("is_sleeping") is True
             if action.verify == "route_fill_eye" and (block.get("properties") or {}).get("eye") is not False:
                 return False
             if action.args.get("item") == "bucket" and name in {"water", "lava"}:
@@ -207,6 +256,9 @@ class AchievementRoute:
             if action.verify == "route_pour":
                 return await self.pour_reachable(snap, point, renewed=True)
             return await self.strategy.work_block_reachable(snap, point, renewed=True)
+        if action.purpose == "route_hunt_material":
+            return any(entity["id"] == action.target_entity and math.dist(snap.pos, pos) <= 3
+                       for entity, pos in await self.entities(snap, {action.block}, 4))
         if action.verify in {"route_entity", "route_frame"} or action.purpose == "route_entity_window":
             target = action.args.get("target") or action.args
             result = await self.api.observe("get_entities", {"radius": 4})
@@ -275,6 +327,8 @@ class AchievementRoute:
             return bool(receipt.get("hits"))
         if kind == "route_sleep":
             return receipt.get("slept") is True
+        if kind == "route_wake":
+            return receipt.get("woke") is True
         if kind == "route_fish":
             return any(receipt.get("caught", {}).get(fish, 0) > 0 for fish in
                        ("cod", "salmon", "pufferfish", "tropical_fish"))
@@ -392,22 +446,37 @@ class AchievementRoute:
         dim = snap.scope[2]
         await observe_crossing(self, snap)
         stage = self.state["stage"]
+        if dim == "overworld" and self.state.get("sleep_bed"):
+            if snap.status.get("is_sleeping") is True:
+                return self.choice("起床", await self.wake(snap))
+            self.state.pop("sleep_bed", None)
         if stage > 6 and stage < 13 and self.state.get("outside_island"):
             return []
-        if 6 <= stage < 13 and dim == "overworld" and stage != 11:
+        if 6 <= stage < 13 and dim == "overworld" and stage not in {8, 11}:
             repair = await self.equipment(snap, inv, bag, repair=True)
             if repair:
                 return [("补齐主线装备", repair, 1000)]
-        if stage == 6 and dim == "overworld" and not any(bag[item] for item in ("bucket", "water_bucket", "lava_bucket")):
-            return self.choice("第 6 步 补齐取水工具", await self.need(snap, inv, bag, "bucket"))
         if stage <= 6 and dim == "overworld":
             if stage < 6:
                 if wearing_diamond_armor(inv) or bag["lava_bucket"]:
                     if not bag["lava_bucket"] and (side := await self.underground_lava(snap, bag, done)):
                         return self.choice("矿道内先找岩浆源", side)
-                    if side := await liquids(self, snap, inv, bag, done, opportunistic=True):
-                        return self.choice("沿途岩浆与黑曜石", side)
-                return await self.early(snap, inv, bag, done, scores, remaining)
+                    if bag["lava_bucket"] and (side := await liquids(
+                            self, snap, inv, bag, done, opportunistic=True, lava_only=True)):
+                        return self.choice("沿途处理岩浆桶", side)
+                choices = await self.early(snap, inv, bag, done, scores, remaining)
+                stage = self.state["stage"]
+                if stage < 6:
+                    return choices
+            if not self.state.get("lapis_mined_for_obsidian"):
+                action = await self.strategy.gather(snap, inv, bag, "lapis_lazuli", pick_up=False)
+                if not action and not self.strategy.waiting_for_furnace:
+                    action = await self.scout(snap, surface=True, inventory=inv, bag=bag)
+                return self.choice("第 6 步 先开采青金石", action)
+            if not bag["lapis_lazuli"]:
+                return self.choice("第 6 步 收集青金石", await self.need(snap, inv, bag, "lapis_lazuli"))
+            if not any(bag[item] for item in ("bucket", "water_bucket", "lava_bucket")):
+                return self.choice("第 6 步 补齐取水工具", await self.need(snap, inv, bag, "bucket"))
             if side := await liquids(self, snap, inv, bag, done, opportunistic=False):
                 return [("第 6 步 岩浆桶与黑曜石", side, 1000)]
             if self.state.get("water_placement") and time.time() - self.state.get("water_poured_at", 0) < 2:
@@ -459,9 +528,7 @@ class AchievementRoute:
     async def early(self, snap, inv, bag, done, scores, remaining):
         action = await self.equipment(snap, inv, bag, completed=done)
         if self.state["stage"] >= 6:
-            return self.choice("第 6 步 岩浆桶与黑曜石",
-                               await liquids(self, snap, inv, bag, done, opportunistic=False)
-                               or await self.search_mine_for_lava(snap, inv, bag, done))
+            return []
         if not self.strategy.waiting_for_furnace:
             # Nearby branches are considered before leaving the current location.
             branches = await optional(self, snap, inv, bag, done, scores, remaining, nearby=True)
@@ -527,6 +594,32 @@ class AchievementRoute:
         if nearby:
             return None
         return await self.strategy.move_toward(snap, point, label, detour=True, work_block=True)
+
+    async def wake(self, snap):
+        if bed := self.state.get("sleep_bed"):
+            return await self.interact(snap, tuple(bed["pos"]), bed["block"], "", "睡床后立即起床",
+                                       "route_wake", nearby=True)
+        return None
+
+    async def bed_site(self, snap, point, *, renewed=False):
+        if not await self.strategy.work_block_reachable(snap, point, renewed=renewed):
+            return False
+        # /place aims at the top face under the foot. Avoid diagonal placement, where yaw can select either axis.
+        dx, _, dz = (target + .5 - origin for target, origin in zip(point, snap.pos))
+        if abs(abs(dx) - abs(dz)) < .5:
+            return False
+        head = add(point, 1 if dx > 0 else -1, 0, 0) if abs(dx) > abs(dz) else add(point, 0, 0, 1 if dz > 0 else -1)
+        if cell(snap.pos) in {point, head}:
+            return False
+        for part in (point, head):
+            if not self.probe.inside(snap, part):
+                return False
+            feet, above, support = await asyncio.gather(*(
+                self.probe.block(snap, target, renewed=renewed) for target in
+                (part, add(part, dy=1), add(part, dy=-1))))
+            if not (dry_air(feet) and dry_air(above) and solid_ground(support.get("name")) and not wet_block(support)):
+                return False
+        return True
 
     async def interact(self, snap, point, block, item, summary, verify="route_receipt", *, expected="", nearby=False):
         if self.probe.deferred("interact", point):
@@ -671,30 +764,139 @@ class AchievementRoute:
             return None
         return self.strategy.dig_action(point, block, item, f"开采{block}", stationary=True, purpose=purpose)
 
+    def overworld_missing(self, done, scores):
+        return (OVERWORLD_REQUIRED & scores.keys()) - done
+
+    async def advance_overworld(self, snap, inv, bag, done, scores, remaining, reason):
+        missing = self.overworld_missing(done, scores)
+        work = self.state.get("overworld_work", {})
+        self.state["overworld_exit"] = {"reason": reason, "missing": sorted(missing),
+                                        "last_attempts": work.get("last_attempts", []),
+                                        "last_result": work.get("last_result"),
+                                        "unavailable": {name: self.unavailable[name]
+                                                        for name in sorted(missing & self.unavailable.keys())}}
+        self.state["stage"] = 9
+        await self.save()
+        await self.journal.event("第 8 步结束", **self.state["overworld_exit"])
+        return await self.nether(snap, inv, bag, done, scores, remaining)
+
+    async def advise_overworld(self, snap, bag, needed, work):
+        search = work["round"]
+        if search["advised"]:
+            return
+        search["advised"] = True
+        work["blocked_reason"] = self.strategy.blocked_reason
+        await self.save()
+        if self.overworld_advisor:
+            options = [Candidate("换方向侦察", Action("", {}, f"检查方向 {dx},{dz} 的安全地形", ""), 0)
+                       for dx, dz in CARDINAL]
+            index = await self.overworld_advisor(snap, options, bag, needed, work)
+            if type(index) is int and 0 <= index < len(CARDINAL):
+                search["direction"] = index
+
     async def overworld(self, snap, inv, bag, done, scores, remaining):
         if snap.scope[2] != "overworld" or self.state.get("outside_island"):
             return []
-        if branches := await optional(self, snap, inv, bag, done, scores, remaining):
-            self.state["overworld_scout"] = list(cell(snap.pos))
-            self.state.pop("overworld_scout_started", None)
-            self.state.pop("overworld_scout_blocked", None)
-            return branches
-        if self.mob:
+        if remaining <= 0:
             return []
-        origin = self.state.setdefault("overworld_scout", list(cell(snap.pos)))
+        missing = self.overworld_missing(done, scores)
+        needed = missing - self.unavailable.keys()
+        work = self.state.setdefault("overworld_work", {"rounds": 0, "visited": [], "progress": {}})
         now = time.time()
-        started = self.state.setdefault("overworld_scout_started", now)
-        nether_ready = any(name not in done and name in scores for name in self.state.get("nether_leads", {}))
-        if not nether_ready and math.dist(snap.pos, origin) < 32 and now - started < 90 and remaining > 600:
-            if action := await self.scout(snap, surface=True, bag=bag):
-                self.state.pop("overworld_scout_blocked", None)
-                return self.choice("第 8 步 主世界短程侦察", action)
-            if now - self.state.setdefault("overworld_scout_blocked", now) < 10:
-                self.strategy.blocked_reason = "等待主世界侦察与成就前置重新核对"
+        home = list(cell(snap.pos))
+        if home not in work["visited"]:
+            work["visited"].append(home)
+        if not needed:
+            # Offer a nearby side task once; its failure never holds the stage transition.
+            if not work.get("side_task"):
+                work["side_task"] = True
+                sides = scores.keys() - OVERWORLD_REQUIRED
+                if choices := await optional(self, snap, inv, bag, done, scores, remaining,
+                                             nearby=True, only=sides):
+                    return choices
+            return await self.advance_overworld(snap, inv, bag, done, scores, remaining,
+                                                "确认不可完成" if missing else "必做成就完成")
+        tallies = {name: min(stock(bag, name), limit) for name, limit in OVERWORLD_SUPPLIES.items()}
+        xp_goal = max(3, self.state.get("enchant_level", 1))
+        tallies["经验"] = min(snap.status.get("xp_level", 0) or 0, xp_goal)
+        tallies["经验进度"] = (snap.status.get("xp_progress", 0) or 0) if tallies["经验"] < xp_goal else 0
+        for name, count in bag.items():
+            if name.endswith(("_wool", "_bed")):
+                tallies[name] = min(count, 3 if name.endswith("_wool") else 1)
+        progress = work["progress"]
+        observation = [list(snap.scope), snap.revision]
+        round_state = work.setdefault("round", {"until": now + min(OVERWORLD_ROUND_SECONDS, remaining),
+                                                  "attempted": [], "advised": False, "observation": observation})
+        if "needed" in work and (needed < set(work["needed"])
+                                 or any(count > progress.get(name, 0) for name, count in tallies.items())):
+            work["rounds"] = 0
+            round_state["progress"] = True
+            work.pop("idle_until", None)
+        work["needed"] = sorted(needed)
+        for name, count in tallies.items():
+            if count > progress.get(name, 0):
+                progress[name] = count
+        def accept(action):
+            return overworld_attempt(action) not in round_state["attempted"]
+
+        if now < round_state["until"]:
+            idle_until = work.get("idle_until")
+            if idle_until is not None and (now < idle_until or observation == round_state.get("observation")):
+                self.strategy.blocked_reason = "等待主世界成就前置重新核对"
                 return []
-        self.state.pop("overworld_scout_blocked", None)
-        self.state["stage"] = 9
-        return await self.nether(snap, inv, bag, done, scores, remaining)
+            recheck = work.pop("idle_until", None) is not None
+            choices = await optional(self, snap, inv, bag, done, scores, remaining, only=needed, accept=accept)
+            if not choices:
+                choices = await optional(self, snap, inv, bag, done, scores, remaining,
+                                         only=needed, accept=accept, proactive=True)
+            if not choices and not self.mob:
+                choices = await optional(self, snap, inv, bag, done, scores, remaining,
+                                         only=scores.keys() - OVERWORLD_REQUIRED, accept=accept, proactive=True)
+            if choices:
+                self.mob = None
+                action = choices[0][1]
+                key = overworld_attempt(action)
+                round_state["attempted"].append(key)
+                if (choices[0][0] in needed and action.verify in {"route_entity", "route_sleep", "route_enchant", "route_fish"}
+                        and key not in work.setdefault("reachable", [])):
+                    work["reachable"].append(key)
+                    work["rounds"] = 0
+                    round_state["progress"] = True
+                return choices
+            if self.mob:
+                return []
+            await self.advise_overworld(snap, bag, needed, work)
+            directions = CARDINAL[work["rounds"]:] + CARDINAL[:work["rounds"]]
+            if (index := round_state.get("direction")) is not None:
+                direction = CARDINAL[index]
+                directions = (direction, *(other for other in directions if other != direction))
+            visited = {tuple(point) for point in work["visited"]}
+            for direction in directions:
+                if action := await self.scout(snap, surface=True, inventory=inv, bag=bag,
+                                              direction=direction, avoid=visited):
+                    if accept(action):
+                        round_state["attempted"].append(overworld_attempt(action))
+                        return self.choice("第 8 步 搜寻成就前置", action)
+            if not recheck and time.time() < round_state["until"]:
+                round_state["observation"] = observation
+                work["idle_until"] = min(round_state["until"], time.time() + OVERWORLD_RECHECK_SECONDS)
+                return []
+        if observation == round_state.get("observation"):
+            self.strategy.blocked_reason = "等待新的主世界观测"
+            return []
+        if not round_state.get("progress"):
+            await self.advise_overworld(snap, bag, needed, work)
+        work.pop("round", None)
+        work.pop("idle_until", None)
+        if round_state.get("progress"):
+            return []
+        work["rounds"] += 1
+        work["last_attempts"] = round_state["attempted"][-8:]
+        await self.journal.event("主世界成就卡关", 轮数=work["rounds"], 缺项=sorted(needed),
+                                 尝试=work["last_attempts"])
+        if work["rounds"] >= OVERWORLD_STALLED_ROUNDS:
+            return await self.advance_overworld(snap, inv, bag, done, scores, remaining, "连续三轮无进展")
+        return []
 
     @staticmethod
     def blaze_needed(bag):

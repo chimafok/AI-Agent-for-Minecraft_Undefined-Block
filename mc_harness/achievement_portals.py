@@ -171,7 +171,7 @@ async def pour_obsidian(route, snap, inv, bag, lava, terrain, *, opportunistic, 
     return None
 
 
-async def liquids(route, snap, inv, bag, done, *, opportunistic, reserve=OBSIDIAN_RESERVE):
+async def liquids(route, snap, inv, bag, done, *, opportunistic, reserve=OBSIDIAN_RESERVE, lava_only=False):
     route.state.pop("obsidian_advance", None)
     if bag["lava_bucket"]:
         route.state["lava_banked"] = True
@@ -185,6 +185,8 @@ async def liquids(route, snap, inv, bag, done, *, opportunistic, reserve=OBSIDIA
             route.state["lava_retained"] = True
         if not (bag["bucket"] or bag["water_bucket"]):
             return await route.need(snap, inv, bag, "bucket")
+    if lava_only:
+        return None
     pending = route.state.get("water_placement")
     if pending and (bag["bucket"] or bag["water_bucket"]):
         point = tuple(pending)

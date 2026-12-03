@@ -9,17 +9,19 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from mc_harness.actions import Action
-from mc_harness.achievement_branches import enchant, fish, lodestone, optional
+from mc_harness.achievement_branches import enchant, fish, lodestone, optional, sleep
 from mc_harness.achievement_end import gateway, locate_eyes, stronghold
 from mc_harness.achievement_portals import (
     build_portal, collect_water, dismantle, first_round_trip, gravel, liquids, mine_obsidian, place, portal_layout,
     portal_travel,
 )
-from mc_harness.achievement_route import AchievementRoute
+from mc_harness.achievement_route import AchievementRoute, overworld_attempt
 from mc_harness.achievement_rules import (
-    BREED_ANIMAL, DIAMOND_ARMOR, ENCHANT, ENTER_END, IRON_ARMOR, LAVA_BUCKET, LODESTONE, STRONGHOLD, UPGRADE_TOOLS,
+    BREED_ANIMAL, BUCKET_FISH, DIAMOND_ARMOR, ENCHANT, ENTER_END, IRON_ARMOR, LAVA_BUCKET, LODESTONE, PLANT, SLEEP, STRONGHOLD,
+    UPGRADE_TOOLS,
 )
 from mc_harness.execution import Executor
+from mc_harness.api import GameError
 from mc_harness.inventory import stock
 from mc_harness.journal import Journal
 from mc_harness.navigation import Terrain
@@ -105,7 +107,7 @@ class AchievementRouteTests(unittest.IsolatedAsyncioTestCase):
         await self.route.load()
 
     def snapshot(self, dimension="overworld", pos=(0.5, 64, 0.5), session=1, **status):
-        snap = SimpleNamespace(scope=(session, "server", dimension, 0), pos=pos,
+        snap = SimpleNamespace(scope=(session, "server", dimension, 0), pos=pos, revision=1,
                                status={"on_ground": True, "health": 20, **status}, hostiles=())
         self.probe.enter(snap)
         self.route.enter(snap)
@@ -397,7 +399,7 @@ class AchievementRouteTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stage_six_extends_the_same_underground_heading_and_rescans(self):
         snap = self.snapshot(pos=(2.5, 64, .5))
-        self.route.state["stage"] = 6
+        self.route.state.update(stage=6, lapis_mined_for_obsidian=True)
         self.strategy.mine_exit.entrance = (0, 64, 0)
         self.strategy.passage_rooms.add((2, 64, 0))
         self.world.set((2, 66, 0), "stone")
@@ -408,7 +410,7 @@ class AchievementRouteTests(unittest.IsolatedAsyncioTestCase):
         first = Action("dig", {}, "extend", "dig", evidence=(3, 65, 0))
         self.strategy.continue_mining_passage = AsyncMock(return_value=first)
         inventory = {"armor": {slot: {"name": item} for slot, _, item in DIAMOND_ARMOR}}
-        bag = Counter(diamond_pickaxe=1, diamond_sword=1, bucket=1, diamond=2)
+        bag = Counter(diamond_pickaxe=1, diamond_sword=1, bucket=1, diamond=2, lapis_lazuli=1)
         choices = await self.route.candidates(snap, inventory, bag, set(), {}, 600)
         self.assertEqual(choices[0][1], first)
         self.assertEqual(self.strategy.continue_mining_passage.await_args.kwargs["step"].landing, (3, 64, 0))
@@ -430,13 +432,13 @@ class AchievementRouteTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(height=height):
                 snap = self.snapshot(pos=(.5, height, .5))
                 self.world.set((0, height + 2, 0), "stone")
-                self.route.state["stage"] = 6
+                self.route.state.update(stage=6, lapis_mined_for_obsidian=True)
                 self.route.state["lava_heading"] = [1, 0]
                 descent = Action("move_to", {}, "descend", "move", evidence=(1, height - 1, 0))
                 self.strategy.descend = AsyncMock(return_value=descent)
                 self.strategy.continue_mining_passage = AsyncMock(return_value=None)
                 inventory = {"armor": {slot: {"name": item} for slot, _, item in DIAMOND_ARMOR}}
-                bag = Counter(diamond_pickaxe=1, diamond_sword=1, bucket=1)
+                bag = Counter(diamond_pickaxe=1, diamond_sword=1, bucket=1, lapis_lazuli=1)
                 self.world.calls.clear()
 
                 choices = await self.route.candidates(snap, inventory, bag, set(), {}, 600)
@@ -462,12 +464,12 @@ class AchievementRouteTests(unittest.IsolatedAsyncioTestCase):
         self.world.set((6, 64, 0), "lava", level=0)
         self.world.set((6, 65, 0), "stone")
         self.set_lava_compartment(source, (70, 65, 0))
-        self.route.state["stage"] = 6
+        self.route.state.update(stage=6, lapis_mined_for_obsidian=True)
         self.strategy.continue_mining_passage = AsyncMock()
         approach = Action("dig", {}, "toward lava", "dig", evidence=(1, 65, 0))
         self.strategy.plan_mining_approach = AsyncMock(return_value=approach)
         inventory = {"armor": {slot: {"name": item} for slot, _, item in DIAMOND_ARMOR}}
-        bag = Counter(diamond_pickaxe=1, diamond_sword=1, bucket=1)
+        bag = Counter(diamond_pickaxe=1, diamond_sword=1, bucket=1, lapis_lazuli=1)
 
         choices = await self.route.candidates(snap, inventory, bag, set(), {}, 600)
         self.assertEqual(choices[0][1], approach)
@@ -479,12 +481,12 @@ class AchievementRouteTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stage_six_descends_without_scanning_an_exposed_surface_lava_pool(self):
         snap = self.snapshot()
-        self.route.state["stage"] = 6
+        self.route.state.update(stage=6, lapis_mined_for_obsidian=True)
         self.world.set((2, 64, 0), "lava", level=0)
         descent = Action("move_to", {}, "descend", "move", evidence=(1, 63, 0))
         self.strategy.descend = AsyncMock(return_value=descent)
         inventory = {"armor": {slot: {"name": item} for slot, _, item in DIAMOND_ARMOR}}
-        bag = Counter(diamond_pickaxe=1, diamond_sword=1, bucket=1)
+        bag = Counter(diamond_pickaxe=1, diamond_sword=1, bucket=1, lapis_lazuli=1)
         choices = await self.route.candidates(snap, inventory, bag, set(), {}, 600)
         self.assertEqual(choices[0][1], descent)
         self.assertFalse(any(name == "find_blocks" and args["types"] == ["lava"]
@@ -494,7 +496,7 @@ class AchievementRouteTests(unittest.IsolatedAsyncioTestCase):
         home, landing = (0, -49, 0), (1, -49, 0)
         pos = (0.5, -49, 0.5)
         self.snapshot(pos=pos)
-        self.route.state["stage"] = 6
+        self.route.state.update(stage=6, lapis_mined_for_obsidian=True)
         await self.route.save()
         self.route = AchievementRoute(self.strategy, self.journal)
         await self.route.load()
@@ -509,7 +511,7 @@ class AchievementRouteTests(unittest.IsolatedAsyncioTestCase):
         for point in ((1, -51, 0), (-1, -51, 0), (0, -51, 1), (0, -51, -1)):
             self.world.set(point, "lava", level=1)
         inventory = {"armor": {slot: {"name": item} for slot, _, item in DIAMOND_ARMOR}}
-        bag = Counter(diamond_pickaxe=1, diamond_sword=1, bucket=1, cobbled_deepslate=8)
+        bag = Counter(diamond_pickaxe=1, diamond_sword=1, bucket=1, cobbled_deepslate=8, lapis_lazuli=1)
 
         steps = [("place", floor), *(("dig", point) for point in body), ("move_to", landing)]
         for name, point in steps:
@@ -536,9 +538,9 @@ class AchievementRouteTests(unittest.IsolatedAsyncioTestCase):
             self.world.set((0, y, 1), "stone")
         self.set_lava_compartment((0, 63, 6), (0, 64, 5))
         self.strategy.resource_route = AsyncMock(return_value=None)
-        self.route.state.update(stage=6, lava_heading=[1, 0])
+        self.route.state.update(stage=6, lava_heading=[1, 0], lapis_mined_for_obsidian=True)
         inventory = {"armor": {slot: {"name": item} for slot, _, item in DIAMOND_ARMOR}}
-        bag = Counter(diamond_pickaxe=1, diamond_sword=1, bucket=1)
+        bag = Counter(diamond_pickaxe=1, diamond_sword=1, bucket=1, lapis_lazuli=1)
 
         mineral_step = MiningPassage((0, 64, 0), (0, 64, 1))
         self.assertEqual((await self.strategy.passage_work(snap, mineral_step))[1], "place")
@@ -1189,11 +1191,50 @@ class AchievementRouteTests(unittest.IsolatedAsyncioTestCase):
         self.world.set((x * 2, y, z * 2), "stone")
         self.assertFalse(await self.route.precheck(action, snap))
 
+    async def test_stage_six_requires_mining_lapis_before_obsidian(self):
+        snap = self.snapshot()
+        self.route.state["stage"] = 5
+        inventory = {"armor": {slot: {"name": item} for slot, _, item in DIAMOND_ARMOR},
+                     "offhand": {"name": "shield"}}
+        bag = Counter(iron_pickaxe=1, diamond_pickaxe=1, diamond_sword=1, diamond=2, bucket=2,
+                      lapis_lazuli=1)
+        lapis = Action("dig", {}, "采青金石", "break_block", "lapis_lazuli", block="deepslate_lapis_ore")
+        obsidian = Action("dig", {}, "采黑曜石", "break_block", "obsidian", block="obsidian")
+        self.strategy.gather = AsyncMock(return_value=lapis)
+        with patch("mc_harness.achievement_route.liquids", new=AsyncMock(return_value=obsidian)) as liquids_plan:
+            choices = await self.route.candidates(snap, inventory, bag, {LAVA_BUCKET}, {}, 600)
+            self.assertEqual(choices[0][1], lapis)
+            self.assertEqual(self.route.state["stage"], 6)
+            self.strategy.gather.assert_awaited_once_with(snap, inventory, bag, "lapis_lazuli", pick_up=False)
+            liquids_plan.assert_not_awaited()
+
+            retreat = Action("move_to", {}, "沿已走過的礦道找礦", "move", evidence=(0, 65, 0))
+            self.strategy.gather.return_value = None
+            self.route.scout = AsyncMock(return_value=retreat)
+            choices = await self.route.candidates(snap, inventory, bag, {LAVA_BUCKET}, {}, 600)
+            self.assertEqual(choices[0][1], retreat)
+            self.route.scout.assert_awaited_once_with(snap, surface=True, inventory=inventory, bag=bag)
+
+            await self.route.note_confirmed(Action("move_to", {}, "拾取青金石", "gain", "lapis_lazuli"))
+            self.assertNotIn("lapis_mined_for_obsidian", self.route.state)
+            await self.route.note_confirmed(lapis)
+            self.assertTrue((await self.journal.achievement_checkpoint())["lapis_mined_for_obsidian"])
+
+            bag["lapis_lazuli"] = 0
+            await self.route.candidates(snap, inventory, bag, {LAVA_BUCKET}, {}, 600)
+            self.strategy.need.assert_awaited_once_with(snap, inventory, bag, "lapis_lazuli", 1)
+            liquids_plan.assert_not_awaited()
+
+            bag["lapis_lazuli"] = 1
+            choices = await self.route.candidates(snap, inventory, bag, {LAVA_BUCKET}, {}, 600)
+            self.assertEqual(choices[0][1], obsidian)
+            liquids_plan.assert_awaited_once()
+
     async def test_stage_six_waits_for_fourteen_obsidian_before_starting_portal(self):
         snap = self.snapshot()
-        self.route.state["stage"] = 6
+        self.route.state.update(stage=6, lapis_mined_for_obsidian=True)
         inventory = {"armor": {slot: {"name": item} for slot, _, item in DIAMOND_ARMOR}}
-        bag = Counter(obsidian=13, bucket=1, diamond_pickaxe=1, diamond_sword=1)
+        bag = Counter(obsidian=13, bucket=1, diamond_pickaxe=1, diamond_sword=1, lapis_lazuli=1)
         self.route.search_mine_for_lava = AsyncMock(return_value=None)
         with patch("mc_harness.achievement_route.first_round_trip", new=AsyncMock(return_value=None)) as trip:
             await self.route.candidates(snap, inventory, bag, {LAVA_BUCKET}, {}, 600)
@@ -1436,18 +1477,95 @@ class AchievementRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.route.pour_reachable(snap, point))
         self.assertTrue(await self.route.pour_reachable(snap, point, origin=(1.5, 64, 2.5)))
 
-    async def test_overworld_short_scout_allows_a_transient_planning_gap(self):
+    async def test_overworld_consults_once_per_round_and_advances_after_three_fresh_stalls(self):
         snap = self.snapshot()
         self.route.state["stage"] = 8
         self.route.scout = AsyncMock(return_value=None)
         self.route.nether = AsyncMock(return_value=[])
-        await self.route.overworld(snap, {}, Counter(), set(), {}, 1000)
-        self.assertEqual(self.route.state["stage"], 8)
-        self.route.nether.assert_not_awaited()
-        self.route.state["overworld_scout_blocked"] -= 11
-        await self.route.overworld(snap, {}, Counter(), set(), {}, 1000)
+        self.route.overworld_advisor = AsyncMock(return_value=None)
+        with patch("mc_harness.achievement_route.optional", AsyncMock(return_value=[])):
+            for round_number in range(3):
+                await self.route.overworld(snap, {}, Counter(), set(), {ENCHANT: 30}, 1000)
+                work = self.route.state["overworld_work"]
+                work["idle_until"] = 0.01
+                await self.route.overworld(snap, {}, Counter(), set(), {ENCHANT: 30}, 1000)
+                self.assertEqual(work["rounds"], round_number)
+                self.assertEqual(self.route.overworld_advisor.await_count, round_number + 1)
+                self.route.nether.assert_not_awaited()
+                snap.revision += 1
+                await self.route.overworld(snap, {}, Counter(), set(), {ENCHANT: 30}, 1000)
+                self.assertEqual(work["rounds"], round_number + 1)
         self.assertEqual(self.route.state["stage"], 9)
         self.route.nether.assert_awaited_once()
+        checkpoint = await self.journal.achievement_checkpoint()
+        self.assertEqual(checkpoint["overworld_exit"]["missing"], [ENCHANT])
+
+    async def test_overworld_prerequisite_progress_breaks_the_streak(self):
+        snap = self.snapshot()
+        self.route.state["stage"] = 8
+        self.route.scout = AsyncMock(return_value=None)
+        self.route.nether = AsyncMock(return_value=[])
+        scores = {ENCHANT: 30}
+        with patch("mc_harness.achievement_route.optional", AsyncMock(return_value=[])):
+            await self.route.overworld(snap, {}, Counter(), set(), scores, 1000)
+            work = self.route.state["overworld_work"]
+            work["idle_until"] = 0.01
+            snap.revision += 1
+            await self.route.overworld(snap, {}, Counter(), set(), scores, 1000)
+            self.assertEqual(work["rounds"], 1)
+            await self.route.overworld(snap, {}, Counter(), set(), scores, 1000)
+            work["round"]["until"] = 0.01
+            snap.revision += 1
+            await self.route.overworld(snap, {}, Counter(lapis_lazuli=1), set(), scores, 1000)
+        self.assertEqual(work["rounds"], 0)
+        self.assertEqual(self.route.state["stage"], 8)
+
+    async def test_overworld_only_skips_an_explicitly_unavailable_missing_advancement(self):
+        snap = self.snapshot()
+        self.route.state["stage"] = 8
+        self.route.unavailable = {SLEEP: "场次禁用床"}
+        self.route.nether = AsyncMock(return_value=[])
+        await self.route.overworld(snap, {}, Counter(), {ENCHANT}, {ENCHANT: 30, SLEEP: 5}, 1000)
+        self.assertEqual(self.route.state["stage"], 9)
+        self.assertEqual(self.route.state["overworld_exit"]["unavailable"], self.route.unavailable)
+
+    async def test_overworld_bucket_fish_does_not_hold_the_stage_gate(self):
+        snap = self.snapshot()
+        self.route.state["stage"] = 8
+        self.route.nether = AsyncMock(return_value=[])
+        self.route.overworld_advisor = AsyncMock()
+        await self.route.overworld(snap, {}, Counter(), {PLANT}, {PLANT: 5, BUCKET_FISH: 15}, 1000)
+        self.assertEqual(self.route.state["stage"], 9)
+        self.assertEqual(self.route.state["overworld_exit"]["missing"], [])
+        self.route.overworld_advisor.assert_not_awaited()
+
+    async def test_overworld_can_till_and_plant_the_same_block_in_a_round(self):
+        snap = self.snapshot()
+        self.route.state["stage"] = 8
+        point = (2, 64, 0)
+        self.world.set(point, "dirt")
+        bag = Counter(wheat_seeds=1, wooden_hoe=1)
+        first = await self.route.overworld(snap, {}, bag, set(), {PLANT: 5}, 1000)
+        self.assertEqual(first[0][1].args["item"], "wooden_hoe")
+        self.world.set(point, "farmland")
+        self.probe.invalidate()
+        snap.revision += 1
+        second = await self.route.overworld(snap, {}, bag, set(), {PLANT: 5}, 1000)
+        self.assertEqual(second[0][1].args["item"], "wheat_seeds")
+
+    async def test_stage_eight_can_prepare_a_bed_by_day_then_wake_after_sleeping(self):
+        snap = self.snapshot(is_day=True)
+        bed = await sleep(self.route, snap, False, {}, Counter(white_bed=1), proactive=True)
+        self.assertEqual(bed.purpose, "route_bed")
+        self.world.set(bed.evidence, "white_bed")
+        snap.status["is_day"] = False
+        action = await sleep(self.route, snap, False)
+        self.assertEqual(action.verify, "route_sleep")
+        self.route.note_receipt(action, {"slept": True}, snap)
+        wake = await self.route.wake(snap)
+        self.assertEqual((wake.verify, wake.args), ("route_wake", action.args))
+        self.route.note_receipt(wake, {"woke": True}, snap)
+        self.assertIsNone(await self.route.wake(snap))
 
     async def test_old_nether_portal_invalid_after_verified_salvage(self):
         snap = self.snapshot("nether")
@@ -1539,6 +1657,44 @@ class AchievementRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await optional(self.route, snap, inventory, bag, set(), {ENCHANT: 30}, 30), [])
         self.assertEqual(await optional(self.route, snap, inventory, bag, {ENCHANT}, {ENCHANT: 30}, 600), [])
         self.assertEqual((await optional(self.route, snap, inventory, bag, set(), {ENCHANT: 30}, 600))[0][0], ENCHANT)
+
+    async def test_enchant_prefers_diamond_gear_and_skips_shields(self):
+        snap = self.snapshot(xp_level=4)
+        self.world.set((2, 64, 0), "enchanting_table")
+        self.world.set((0, 64, 2), "anvil")
+        shield = {"name": "shield", "count": 1}
+        book = {"name": "enchanted_book", "count": 1, "enchantments": [{"name": "mending", "level": 1}]}
+        iron = {"name": "iron_pickaxe", "count": 1}
+        boots = {"name": "diamond_boots", "count": 1}
+        diamond = {"name": "diamond_pickaxe", "count": 1}
+        enchanted_diamond = {**diamond, "enchantments": [{"name": "efficiency", "level": 1}]}
+        for items, expected in (([shield, book, iron, boots, diamond], "diamond_pickaxe"),
+                                ([shield, book, iron, boots, enchanted_diamond], "diamond_boots"),
+                                ([shield, book, iron, enchanted_diamond], "iron_pickaxe")):
+            with self.subTest(expected=expected):
+                action = await enchant(self.route, snap, {"items": items}, Counter(lapis_lazuli=1))
+                self.assertEqual(action.block, "enchanting_table")
+                self.assertEqual(action.args["ops"][0]["item"], expected)
+
+        action = await enchant(self.route, snap, {"items": [shield, book]}, Counter(lapis_lazuli=1), proactive=True)
+        self.assertEqual(action.item, "stone_pickaxe")
+
+    async def test_enchant_retries_after_reaching_the_level_reported_by_the_table(self):
+        snap = self.snapshot(xp_level=1)
+        self.world.set((2, 64, 0), "enchanting_table")
+        inventory = {"items": [{"name": "diamond_sword", "count": 1}]}
+        bag = Counter(diamond_sword=1, lapis_lazuli=1)
+        action = await enchant(self.route, snap, inventory, bag)
+        active = {"until": time.time() + 25, "attempted": [overworld_attempt(action)], "advised": False}
+        self.route.state.update(stage=8, overworld_work={"round": active, "rounds": 0, "visited": [], "progress": {}})
+        error = GameError("option_unavailable", details={"option": {"level_required": 2}})
+        await self.route.note_enchant_requirement(action, snap, error)
+
+        self.assertEqual(active["attempted"], [])
+        self.assertIsNone(await enchant(self.route, snap, inventory, bag))
+        ready = self.snapshot(xp_level=2)
+        choices = await self.route.overworld(ready, inventory, bag, set(), {ENCHANT: 30}, 200)
+        self.assertEqual(choices[0][1], action)
 
     async def test_scoring_uses_server_completion_in_window_and_deduplicates(self):
         observer = Observer(self.world)

@@ -4,7 +4,7 @@ import time
 from collections import Counter
 from dataclasses import dataclass, replace
 
-from .achievement_rules import IRON_ARMOR, UPGRADE_TOOLS
+from .achievement_rules import COLORS, IRON_ARMOR, UPGRADE_TOOLS
 from .actions import FOOD_SUPPLY, INVENTORY_CLEANUP, PASSAGE_SHELL_CLEARANCE, Action
 from .api import GameError
 from .drops import collectible_drops
@@ -81,6 +81,7 @@ SMELTS = {"iron_ingot": "raw_iron", "charcoal": "@log",
           **{cooked: raw for raw, cooked in COOKED_MEAT.items()}}
 RECIPES = {
     **{wood + "_planks": (4, {wood + "_log": 1}, False) for wood in WOODS},
+    **{color + "_bed": (1, {"@planks": 3, color + "_wool": 3}, True) for color in COLORS},
     "stick": (4, {"@planks": 2}, False),
     "crafting_table": (1, {"@planks": 4}, False),
     "wooden_pickaxe": (1, {"@planks": 3, "stick": 2}, True),
@@ -124,6 +125,8 @@ GATHER = {
     "@stone": (STONE, 1),
     **MINERAL_TARGETS,
     "wheat": ({"wheat"}, 0),
+    "wheat_seeds": ({"short_grass", "tall_grass"}, 0),
+    "carrot": ({"carrots"}, 0),
     "sugar_cane": ({"sugar_cane"}, 0),
 }
 ROUTES = {
@@ -1982,7 +1985,7 @@ class Strategy:
         elif indexed_stone:
             hits, _ = await self.probe.ore_candidates(snap, types)
         else:
-            hits = await self.probe.visible(snap, types, extra={"mature": True} if item == "wheat" else None,
+            hits = await self.probe.visible(snap, types, extra={"mature": True} if item in {"wheat", "carrot"} else None,
                                             radius=16 if item == "@planks" else None)
 
         approaches = []

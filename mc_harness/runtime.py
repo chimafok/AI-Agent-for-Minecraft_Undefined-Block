@@ -42,7 +42,7 @@ def timestamp(value):
 class Runtime:
     def __init__(self, api, observer, probe, journal, *, advisor=None, goal=None, advancement=None, goal_mob=None,
                  conditional=(), logger=print, from_empty=False,
-                 buried_routes=True, continuous_approach=True, competition_route=False):
+                 buried_routes=True, continuous_approach=True, competition_route=False, unavailable_achievements=None):
         self.api = api
         self.observer = observer
         observer.hostile_radius = max(observer.hostile_radius, IMMEDIATE_THREAT_RADIUS + MINING_SHELTER_STAND_STEPS)
@@ -58,7 +58,8 @@ class Runtime:
         self.strategy = Strategy(api, probe, allow_pickup=not from_empty, buried_routes=buried_routes,
                                  enclosed_mining=True, continuous_approach=continuous_approach)
         self.combat = Combat(probe, self.strategy, goal_mob)
-        self.route = AchievementRoute(self.strategy, journal) if competition_route else None
+        self.route = (AchievementRoute(self.strategy, journal, unavailable=unavailable_achievements)
+                      if competition_route else None)
         if self.route:
             self.probe.shared_dimensions.add("end")
         self.executor = Executor(api, observer, probe, journal, self.strategy, combat=self.combat,
@@ -337,6 +338,20 @@ class Runtime:
         if self.advisor and not self.goal_mob:
             planner = HybridPlanner(self.advisor, self.strategy, observer, self.journal, self.points,
                                     goal=self.goal, logger=self.logger)
+            if self.route:
+                async def advise_overworld(snap, options, bag, needed, work):
+                    prompt = (f"主世界第 8 步卡住。未完成：{', '.join(sorted(needed))}。"
+                              f"当前位置：{cell(snap.pos)}，白天：{snap.status.get('is_day')}。"
+                              f"已查位置：{work['visited'][-12:]}。卡住原因：{work['blocked_reason']}。"
+                              f"上一动作结果：{work.get('last_result')}。本轮已尝试：{work['round']['attempted'][-8:]}。"
+                              "选择下一次安全侦察的方向。")
+                    seconds = work["round"]["until"] - time.time()
+                    round_deadline = time.monotonic() + (seconds if seconds > 0 else 3)
+                    choice = await planner.ask(snap, observer.danger, min(deadline, round_deadline), options,
+                                               bag=bag, prompt=prompt)
+                    return choice[0] if choice and choice[1] == "模型" else None
+
+                self.route.overworld_advisor = advise_overworld
         try:
             await self.journal.event("启动", 模式="定向" if self.goal or self.advancement or self.goal_mob else "计分")
             if self.probe.cube_batch and not self.goal_mob:
@@ -639,7 +654,9 @@ class Runtime:
                         await self.sync_progress(current, start, finish)
                     except GameError as exc:
                         await self.journal.event("进度观察失败", **exc.log_fields())
-                    if self.route and self.progress_scope != current.scope:
+                    stage_eight = self.route is not None and self.route.state.get("stage") == 8
+                    if self.route and (self.progress_scope != current.scope
+                                       or (stage_eight and time.monotonic() - self.last_progress >= 5)):
                         await self.report_wait("等待当前世界的服务器成就清单", current)
                         await asyncio.sleep(0.3)
                         continue
@@ -720,18 +737,26 @@ class Runtime:
                             continue
                     compare_advancements = (planner is not None and not (self.route or self.goal or self.advancement)
                                             and self.progress_scope == current.scope)
-                    candidates = await self.plan_while_safe(current, serial, self.strategy.candidates(
+                    work = self.strategy.candidates(
                         current, inventory, self.completed, self.points, goal=self.goal,
                         advancement=self.advancement, elapsed=time.time() - start, remaining=remaining,
                         compare_mining_targets=self.goal is not None and self.advisor is not None,
                         preferred_advancement=planner.preferred_advancement if planner else None,
                         compare_advancements=compare_advancements, shared_iron=planner.shared_iron if planner else 0,
-                        achievement_route=self.route, allow_supplies=executor.can_start_supply(current)))
+                        achievement_route=self.route, allow_supplies=executor.can_start_supply(current))
+                    try:
+                        if stage_eight:
+                            work = asyncio.wait_for(work, max(0, deadline - time.monotonic()))
+                        candidates = await self.plan_while_safe(current, serial, work)
+                    except TimeoutError:
+                        if time.monotonic() >= deadline:
+                            break
+                        raise
                     if candidates is None:
                         continue
                     if self.route:
                         await self.route.save()
-                    if planner:
+                    if planner and (candidates or not stage_eight):
                         decision = await planner.select(
                             current, inventory, bag, candidates, compare_advancements, serial, deadline)
                         if decision is None:
@@ -779,8 +804,16 @@ class Runtime:
                         await asyncio.sleep(0.07)
                         continue
                     await self.report_decision(selected.objective, selected.action, source)
-                    result = await executor.perform(selected.action, current, inventory, deadline,
+                    action_deadline = deadline
+                    if stage_eight and self.route.state["stage"] == 8:
+                        window = self.route.state.get("overworld_work", {}).get("round")
+                        if window and selected.action.verify != "route_wake":
+                            action_deadline = min(deadline, time.monotonic() + window["until"] - time.time())
+                    result = await executor.perform(selected.action, current, inventory, action_deadline,
                                                     expected_danger=serial)
+                    if stage_eight and self.route.state["stage"] == 8:
+                        if route_work := self.route.state.get("overworld_work"):
+                            route_work["last_result"] = {"action": selected.action.summary, "result": result}
                     if planner:
                         planner.record_result(selected, result, current, bag)
                     if result == "success":
@@ -810,12 +843,19 @@ class Runtime:
                 outcome = "时间到：矿道底板尚未恢复"
             if self.goal_mob and combat.kill and outcome == "时间到":
                 outcome = "击杀待确认"
+            final_progress_checked = False
             if observer.usable(snap) and not self.goal_mob:
                 self.last_progress = 0
                 try:
                     await self.sync_progress(snap, start, finish)
                 except GameError:
                     pass
+                final_progress_checked = self.last_progress != 0
+            if self.route and (self.route.state.get("stage") == 8 or self.route.state.get("overworld_exit")):
+                await self.journal.event("主世界成就结算",
+                                         缺项=sorted(self.route.overworld_missing(self.completed, self.points)),
+                                         转进=self.route.state.get("overworld_exit"),
+                                         进度待核对=not final_progress_checked)
             return outcome
         except asyncio.CancelledError:
             outcome = "手动停止"

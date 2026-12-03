@@ -244,7 +244,7 @@ class Executor:
     def intentional(self, action):
         return (self.combat is not None and not action.emergency and not action.food_supply
                 and action.target_entity is not None
-                and action.purpose != "route_item_frame")
+                and action.purpose not in {"route_item_frame", "route_hunt_material"})
 
     def threatened(self, action, snap, serial, *, in_flight=False):
         if self.combat and action.purpose == "engagement_weapon":
@@ -651,6 +651,11 @@ class Executor:
     async def perform(self, action, snap, inventory, deadline, *, expected_danger=None):
         serial = self.observer.danger if expected_danger is None else expected_danger
         result = await self._perform(action, snap, inventory, deadline, expected_danger=serial)
+        if action.verify == "route_sleep" and result == "success" and self.achievement_route:
+            latest = self.observer.latest
+            if (self.observer.usable(latest) and latest.scope == snap.scope
+                    and (wake := await self.achievement_route.wake(latest))):
+                await self._perform(wake, latest, inventory, deadline, expected_danger=serial)
         if action.food_supply and action.verify == "food" and result in {"success", "failed"}:
             await self.restore_food_hand(action, snap, inventory, result, deadline, serial)
         return result
@@ -777,6 +782,8 @@ class Executor:
                 error = GameError("action_timeout", unknown=True)
             except GameError as exc:
                 error = exc
+                if self.achievement_route and action.verify == "route_enchant" and exc.code == "option_unavailable":
+                    await self.achievement_route.note_enchant_requirement(action, snap, exc)
             observed_after = self.observer.clock()
             if self.achievement_route and response:
                 self.achievement_route.note_receipt(action, response, snap)
