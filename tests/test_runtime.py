@@ -2300,7 +2300,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         strategy.record_mined_drop(candidate.action, 3)
         self.assertEqual(await strategy.candidates(snap, inventory, set(), {}), [])
 
-    async def test_vanilla_minerals_use_the_right_drops_and_copper_skips_adjacent_collection(self):
+    async def test_vanilla_minerals_use_the_right_drops_and_follow_their_vein_rules(self):
         first, second, mixed = (1, 65, 0), (1, 64, 0), (1, 64, 1)
         air = {(0, 64, 0), (0, 65, 0), first}
         families = (
@@ -2347,7 +2347,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 strategy.record_mined_drop(opened, 3)
 
                 candidates = await strategy.candidates(snap, inventory, set(), {})
-                if item == "raw_copper":
+                if item in {"raw_copper", "redstone", "quartz"}:
                     self.assertEqual(candidates, [])
                     self.assertFalse(strategy.vein_frontier)
                     continue
@@ -2439,7 +2439,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(strategy.has_vein_work(snap))
         inventory = {"held": {"name": "iron_pickaxe"}}
         bag = Counter(iron_pickaxe=1, coal=32)
-        await strategy.queue_passage_side_ores(snap, bag)
+        await strategy.queue_passage_ores(snap, bag)
         self.assertEqual(strategy.vein_item, "raw_iron")
         self.assertEqual(strategy.vein_frontier, {iron})
         self.assertFalse(strategy.pending_veins)
@@ -2447,7 +2447,71 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((action.name, action.evidence, action.purpose), ("dig", iron, "vein_collection"))
         self.assertTrue(await Executor(api, observer, probe, None, strategy).precheck(action, snap))
         strategy.record_passage_action(entry, stand_position(home))
-        self.assertFalse(strategy.passage_sides)
+        self.assertFalse(strategy.passage_ore_sites)
+
+    async def test_new_descending_step_mines_lapis_from_its_roof_and_replaces_its_floor(self):
+        upper, lower = (0, 64, 0), (1, 63, 0)
+        body, floor, _, (roof,), _ = MiningPassage(upper, lower).layout()
+        above = (roof[0], roof[1] + 1, roof[2])
+        blocks = dict.fromkeys((upper, (0, 65, 0), *body), "air")
+        blocks.update({floor: "lapis_ore", roof: "lapis_ore", (1, 63, -1): "redstone_ore",
+                       (1, 63, 1): "nether_quartz_ore"})
+
+        async def observe(_, args):
+            return {"name": blocks.get(tuple(args["pos"]), "stone")}
+
+        api = SimpleNamespace(session=1, observe=observe)
+        observer = Observer(api)
+        status = {"dimension": "overworld", "on_ground": True, "health": 20, "food": 20}
+        observer.publish({**status, "pos": stand_position(lower)})
+        snap = observer.latest
+        probe = Probe(api, cube_batch=4)
+        probe.enter(snap)
+        strategy = Strategy(api, probe, enclosed_mining=True)
+        strategy.enter(snap)
+        self.assertFalse(await strategy.safe_overhead_ore(snap, roof))
+        entry = move(lower, "进入已核对的矿道", purpose="passage_entry")
+        strategy.mine_exit.record(entry, upper, entrance=upper)
+        strategy.record_passage_action(entry, stand_position(upper))
+        pick = {"name": "iron_pickaxe", "count": 1}
+        inventory = {"held": pick, "items": [pick, {"name": "cobblestone", "count": 1}]}
+        executor = Executor(api, observer, probe, None, strategy)
+
+        candidate, = await strategy.candidates(snap, inventory, set(), {})
+        cut = candidate.action
+        self.assertEqual((cut.name, cut.evidence, cut.item), ("dig", roof, "lapis_lazuli"))
+        self.assertEqual(strategy.vein_frontier, {roof, floor})
+        self.assertFalse(strategy.pending_veins)
+        self.assertTrue(await executor.precheck(cut, snap))
+        for block in ("water", "lava", "gravel", None):
+            with self.subTest(block=block):
+                blocks[above] = block
+                probe.invalidate(above)
+                self.assertFalse(await executor.precheck(cut, snap))
+        blocks.pop(above)
+        probe.invalidate(above)
+
+        blocks[roof] = "air"
+        probe.invalidate(roof)
+        strategy.record_passage_action(cut, snap.pos)
+        strategy.record_mined_drop(cut, 0)
+        inventory["items"].append({"name": "lapis_lazuli", "count": 1})
+        candidate, = await strategy.candidates(snap, inventory, set(), {})
+        self.assertEqual((candidate.action.name, candidate.action.evidence), ("move_to", upper))
+        observer.publish({**status, "pos": stand_position(upper)})
+        snap = observer.latest
+        candidate, = await strategy.candidates(snap, inventory, set(), {})
+        cut = candidate.action
+        self.assertEqual((cut.name, cut.evidence, cut.purpose), ("dig", floor, MINE_FLOOR_REPLACEMENT))
+        self.assertTrue(await executor.precheck(cut, snap))
+
+        blocks[floor] = "air"
+        probe.invalidate(floor)
+        strategy.record_passage_action(cut, snap.pos)
+        candidate, = await strategy.candidates(snap, inventory, set(), {})
+        fill = candidate.action
+        self.assertEqual((fill.name, fill.evidence, fill.item), ("place", floor, "cobblestone"))
+        self.assertTrue(await executor.precheck(fill, snap))
 
     async def test_stack_of_ore_can_use_a_previous_cut_as_new_floor(self):
         home, ore, floor = (28, 45, -36), (28, 45, -37), (28, 44, -37)
@@ -2562,9 +2626,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         probe.visited_stands.add(pocket)
         self.assertFalse(await executor.precheck(action, snap))
 
-    async def test_copper_and_stocked_minerals_can_be_cleared_from_a_required_passage(self):
+    async def test_minerals_that_skip_vein_collection_can_still_be_cleared_from_a_required_passage(self):
         home, blocker, target = (0, 64, 0), (1, 65, 0), (6, 64, 0)
-        for ore, item, count in (("copper_ore", "raw_copper", 0), ("iron_ore", "raw_iron", 64)):
+        for ore, item, count in (("copper_ore", "raw_copper", 0), ("iron_ore", "raw_iron", 64),
+                                 ("redstone_ore", "redstone", 0), ("nether_quartz_ore", "quartz", 0)):
             with self.subTest(ore=ore):
                 air = {home, (0, 65, 0)}
 

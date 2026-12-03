@@ -318,7 +318,7 @@ class Strategy:
         self.passage_air = set()
         self.passage_shell = set()
         self.passage_built = set()
-        self.passage_sides = {}
+        self.passage_ore_sites = {}
         self.excavated_cells = {}
         self.passage_links = {}
         self.blocked_mining_stands = set()
@@ -366,7 +366,7 @@ class Strategy:
             self.passage_air.clear()
             self.passage_shell.clear()
             self.passage_built.clear()
-            self.passage_sides.clear()
+            self.passage_ore_sites.clear()
             self.excavated_cells.clear()
             self.passage_links.clear()
             self.blocked_mining_stands.clear()
@@ -510,7 +510,7 @@ class Strategy:
             else:
                 self.mining_route_blocked = bool(goal or advancement)
                 return []
-        await self.queue_passage_side_ores(snap, bag)
+        await self.queue_passage_ores(snap, bag)
         while self.vein_frontier or self.pending_veins:
             if not self.vein_frontier:
                 self.vein_item = next(iter(self.pending_veins))
@@ -2087,6 +2087,11 @@ class Strategy:
                 if self.enclosed_mining and drop == item and self.mine_exit.is_floor(point):
                     floors.append((block, point, tier))
                 continue
+            if purpose == "vein_collection" and self.is_high_passage_roof(home, point):
+                if action := await self.dry_cut(snap, inventory, bag, point, block,
+                                                LABELS.get(drop, "采集矿物"), purpose=purpose):
+                    return action, point
+                continue
             if purpose == "vein_collection" and drop == item:
                 vein.append((block, point, tier))
             if point == (home[0], home[1] - 1, home[2]):
@@ -2421,7 +2426,7 @@ class Strategy:
 
     def has_vein_work(self, snap):
         return bool(self.mine_exit.floor_repair or self.vein_frontier or self.pending_veins
-                    or (self.passage_sides and self.passage_sides.get(cell(snap.pos))))
+                    or (self.passage_ore_sites and self.passage_ore_sites.get(cell(snap.pos))))
 
     def queue_vein(self, item, points):
         if not self.vein_frontier:
@@ -2432,17 +2437,22 @@ class Strategy:
         else:
             self.pending_veins.setdefault(item, set()).update(points)
 
-    async def queue_passage_side_ores(self, snap, bag):
-        if not self.passage_sides:
+    async def queue_passage_ores(self, snap, bag):
+        if not self.passage_ore_sites:
             return
-        points = sorted(self.passage_sides.pop(cell(snap.pos), ()),
+        x, y, z = home = cell(snap.pos)
+        points = sorted(self.passage_ore_sites.pop(home, ()),
                         key=lambda point: (eye_distance(snap, point), point))
         if not points:
             return
         blocks = await asyncio.gather(*(self.probe.block(snap, point) for point in points))
         for point, block in zip(points, blocks):
-            if (mineral := MINE_ORES.get(block.get("name"))) and follows_vein(mineral[0], bag[mineral[0]]):
-                self.queue_vein(mineral[0], (point,))
+            mineral = MINE_ORES.get(block.get("name"))
+            if not mineral or not follows_vein(mineral[0], bag[mineral[0]]):
+                continue
+            if point == (x, y - 1, z) and (not stock(bag, "@bridge_blocks") or not self.mine_exit.repair_stands(point)):
+                continue
+            self.queue_vein(mineral[0], (point,))
 
     def record_mined_drop(self, action, before_count):
         point = tuple(action.evidence)
@@ -3103,7 +3113,10 @@ class Strategy:
                 _, floor, sides, roofs, cap = MiningPassage(home, point).layout()
                 self.passage_shell.update((floor, *sides, *roofs, *cap))
                 if self.controlled_collection and point not in self.passage_links.get(home, ()):
-                    self.passage_sides.setdefault(point, set()).update(sides)
+                    ore_sites = self.passage_ore_sites.setdefault(point, set())
+                    ore_sites.update(sides)
+                    if point[1] < home[1]:
+                        ore_sites.update((floor, *roofs))
             self.passage_rooms.update((home, point))
             self.passage_links.setdefault(home, set()).add(point)
             self.passage_links.setdefault(point, set()).add(home)
@@ -3160,11 +3173,20 @@ class Strategy:
                 and (owned_station
                      or await self.passage_ore_face(snap, point, renewed=renewed, step=step)))
 
+    def is_high_passage_roof(self, home, point):
+        x, feet, z = home
+        return (point == (x, feet + 3, z) and point in self.passage_shell
+                and (x, feet + 2, z) in self.passage_air)
+
     async def safe_overhead_ore(self, snap, point, *, renewed=False):
-        x, feet, z = cell(snap.pos)
+        x, feet, z = home = cell(snap.pos)
         if point != (x, feet + 2, z):
-            return False
-        above = x, feet + 3, z
+            if (not self.is_high_passage_roof(home, point)
+                    or not dry_air(await self.probe.block(snap, (x, feet + 2, z), renewed=renewed))
+                    or (not self.probe.cube_batch and not await self.probe.clear_mining_face(snap, point))):
+                return False
+        height = point[1]
+        above = x, height + 1, z
         if (above in self.passage_rooms or above in self.probe.visited_stands or above in self.probe.walked
                 or not await self.safe_ore_face(snap, point, renewed=renewed)):
             return False
@@ -3174,7 +3196,7 @@ class Strategy:
             return not wet_block(block) and (solid_wall(name) or (name in PASSABLE
                        and (position in self.passage_air or position in self.mine_exit.openings)))
 
-        sides = [(x + dx, feet + 2, z + dz) for dx, dz in CARDINAL] + [above]
+        sides = [(x + dx, height, z + dz) for dx, dz in CARDINAL] + [above]
         blocks = await asyncio.gather(*(self.probe.block(snap, p, renewed=renewed) for p in sides))
         pocket = {p: block for p, block in zip(sides, blocks) if not enclosed(p, block)}
         if any(block.get("name") not in AIR or wet_block(block) for block in pocket.values()):

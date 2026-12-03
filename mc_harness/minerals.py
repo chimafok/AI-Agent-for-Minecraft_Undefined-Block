@@ -30,7 +30,7 @@ MINERAL_SEARCH_LEVEL.update({"diamond": -54, "redstone": -54})
 
 VEIN_FOLLOW_LIMIT = 32
 VEIN_ALWAYS = {"diamond"}
-VEIN_NEVER = {"raw_copper", "obsidian"}
+VEIN_NEVER = {"raw_copper", "redstone", "quartz", "obsidian"}
 
 
 def follows_vein(item, quantity):
