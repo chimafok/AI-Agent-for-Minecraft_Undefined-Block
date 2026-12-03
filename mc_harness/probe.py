@@ -25,6 +25,7 @@ HAZARDS = {"lava", "fire", "soul_fire", "powder_snow", "magma_block", "campfire"
 FLOORS = {"stone", "cobblestone", "cobbled_deepslate", "deepslate", "grass_block", "dirt",
           "coarse_dirt", "rooted_dirt", "podzol", "sand", "red_sand", "gravel", "andesite",
           "diorite", "granite", "tuff", "calcite", "obsidian", "netherrack", "bedrock",
+          "crimson_nylium", "warped_nylium",
           "terracotta", "snow_block", "end_stone", "dripstone_block", "clay", "sandstone",
           "blackstone", "basalt", "smooth_basalt", "soul_soil", "nether_bricks", "red_nether_bricks",
           "stone_bricks", "mossy_stone_bricks", "cracked_stone_bricks", "end_portal_frame",
@@ -35,6 +36,7 @@ ICE_FLOORS = {"ice", "packed_ice", "blue_ice"}
 PASSABLE = AIR | REPLACEABLE_CAVE_COVER | NON_REPLACEABLE_CAVE_COVER | {
     "short_grass", "tall_grass", "short_dry_grass", "tall_dry_grass", "fern", "large_fern",
     "leaf_litter", "wildflowers", "bush", "firefly_bush", "pink_petals", "torch", "wall_torch",
+    "crimson_roots", "warped_roots", "nether_sprouts",
 }
 TORCHES = {"torch", "wall_torch"}
 TORCH_PATH_REACH = 7
@@ -83,6 +85,10 @@ def solid_ground(name):
     return name in FLOORS or bool(name and name.endswith(("_planks", "_log", "_wood")))
 
 
+def solid_placement_support(name):
+    return solid_ground(name) or name in ICE_FLOORS
+
+
 def solid_wall(name):
     return name in COVER_BLOCKS or (solid_ground(name) and name not in FALLING_BLOCKS)
 
@@ -109,6 +115,10 @@ def walk_clearance(block):
     return name in PASSABLE and not wet_block(block)
 
 
+def thin_snow(block):
+    return block.get("name") == "snow" and walk_clearance(block)
+
+
 def pillar_site_safe(floor, feet, head):
     support = floor.get("name")
     return (solid_ground(support) and support not in FALLING_BLOCKS and not wet_block(floor)
@@ -117,7 +127,7 @@ def pillar_site_safe(floor, feet, head):
 
 def standing_support(block):
     name = block.get("name")
-    if solid_ground(name) or name in ICE_FLOORS:
+    if solid_placement_support(name):
         return True
     if name and name.endswith("_leaves"):
         props = block.get("properties") or {}
@@ -870,7 +880,7 @@ class Probe:
         name = target.get("name")
         if item in FALLING_BLOCKS:
             floor, above, *sides = supports
-            replaceable = name in AIR or (name == "snow" and walk_clearance(target))
+            replaceable = name in AIR or thin_snow(target)
             support = floor.get("name")
             return (replaceable and (solid_wall(support) or support in ICE_FLOORS) and not wet_block(floor)
                     and walk_clearance(above)
@@ -878,8 +888,8 @@ class Probe:
         if name not in PASSABLE or name in NON_REPLACEABLE_CAVE_COVER or wet_block(target):
             return False
         if any_support:
-            return any(solid_ground(block.get("name")) for block in supports)
-        return solid_ground(supports[0].get("name"))
+            return any(solid_placement_support(block.get("name")) for block in supports)
+        return solid_placement_support(supports[0].get("name"))
 
     async def pit_check(self, snap, delta):
         home = cell(snap.pos)
@@ -1084,7 +1094,7 @@ class Probe:
                 return point
         return None
 
-    async def canopy_descent(self, snap, *, obstruction=False, max_drop=3):
+    async def canopy_descent(self, snap, *, obstruction=False, max_drop=3, directions=CARDINAL):
         x, y, z = cell(snap.pos)
         support = await self.block(snap, (x, y - 1, z))
         if not (support.get("name") or "").endswith(("_leaves", "_log")):
@@ -1093,7 +1103,7 @@ class Probe:
         if max_drop > 3 and (snap.status.get("health", 0) < 18 or not snap.status.get("on_ground")):
             max_drop = 3
         levels = range(-max_drop - 1, 2)
-        for dx, dz in CARDINAL:
+        for dx, dz in directions:
             column = dict(zip(levels, await asyncio.gather(*(
                 self.block(snap, (x + dx, y + offset, z + dz)) for offset in levels
             ))))
@@ -1138,13 +1148,13 @@ class Probe:
                     return point
         return None
 
-    async def explore(self, snap, *, avoid=()):
+    async def explore(self, snap, *, avoid=(), directions=CARDINAL):
         home = cell(snap.pos)
-        lower = await self.canopy_descent(snap)
+        lower = await self.canopy_descent(snap, directions=directions)
         if lower is not None and lower not in avoid and not self.edge_deferred(home, lower):
             return lower
         x, y, z = home
-        for dx, dz in CARDINAL:
+        for dx, dz in directions:
             point = (x + dx, y - 1, z + dz)
             if (point in avoid or not self.waypoint_available(snap, point) or self.deferred("explore", point)
                     or self.edge_deferred(home, point) or not (await self.floor_check(snap, point)).safe):
@@ -1152,7 +1162,7 @@ class Probe:
             clearance = await self.block(snap, (point[0], y + 1, point[2]))
             if walk_clearance(clearance):
                 return point
-        for dx, dz in CARDINAL:
+        for dx, dz in directions:
             near, far = await self.pit_check(snap, (dx, dz))
             if not near.safe or near.target in avoid or self.edge_deferred(home, near.target):
                 continue
@@ -1161,7 +1171,7 @@ class Probe:
                         and not self.deferred("explore", hit.target)
                         and (hit is near or not self.edge_deferred(near.target, hit.target))):
                     return hit.target
-        for dx, dz in CARDINAL:
+        for dx, dz in directions:
             point = (x + dx, y + 1, z + dz)
             if (point not in avoid and self.waypoint_available(snap, point) and not self.deferred("explore", point)
                     and not self.edge_deferred(home, point) and (await self.floor_check(snap, point)).safe):

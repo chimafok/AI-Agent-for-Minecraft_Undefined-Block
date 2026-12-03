@@ -7,7 +7,7 @@ from .actions import INVENTORY_CLEANUP, LEGACY_PASSAGE_SUMMARY, PASSAGE_SHELL_CL
 from .api import GameError, action_wait_seconds
 from .furnace import remember_view
 from .inventory import BRIDGE_BLOCKS, LOGS, PLANKS, count_items, inventory_cleanup_amounts, stock
-from .mine_exit import MINE_EXIT_FLOOR_REPAIR, MINE_FLOOR_REPLACEMENT, MINE_RETURN_STEPS
+from .mine_exit import MINE_EXIT_DIRECT, MINE_EXIT_FLOOR_REPAIR, MINE_FLOOR_REPLACEMENT, MINE_RETURN_STEPS
 from .navigation import Terrain, follows_surface, follows_walk, on_dry_shore, return_cell_protected
 from .probe import AIR, HAZARDS, MINING_SHELTER_TIMEOUT, WATER, pillar_site_safe, wet_block
 from .safety import approaching_hostile, danger, environmental_danger, immediate_danger, low_oxygen, unsafe_destination
@@ -225,7 +225,9 @@ class Executor:
             return
         route = action.route
         origin, landing = tuple(route["origin"]), tuple(route["landing"])
-        if action.purpose == "retreat_walk":
+        if action.purpose == MINE_EXIT_DIRECT:
+            self.strategy.mine_exit.direct_return_blocked = True
+        elif action.purpose == "retreat_walk":
             self.probe.defer("move_to", landing, cooldown)
         elif route["kind"] == "pathfinder":
             self.probe.defer("pathfinder_goal", tuple(route["target"][::2]), cooldown)
@@ -503,6 +505,12 @@ class Executor:
                 return route_check
         if action.name == "move_to" and action.verify == "surface_move":
             return await self.strategy.surface_precheck(snap, action, renewed=True)
+        if action.purpose == MINE_EXIT_DIRECT:
+            if (point != self.strategy.mine_exit.entrance or not self.probe.inside(snap, point, 1)
+                    or unsafe_destination(snap, point, probe=self.probe)):
+                return False
+            site = await self.probe.floor_check(snap, point, renewed=True)
+            return site.safe or not any(site.cells)
         if action.name == "move_to":
             reconnect = (action.purpose in MINE_RETURN_STEPS and action.route and action.route["kind"] == "walk"
                          and tuple(map(tuple, action.route["waypoints"])) == (point,)
@@ -847,14 +855,18 @@ class Executor:
                 move_failure = action.name == "move_to" and error.code in {"path_not_found", "stalled", "timeout"}
                 unloaded = move_failure and error.details.get("target_unloaded") is True
                 target_unavailable = unloaded or (move_failure and error.details.get("target_solid") is True)
-                if (error.unknown or error.code in UNCERTAIN_ERRORS
+                direct_timeout = (action.purpose == MINE_EXIT_DIRECT and error.code in {"timeout", "action_timeout"}
+                                  and error.details.get("target_solid") is not True)
+                if direct_timeout:
+                    entry["direct_return_timeout"] = True
+                if (direct_timeout or error.unknown or error.code in UNCERTAIN_ERRORS
                         or (error.code == "timeout" and not target_unavailable) or error.details.get("done")):
                     await self.journal.event("待核对动作", id=ident, **error.log_fields())
                     return "pending"
                 if target_unavailable:
                     self.probe.invalidate(action.evidence)
                 await self.finish(ident, action, "未完成", reason=error.code, retry_after=1 if unloaded else None)
-                return "failed"
+                return "blocked" if action.purpose == MINE_EXIT_DIRECT else "failed"
             if response.get("interrupted_by") or self._interrupted:
                 self.journal.trace("待核对动作", 编号=ident, 原因="动作中断")
                 return "pending"
@@ -1039,7 +1051,7 @@ class Executor:
                     and latest.status.get("on_ground") and not latest.status.get("in_water")
                     and not latest.status.get("submerged") and cell(latest.pos) == tuple(action.evidence)):
                 outcome["mine_walk"] = True
-        if (status != "已确认" and entry and self.strategy
+        if (status != "已确认" and entry and self.strategy and action.purpose != MINE_EXIT_DIRECT
                 and action.name == "move_to" and reason in {"path_not_found", "stalled", "timeout"}):
             self.strategy.note_navigation_failure(action, entry["before"].get("pos"), reason)
         if status == "已确认" and entry and action.verify in BLOCK_BREAKS:
@@ -1051,6 +1063,14 @@ class Executor:
                         item: sorted(points) for item, points in self.strategy.pending_veins.items()
                     }
         await self.journal.finish_action(ident, outcome)
+        if action.purpose == MINE_EXIT_DIRECT and mine_exit and entry:
+            latest = self.observer.latest
+            if tuple(action.evidence) == mine_exit.entrance and latest and same_world(entry["before"], latest.scope):
+                if status == "已确认":
+                    mine_exit.reset_direct_return()
+                else:
+                    stopped = latest.pos if reason == "timeout" and self.observer.usable(latest) else None
+                    mine_exit.finish_direct_return(entry["before"]["pos"], stopped)
         if status == "已确认" and self.achievement_route:
             await self.achievement_route.note_confirmed(action)
         if outcome.get("mine_walk"):
@@ -1078,7 +1098,8 @@ class Executor:
             self.probe.defer("pickup", key, 12)
             self.probe.invalidate_drops()
             return
-        if (status != "已确认" and action.verify not in {"target_attack", "ghast_deflect"}
+        if (status != "已确认" and action.purpose != MINE_EXIT_DIRECT
+                and action.verify not in {"target_attack", "ghast_deflect"}
                 and not (action.emergency and action.verify in HELD_MOVEMENT and status == "未确认效果")):
             if action.verify == "sprint" and not action.emergency:
                 self.probe.defer("sprint", (), 1)
@@ -1125,4 +1146,5 @@ class Executor:
             if verdict is True:
                 await self.finish(ident, action, "已确认")
             elif verdict is False and time.monotonic() - self.recovery_started[ident] >= 1.2:
-                await self.finish(ident, action, "中断后未确认效果", reason="重新规划")
+                reason = "timeout" if entry.get("direct_return_timeout") else "重新规划"
+                await self.finish(ident, action, "中断后未确认效果", reason=reason)

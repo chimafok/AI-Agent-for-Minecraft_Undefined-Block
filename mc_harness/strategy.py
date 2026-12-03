@@ -18,7 +18,7 @@ from .minerals import (
     MINERAL_COMPANION_ITEMS, MINERAL_DROPS, MINERAL_FACE_REACH, MINERAL_FUEL_RESERVE, MINERAL_SEARCH_LEVEL,
     MINERAL_TARGETS, MINE_ORES, follows_vein, vein_neighbors,
 )
-from .mine_exit import MINE_EXIT_FLOOR_REPAIR, MINE_FLOOR_REPLACEMENT, MINE_SUPPLY_RETURN, MineExit
+from .mine_exit import MINE_EXIT_DIRECT, MINE_EXIT_FLOOR_REPAIR, MINE_FLOOR_REPLACEMENT, MINE_SUPPLY_RETURN, MineExit
 from .navigation import (
     DIG_COST, HORIZONTAL_RANGE, PLACE_COST, STEP_COST, SURFACE_NARROW_DRIFT, SURFACE_RANGE, SURFACE_SWIM_DRIFT,
     SURFACE_WIDE_DRIFT, WALK_COST, Edge, Route, SearchState, SurfaceCrossing, Terrain, adjacent_stands, dry_air, dry_wall, find_walk_route,
@@ -225,9 +225,9 @@ def eye_distance(snap, point):
     return math.dist((x, y + 1.62, z), tuple(n + 0.5 for n in point))
 
 
-def interaction_stands(point):
+def interaction_stands(point, heights=(0, 1, 2)):
     x, y, z = point
-    return {(x + dx, y + dy, z + dz) for dy in (0, 1, 2) for dx, dz in PLACEMENT_OFFSETS}
+    return {(x + dx, y + dy, z + dz) for dy in heights for dx, dz in PLACEMENT_OFFSETS}
 
 
 def wood_dig_in_reach(pos, point):
@@ -1330,8 +1330,22 @@ class Strategy:
             return replace(action, name=walking.name, args=walking.args, verify=walking.verify)
         return action
 
-    async def return_to_mine_entrance(self, snap, bag=None):
-        return await self.follow_mine_route(snap, self.mine_exit.entrance, repair_with=bag)
+    async def return_to_mine_entrance(self, snap, bag=None, *, direct=False):
+        mine = self.mine_exit
+        entrance = mine.entrance
+        if (direct and entrance is not None and not mine.direct_return_blocked and not mine.floor_repair
+                and snap.status.get("on_ground") and not snap.status.get("in_water")
+                and not snap.status.get("submerged")):
+            home = cell(snap.pos)
+            if home != entrance and home not in mine.direct_return_origins:
+                action = move(entrance, "直达矿洞入口", purpose=MINE_EXIT_DIRECT)
+                route = {"origin": home, "landing": entrance, "kind": "pathfinder", "target": entrance,
+                         "goal": entrance, "cost": math.dist(home, entrance), "complete": True,
+                         "reason": "向已记录的矿洞入口寻路", "waypoints": []}
+                return replace(action, args={**action.args, "range": 0, "timeout": 60_000}, route=route)
+            if home != entrance:
+                mine.direct_return_blocked = True
+        return await self.follow_mine_route(snap, entrance, repair_with=bag)
 
     def mine_retreat_blocked(self, stand):
         return stand in self.blocked_mining_stands or self.probe.deferred("blocked_mining_pocket", stand)
@@ -1527,7 +1541,7 @@ class Strategy:
         if surface_trip:
             y = home[1]
         if work_block:
-            stands = [(x + dx, y + dy, z + dz) for dy in (0, -1, 1) for dx, dz in PLACEMENT_OFFSETS]
+            stands = interaction_stands(point, heights=(0, -1, 1))
         else:
             heights = (0, -1, -2, -3, 1) if local_steps else (0, -1, 1)
             stands = [(x + dx, y + dy, z + dz) for dy in heights for dx, dz in ((0, 0), *PLACEMENT_OFFSETS)]

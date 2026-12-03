@@ -47,8 +47,9 @@ from .achievement_portals import (
 )
 from .inventory import FOOD_POINTS
 from .navigation import Terrain, dry_air
-from .probe import AIR, CARDINAL, FALLING_BLOCKS, HAZARDS, WATER, ray_cells, solid_ground, wet_block
+from .probe import AIR, CARDINAL, FALLING_BLOCKS, HAZARDS, WATER, ray_cells, solid_ground, thin_snow, wet_block
 from .strategy import STAIR_ROCK, MiningPassage, has_shield, interaction_stands
+from .surface_search import SURFACE_DIG
 from .world import cell, position, stand_position
 
 
@@ -71,6 +72,10 @@ class AchievementRoute:
 
     async def load(self):
         self.saved = await self.journal.achievement_checkpoint()
+        if self.saved:
+            for old, new in (("gravel_heading", "heading"), ("gravel_scout_goal", "goal")):
+                if value := self.saved.pop(old, None):
+                    self.saved.setdefault("gravel_search", {}).setdefault(new, value)
 
     def food_reserves(self, snap, completed, scores, remaining):
         if (snap.scope[2] == "overworld" and remaining >= BREEDING_SECONDS
@@ -107,6 +112,7 @@ class AchievementRoute:
             self.state.pop("obsidian_poured", None)
             self.state.pop("obsidian_batch", None)
             self.state.pop("gravel_work", None)
+            self.state.pop("gravel_search", None)
 
     def note_receipt(self, action, receipt, snap):
         if action.name.startswith("window/") and action.purpose.startswith("route_"):
@@ -169,6 +175,16 @@ class AchievementRoute:
                                           jump=action.args.get("jump", False), renewed=True)
         if action.verify == "route_portal_exit":
             return (await portal_exit_floor(self, snap, point, renewed=True)) == action.block
+        if action.purpose == "route_portal_clear_snow":
+            if (not thin_snow(await self.probe.block(snap, point, renewed=True))
+                    or not await self.strategy.work_block_reachable(snap, point, renewed=True)):
+                return False
+        if action.purpose == SURFACE_DIG:
+            above = await self.dig_site(snap, point, action.block, renewed=True)
+            if (point == add(cell(snap.pos), dy=-1) or above is None
+                    or (action.block != "snow" and above.get("name") == "snow")
+                    or not await self.strategy.work_block_reachable(snap, point, renewed=True)):
+                return False
         if action.purpose in {"route_place", "route_portal_frame"}:
             return (await self.strategy.work_block_reachable(snap, point, renewed=True)
                     and await self.probe.place_check(snap, point, renewed=True, any_support=True, item=action.item))
@@ -327,8 +343,6 @@ class AchievementRoute:
         directions = (tuple(heading),) if heading else CARDINAL
         for dx, dz in directions:
             landing = add(home, dx, 0, dz)
-            if not await self.probe.enclosed_mining_step(snap, landing):
-                continue
             if action := await self.strategy.continue_mining_passage(
                     snap, inv, bag, step=MiningPassage(home, landing),
                     dig_summary="沿同一方向开挖寻找岩浆", local_only=True):
@@ -337,7 +351,7 @@ class AchievementRoute:
         self.strategy.blocked_reason = "等待确认岩浆搜寻矿道的下一步安全"
         return None
 
-    async def scout(self, snap, toward=None, *, surface=False, inventory=None, bag=None):
+    async def scout(self, snap, toward=None, *, surface=False, inventory=None, bag=None, direction=None, avoid=()):
         home = cell(snap.pos)
         # Walk in the observed bearing in verified segments, using local detours when needed.
         if toward:
@@ -347,8 +361,9 @@ class AchievementRoute:
                 step = min(8, distance)
                 point = (round(home[0] + (tx - home[0]) * step / distance),
                          home[1], round(home[2] + (tz - home[2]) * step / distance))
-                avoid = {p for p in tuple(self.probe.walked)[-12:] if p != home}
-                if action := await self.strategy.move_toward(snap, point, "沿观测方向探路", detour=True, avoid=avoid):
+                recent = {p for p in tuple(self.probe.walked)[-12:] if p != home}
+                if action := await self.strategy.move_toward(snap, point, "沿观测方向探路", detour=True,
+                                                             avoid=recent.union(avoid)):
                     return action
         if surface and (entrance := self.strategy.mine_exit.entrance) and self.in_mine(snap):
             if action := await self.strategy.return_to_mine_entrance(snap, bag):
@@ -363,8 +378,12 @@ class AchievementRoute:
                         if action := await self.strategy.climb_surface(snap, inventory, bag, point, stand_goal=True):
                             return action
                         break
-        avoid = set(tuple(self.probe.walked)[-32:])
-        point = await self.probe.explore(snap, avoid=avoid)
+        directions = CARDINAL if direction is None else (direction,)
+        if direction is None:
+            avoid = set(self.probe.walked).union(avoid)
+        elif surface:
+            avoid = self.strategy.mine_exit.mine_stands.union(avoid)
+        point = await self.probe.explore(snap, avoid=avoid, directions=directions)
         return await self.strategy.explore_action(snap, point, avoid=avoid) if point else None
 
     async def candidates(self, snap, inv, bag, done, scores, remaining):
@@ -627,8 +646,8 @@ class AchievementRoute:
         blocks = await terrain.read(bucket_ray_cells(eye, aim), edits)
         return all(map(dry_air, blocks))
 
-    async def dig(self, snap, bag, point, block, item, *, nearby=False, tier=4, purpose="", renewed=False):
-        if self.probe.deferred("dig", point) or point == add(cell(snap.pos), dy=-1):
+    async def dig_site(self, snap, point, block, *, purpose="", renewed=False):
+        if self.probe.deferred("dig", point):
             return None
         target, above, *around = await asyncio.gather(*(self.probe.block(snap, p, renewed=renewed) for p in
                                                        (point, add(point, dy=1), add(point, dy=-1),
@@ -637,6 +656,13 @@ class AchievementRoute:
         if (target.get("name") != block or target.get("diggable") is False
                 or not above or above.get("name") in HAZARDS | WATER | FALLING_BLOCKS
                 or any(not b or b.get("name") in hazards for b in around)):
+            return None
+        return above
+
+    async def dig(self, snap, bag, point, block, item, *, nearby=False, tier=4, purpose="", renewed=False):
+        if point == add(cell(snap.pos), dy=-1):
+            return None
+        if await self.dig_site(snap, point, block, purpose=purpose, renewed=renewed) is None:
             return None
         approach = await self.reach(snap, point, "靠近已观察到的材料", nearby=nearby, renewed=renewed)
         if approach is not True:

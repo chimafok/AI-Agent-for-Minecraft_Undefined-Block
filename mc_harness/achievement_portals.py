@@ -1,20 +1,30 @@
 import asyncio
 import math
 import time
+from dataclasses import replace
 
 from .actions import Action
 from .achievement_rules import ANCIENT, FORTRESS, FORTRESS_BLOCKS, LAVA_BUCKET, PORTAL_TYPES, add
 from .inventory import BRIDGE_BLOCKS, meets_pick_requirement
 from .navigation import HORIZONTAL_RANGE, VERTICAL_RANGE, Terrain, dry_air, return_cell_protected
-from .probe import AIR, CARDINAL, PLACEMENT_OFFSETS, TYPED_SCAN_MAX_RADIUS, solid_ground, standing_support, wet_block
+from .probe import (
+    AIR, CARDINAL, PLACEMENT_OFFSETS, TYPED_SCAN_MAX_RADIUS, solid_ground, solid_placement_support,
+    standing_support, thin_snow, walk_clearance, wet_block,
+)
 from .strategy import RECIPES, interaction_stands
+from .surface_search import find_surface_block, scout_surface, surface_dig
 from .world import cell, stand_position
+
+
+def _typed_scan_radii(start):
+    return (*range(start, TYPED_SCAN_MAX_RADIUS, 16), TYPED_SCAN_MAX_RADIUS)
 
 
 PORTAL_OBSIDIAN = 10
 OBSIDIAN_RESERVE = PORTAL_OBSIDIAN + RECIPES["enchanting_table"][1]["obsidian"]
 LIQUID_SCAN_RADIUS = 32
-LAVA_SCAN_RADII = (*range(LIQUID_SCAN_RADIUS, TYPED_SCAN_MAX_RADIUS, 16), TYPED_SCAN_MAX_RADIUS)
+LAVA_SCAN_RADII = _typed_scan_radii(LIQUID_SCAN_RADIUS)
+GRAVEL_SCAN_RADII = _typed_scan_radii(24)
 LAVA_SEARCH_LEVEL = -54
 LOW_FLOOR_HEIGHTS = {"soul_sand": 0.875}
 
@@ -110,7 +120,7 @@ async def approach_shore(route, snap, sources, label):
     supported = [stand for stand, floor in zip(stands, floors) if standing_support(floor) and not wet_block(floor)]
     body = await terrain.read([p for stand in supported for p in (stand, add(stand, dy=1))], {})
     dry_stands = [stand for stand, feet, head in zip(supported, body[::2], body[1::2])
-                  if dry_air(feet) and dry_air(head)]
+                  if walk_clearance(feet) and walk_clearance(head)]
 
     async def reachable(state, terrain):
         for point in by_stand[state.point]:
@@ -198,6 +208,7 @@ async def liquids(route, snap, inv, bag, done, *, opportunistic, reserve=OBSIDIA
         home = cell(snap.pos)
         entrance = route.strategy.mine_exit.entrance
         if bag["water_bucket"]:
+            trip.pop("search", None)
             if trip["surface"] and entrance:
                 if home != entrance:
                     return (await route.strategy.resource_route(snap, entrance, {entrance}, "带水返回矿道入口",
@@ -212,7 +223,8 @@ async def liquids(route, snap, inv, bag, done, *, opportunistic, reserve=OBSIDIA
             if not trip["surface"] and home != entrance:
                 return await route.strategy.return_to_mine_entrance(snap, bag)
             trip["surface"] = True
-            return await collect_water(route, snap, inv, bag, surface=True) or await route.scout(snap)
+            return (await collect_water(route, snap, inv, bag, surface=True)
+                    or await scout_surface(route, snap, inv, bag, trip.setdefault("search", {})))
     lava_done = LAVA_BUCKET in done or route.state.get("lava_banked")
     lava = await sources(route, snap, "lava", nearby=opportunistic) if not lava_done or bag["obsidian"] < reserve else []
     if not lava_done and bag["bucket"]:
@@ -283,6 +295,8 @@ async def observe_crossing(route, snap):
 
 
 async def gravel(route, snap, inv, bag):
+    if bag["flint"] or bag["gravel"]:
+        route.state.pop("gravel_search", None)
     if bag["flint"]:
         route.state.pop("gravel_work", None)
         return (await route.need(snap, inv, bag, "flint_and_steel")
@@ -309,9 +323,16 @@ async def gravel(route, snap, inv, bag):
     else:
         if route.strategy.allow_pickup and (action := await route.strategy.pickup(snap, "gravel")):
             return action
-        for _, point in await route.hits(snap, {"gravel"}, 24):
-            if action := await route.dig(snap, bag, point, "gravel", "@gravel_drop", tier=0):
-                return action
+
+        async def dig_gravel(point, block):
+            return await surface_dig(route, snap, point, block, "@gravel_drop")
+
+        if action := await find_surface_block(route, snap, {"gravel"}, GRAVEL_SCAN_RADII, dig_gravel):
+            return action
+        if action := await scout_surface(route, snap, inv, bag, route.state.setdefault("gravel_search", {})):
+            return action
+        route.strategy.blocked_reason = "128 格内没有可采的沙砾，附近也没有可安全到达的新探路点"
+        return None
     if action := await route.scout(snap, surface=True, inventory=inv, bag=bag):
         return action
     if bag["gravel"]:
@@ -334,18 +355,15 @@ async def choose_portal_site(route, snap):
             brace = site_point(base, axis, -1, 4)
             if any(return_cell_protected(route.strategy, p) for p in (*frame, *corners, brace, ramp)):
                 continue
-            required_air = [*frame, *inside, *corners, brace, ramp, add(ramp, dy=1), add(ramp, dy=2),
-                            walkup, add(walkup, dy=1), add(walkup, dy=2)]
-            if not all(route.probe.inside(snap, p, 1) for p in required_air):
+            clearance = [*frame, *inside, *corners, brace, ramp, add(ramp, dy=1), add(ramp, dy=2),
+                         walkup, add(walkup, dy=1), add(walkup, dy=2)]
+            if not all(route.probe.inside(snap, p, 1) for p in clearance):
                 continue
             ground = [add(p, dy=-1) for p in (*frame[:2], *corners, ramp, walkup)]
-            points = [*ground, *required_air]
+            points = [*ground, *clearance]
             blocks = dict(zip(points, await asyncio.gather(*(route.probe.block(snap, p) for p in points))))
-            if (all(solid_ground(blocks[p].get("name")) and not wet_block(blocks[p]) for p in ground)
-                    and all(dry_air(blocks[p]) for p in required_air)):
-                if snap.scope[2] == "overworld" and not await route.strategy.mine_exit.open_to_sky(
-                        route.probe, snap, add(base, dy=3)):
-                    continue
+            if (all(solid_placement_support(blocks[p].get("name")) and not wet_block(blocks[p]) for p in ground)
+                    and all(walk_clearance(blocks[p]) for p in clearance)):
                 return {"base": list(base), "axis": axis, "ramp": list(ramp)}
     return None
 
@@ -377,10 +395,6 @@ async def build_portal(route, snap, inv, bag):
     dim = snap.scope[2]
     sites = route.state.setdefault("portal_sites", {})
     site = sites.get(dim)
-    if site and dim == "overworld" and not await route.strategy.mine_exit.open_to_sky(
-            route.probe, snap, add(tuple(site["base"]), dy=3)):
-        sites.pop(dim, None)
-        site = None
     if site is None:
         site = await choose_portal_site(route, snap)
         if site is None:
@@ -395,14 +409,20 @@ async def build_portal(route, snap, inv, bag):
     if blocks[entry].get("name") in PORTAL_TYPES:
         route.state["portals"][dim] = {"pos": list(entry), "valid": True}
         return None
-    if any(blocks[p].get("name") in AIR and return_cell_protected(route.strategy, p)
+    if any((blocks[p].get("name") in AIR or thin_snow(blocks[p])) and return_cell_protected(route.strategy, p)
            for p in (*frame, *corners, brace, *([ramp] if ramp else []))):
         sites.pop(dim, None)
         return None
     if any(not blocks[p] for p in points):
         return await route.strategy.move_toward(snap, entry, "返回在建传送门", detour=True)
-    if any(blocks[p].get("name") not in AIR | {"obsidian"} for p in frame):
+    if any(blocks[p].get("name") not in AIR | {"obsidian"} and not thin_snow(blocks[p]) for p in frame):
         sites.pop(dim, None)
+        return None
+    snow = [point for point in points if thin_snow(blocks[point])]
+    if snow:
+        for point in snow:
+            if action := await route.dig(snap, bag, point, "snow", "", tier=0, purpose="route_portal_clear_snow"):
+                return replace(action, summary="清理传送门位置的薄雪") if action.name == "dig" else action
         return None
     support = next((item for item in BRIDGE_BLOCKS if bag[item]), None)
     if ramp and not solid_ground(blocks[ramp].get("name")):
@@ -444,9 +464,10 @@ async def first_round_trip(route, snap, inv, bag, done, scores):
     if dim != "overworld":
         return None
     if not route.state["portals"].get(dim, {}).get("valid") and route.in_mine(snap):
+        if route.strategy.mine_exit.entrance is not None:
+            return await route.strategy.return_to_mine_entrance(snap, bag, direct=True)
         home = cell(snap.pos)
-        return (await route.strategy.return_to_mine_entrance(snap, bag)
-                or await route.strategy.climb_surface(snap, inv, bag, add(home, dy=16), stand_goal=True))
+        return await route.strategy.climb_surface(snap, inv, bag, add(home, dy=16), stand_goal=True)
     if not bag["flint_and_steel"]:
         return await gravel(route, snap, inv, bag)
     if not route.state["portals"].get(dim, {}).get("valid"):

@@ -1,14 +1,14 @@
-import asyncio
 from collections import deque
 
-from .navigation import Terrain, adjacent_stands, dry_air, protected_walk_cells
-from .probe import CARDINAL, FLOORS, OVERWORLD_BUILD_LIMIT, opening_cells, wet_block
+from .navigation import Terrain, adjacent_stands, protected_walk_cells
+from .probe import CARDINAL, FLOORS, opening_cells, wet_block
 from .world import cell
 
 MINE_DESCENT_STEPS = {"mine_descent", "passage_entry"}
 MINE_ENTRY_STEPS = MINE_DESCENT_STEPS | {"mine_approach"}
 MINE_SUPPLY_RETURN = "mine_supply_return"
-MINE_RETURN_STEPS = {"mine_exit", "mine_retreat", MINE_SUPPLY_RETURN}
+MINE_EXIT_DIRECT = "mine_exit_direct"
+MINE_RETURN_STEPS = {"mine_exit", "mine_retreat", MINE_SUPPLY_RETURN, MINE_EXIT_DIRECT}
 MINE_FLOOR_REPLACEMENT = "mine_floor_replacement"
 MINE_EXIT_FLOOR_REPAIR = "mine_exit_floor_repair"
 
@@ -30,15 +30,27 @@ class MineExit:
         self.protected = set()
         self.openings = set()
         self.floor_repair = None
+        self.direct_return_origins = set()
+        self.direct_return_blocked = False
 
     def in_mine(self, snap, passage_rooms):
         if at_mine_entrance(snap, self.entrance):
             self.inside = False
+            self.reset_direct_return()
         elif snap.pos is not None:
             home = cell(snap.pos)
             if home != self.entrance and (home in self.mine_stands or home in passage_rooms):
                 self.inside = True
         return self.inside
+
+    def reset_direct_return(self):
+        self.direct_return_origins.clear()
+        self.direct_return_blocked = False
+
+    def finish_direct_return(self, origin, timeout_position):
+        self.direct_return_origins.add(cell(origin))
+        if timeout_position is None or cell(timeout_position) in self.direct_return_origins:
+            self.direct_return_blocked = True
 
     @staticmethod
     def supported_stand(floor):
@@ -87,20 +99,9 @@ class MineExit:
         return None
 
     @staticmethod
-    async def open_to_sky(probe, snap, stand):
-        x, y, z = stand
-        # Check the whole column because a tall cave can have several blocks of clear headroom.
-        for bottom in range(y + 2, OVERWORLD_BUILD_LIMIT, 32):
-            blocks = await asyncio.gather(*(probe.block(snap, (x, level, z))
-                                            for level in range(bottom, min(bottom + 32, OVERWORLD_BUILD_LIMIT))))
-            if any(not dry_air(block) and not (not wet_block(block)
-                   and (block.get("name") or "").endswith("_leaves")) for block in blocks):
-                return False
-        return True
-
-    @staticmethod
     def walk_steps(origin, action):
         if (action.name != "move_to" or action.emergency or action.verify not in {"move", "gain"}
+                or action.purpose == MINE_EXIT_DIRECT
                 or (action.verify == "gain" and not action.route)):
             return ()
         landing = tuple(action.evidence)
@@ -128,6 +129,7 @@ class MineExit:
             self.links.clear()
             self.protected.clear()
             self.openings.clear()
+            self.reset_direct_return()
             steps = steps[(origin, *steps).index(self.entrance):]
             origin = self.entrance
         # An approach to a mineable block can also run entirely above ground.

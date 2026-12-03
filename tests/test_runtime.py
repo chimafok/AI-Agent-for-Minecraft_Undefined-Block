@@ -22,7 +22,7 @@ from mc_harness.api import TERRAIN_CONNECTIONS, GameClient, GameError
 from mc_harness.demo import DemoWorld, run_demo
 from mc_harness.execution import LEGACY_PASSAGE_SUMMARY, Executor
 from mc_harness.journal import Journal
-from mc_harness.mine_exit import MINE_FLOOR_REPLACEMENT, MINE_SUPPLY_RETURN
+from mc_harness.mine_exit import MINE_EXIT_DIRECT, MINE_FLOOR_REPLACEMENT, MINE_SUPPLY_RETURN
 from mc_harness.minerals import follows_vein
 from mc_harness.model import Advisor
 from mc_harness.navigation import Terrain
@@ -4266,6 +4266,89 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         blocks[direct] = "stone"
         alternate = await strategy.return_to_mine_entrance(snap)
         self.assertEqual((alternate.evidence, alternate.route["goal"]), (detour[-1], entrance))
+
+    async def test_direct_mine_return_retries_only_after_a_timeout_at_a_new_stand(self):
+        entrance, middle, previous, home = ((x, 70, 0) for x in range(4))
+        cases = (
+            ("arrives", ((middle, "timeout"), (entrance, None))),
+            ("stationary", ((home, "timeout"),)),
+            ("revisited", ((middle, "timeout"), (home, "timeout"))),
+            ("no_path", ((home, "path_not_found"),)),
+        )
+        for scenario, stops in cases:
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
+                remaining = iter(stops)
+                requests = []
+
+                def publish(stand):
+                    observer.publish({"ready": True, "alive": True, "busy": None, "on_ground": True,
+                                      "pos": stand_position(stand), "dimension": "overworld"})
+
+                async def observe(name, args):
+                    self.assertEqual(name, "get_block")
+                    return {"name": "stone" if args["pos"][1] == 69 else "air"}
+
+                async def act(name, args):
+                    requests.append((name, args))
+                    stand, error = next(remaining)
+                    publish(stand)
+                    if error:
+                        raise GameError(error, details={"pos": stand_position(stand)})
+                    return {"pos": stand_position(stand)}
+
+                async def fresh_status(scope, stamp):
+                    observer.publish(observer.latest.status)
+                    return observer.latest.status
+
+                api = SimpleNamespace(session=1, observe=observe, act=act, stop=AsyncMock(return_value={"released": True}))
+                observer = Observer(api)
+                publish(home)
+                probe = Probe(api)
+                probe.enter(observer.latest)
+                strategy = Strategy(api, probe, enclosed_mining=True)
+                mine = strategy.mine_exit
+                mine.record(move(middle, "下矿", purpose="mine_descent"), entrance, entrance)
+                mine.record(move(previous, "下矿"), middle)
+                mine.record(move(home, "下矿"), previous)
+                strategy.passage_rooms.update(mine.links)
+                journal = Journal(Path(directory) / "runtime.sqlite3", "mine-exit")
+                await journal.initialize()
+                executor = Executor(api, observer, probe, journal, strategy)
+
+                with patch.object(observer, "status_after", side_effect=fresh_status):
+                    for _, error in stops:
+                        snap = observer.latest
+                        action = await strategy.return_to_mine_entrance(snap, direct=True)
+                        self.assertEqual((action.purpose, action.evidence), (MINE_EXIT_DIRECT, entrance))
+                        self.assertEqual((action.args["range"], action.args["allow_partial"], action.args["timeout"]),
+                                         (0, False, 60_000))
+                        deadline = time.monotonic() + 70
+                        result = await executor.perform(action, snap, {}, deadline)
+                        if error == "timeout":
+                            self.assertEqual(result, "pending")
+                            before = len(requests)
+                            self.assertEqual(await executor.perform(action, observer.latest, {}, deadline), "skipped")
+                            self.assertEqual(len(requests), before)
+                            executor._next_stop = 0
+                            await executor.reconcile(observer.latest)
+                            self.assertTrue(executor.pending)
+                            ident = next(iter(executor.pending))
+                            executor.recovery_started[ident] -= 2
+                            await executor.reconcile(observer.latest)
+                            self.assertFalse(executor.pending)
+                        else:
+                            self.assertEqual(result, "blocked" if error else "success")
+
+                action = await strategy.return_to_mine_entrance(observer.latest, direct=True)
+                self.assertEqual(len(requests), len(stops))
+                self.assertEqual(api.stop.await_count, sum(error == "timeout" for _, error in stops))
+                if scenario == "arrives":
+                    self.assertIsNone(action)
+                    self.assertFalse(mine.direct_return_origins)
+                else:
+                    self.assertEqual((action.purpose, action.evidence, action.route["goal"]),
+                                     ("mine_exit", previous, entrance))
+                    self.assertFalse(probe.deferred("move_to", entrance))
 
     async def test_mine_return_reaches_and_rechecks_an_unrecorded_step_between_known_stands(self):
         entrance, upper, lower, home = (0, 70, 0), (1, 70, 0), (2, 69, 0), (3, 69, 0)
