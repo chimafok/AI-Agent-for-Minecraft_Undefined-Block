@@ -35,6 +35,7 @@ PIGLIN_BARTER = NETHER + "distract_piglin"
 RESPAWN_ANCHOR = NETHER + "charge_respawn_anchor"
 BREW = NETHER + "brew_potion"
 LODESTONE = ADVENTURE + "use_lodestone"
+EARLY_DIAMOND_PICKAXES = 2
 DIAMOND_ARMOR = (
     ("head", "head", "diamond_helmet"),
     ("chest", "torso", "diamond_chestplate"),

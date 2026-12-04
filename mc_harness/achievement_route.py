@@ -10,7 +10,9 @@ from .inventory import count_items, meets_pick_requirement, obsolete_pickaxes, s
 from .achievement_branches import optional
 from .achievement_chests import remember_chests, surface_milestones, visit_chest
 from .achievement_end import gateway, observe_gateway
-from .achievement_nether import can_return, explore_nether, finish_upgrades, missing_armor
+from .achievement_nether import (
+    can_return, explore_nether, finish_upgrades, missing_armor, needs_template, return_from_nether,
+)
 from .achievement_rules import (
     ANCIENT,
     BASTION_LOOT,
@@ -18,6 +20,7 @@ from .achievement_rules import (
     BREEDING_FOOD,
     BREEDING_SECONDS,
     DIAMOND_ARMOR,
+    EARLY_DIAMOND_PICKAXES,
     IRON_ARMOR,
     LAVA_BUCKET,
     NETHERITE_TEMPLATE,
@@ -33,6 +36,7 @@ from .achievement_portals import (
     LAVA_SEARCH_LEVEL,
     LIQUID_SCAN_RADIUS,
     OBSIDIAN_RESERVE,
+    PORTAL_CROSSING_TIMEOUT,
     collect_lava,
     first_round_trip,
     lava_bucket_surfaces,
@@ -99,6 +103,24 @@ class AchievementRoute:
             return {item: 2 for item in BREEDING_FOOD.values() if item in FOOD_POINTS}
         return {}
 
+    async def return_for_food(self, snap, inv, bag):
+        self.enter(snap)
+        portals = self.state["portals"]
+        if not portals.get("nether", {}).get("valid"):
+            hits = await self.hits(snap, PORTAL_TYPES, 16)
+            if hits:
+                _, point = min(hits, key=lambda hit: math.dist(snap.pos, hit[1]))
+                portals["nether"] = {"pos": list(point), "valid": True}
+        kind = "first_return" if self.state["stage"] == 7 else "food_return"
+        return await return_from_nether(self, snap, inv, bag, kind=kind)
+
+    def food_portal_pending(self):
+        now = time.time()
+        crossing = self.state.get("crossing") or {}
+        return (now < self.state.get("portal_clear_after", 0)
+                or (crossing.get("kind") in {"first_return", "food_return"}
+                    and now - crossing.get("at", 0) < PORTAL_CROSSING_TIMEOUT))
+
     async def refresh(self, snap):
         self.enter(snap)
         await observe_crossing(self, snap)
@@ -109,6 +131,11 @@ class AchievementRoute:
         if snap.scope[2] == "end":
             await observe_gateway(self, snap)
         await self.save()
+
+    def expire_idle_overworld_round(self):
+        work = self.state.get("overworld_work", {})
+        if work.get("idle_until") is not None and (active := work.get("round")):
+            active["until"] = min(active["until"], time.time())
 
     async def save(self):
         if self.state != self.saved:
@@ -129,6 +156,7 @@ class AchievementRoute:
                 self.state.pop("overworld_work", None)
             self.state["death"] = snap.scope[3]
             self.state.pop("crossing", None)
+            self.state.pop("resume_nether_after_food", None)
             self.state.pop("chest_visit", None)
             self.state.pop("lava_heading", None)
             self.state.pop("underground_lava_sources", None)
@@ -456,12 +484,14 @@ class AchievementRoute:
             if milestones - previous:
                 self.state["surface_chest_visit"] = True
             self.state["surface_milestones"] = sorted(previous | milestones)
-        eligible = (dim == "overworld" or (dim == "nether" and self.state.get("nether_work")
+        nether_work = self.state.get("nether_work", {})
+        bastion_near = nether_work.get("bastion_near")
+        eligible = (dim == "overworld" or (dim == "nether" and nether_work
+                                          and not needs_template(inv, bag, done)
                                           and (not can_return(inv, bag, done) or self.state.get("chest_visit"))))
         if (remaining > 0 and eligible and not self.state.get("outside_island") and not self.state.get("crossing")
                 and not self.state.get("sleep_bed")):
-            nether_work = self.state.get("nether_work", {})
-            search_bastion = (dim == "nether" and ANCIENT in done and nether_work.get("bastion_near")
+            search_bastion = (dim == "nether" and ANCIENT in done and bastion_near
                               and (not bag[NETHERITE_TEMPLATE] or BASTION_LOOT in scores and BASTION_LOOT not in done))
             action = await visit_chest(self, snap, inv, bag, done, scores, remaining_armor,
                                        surface_allowed=self.state.get("surface_chest_visit"),
@@ -484,6 +514,9 @@ class AchievementRoute:
             self.state.pop("sleep_bed", None)
         if stage > 6 and stage < 13 and self.state.get("outside_island"):
             return []
+        if dim == "overworld" and self.state.get("resume_nether_after_food"):
+            action = await portal_travel(self, snap, "nether", "nether_enter")
+            return self.choice("补给结束，返回下界继续任务", action)
         if (stage in {6, 7, 9} and dim == "overworld"
                 and not (self.state.get("nether_returned") or self.state.get("nether_died"))):
             repair = await self.equipment(snap, inv, bag, repair=True)
@@ -571,7 +604,8 @@ class AchievementRoute:
             (2, "bucket", 2),
             (2, "iron_ingot", 2),
         )
-        diamond = ((3, "diamond_pickaxe", 1), (3, "diamond_sword", 1),
+        pickaxes = 1 if repair else EARLY_DIAMOND_PICKAXES
+        diamond = ((3, "diamond_pickaxe", pickaxes), (3, "diamond_sword", 1),
                    *((4, item, 1) for _, _, item in DIAMOND_ARMOR), (5, "diamond", 2))
         for step, item, count in (diamond[:-1] if repair else (*early, *diamond)):
             if item == "iron_boots" and IRON_ARMOR in completed and wearing_diamond_armor(inv):

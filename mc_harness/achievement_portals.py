@@ -21,6 +21,7 @@ def _typed_scan_radii(start):
 
 
 PORTAL_OBSIDIAN = 10
+PORTAL_CROSSING_TIMEOUT = 18
 OBSIDIAN_RESERVE = PORTAL_OBSIDIAN + RECIPES["enchanting_table"][1]["obsidian"]
 LIQUID_SCAN_RADIUS = 32
 LAVA_SCAN_RADII = _typed_scan_radii(LIQUID_SCAN_RADIUS)
@@ -308,8 +309,11 @@ async def observe_crossing(route, snap):
     elif crossing["kind"] == "nether_return":
         route.state["nether_returned"] = True
         route.state.pop("overworld_work", None)
+    elif crossing["kind"] == "food_return":
+        route.state["resume_nether_after_food"] = True
     elif crossing["kind"] == "nether_enter":
         route.state["nether_entered"] = True
+        route.state.pop("resume_nether_after_food", None)
 
 
 async def gravel(route, snap, inv, bag):
@@ -517,7 +521,7 @@ async def portal_travel(route, snap, destination, kind, *, point=None, names=POR
         crossing = route.state.get("crossing")
         if crossing and crossing["kind"] == kind:
             route.strategy.blocked_reason = "等待传送门切换维度"
-            if now - crossing["at"] < 18:
+            if now - crossing["at"] < PORTAL_CROSSING_TIMEOUT:
                 return None
             route.state.pop("crossing", None)
         action = await leave_portal(route, snap, "离开落点传送门，准备回程", allow_low_floor=nether_portal)
@@ -573,9 +577,8 @@ async def portal_travel(route, snap, destination, kind, *, point=None, names=POR
                             route, snap, portal, names, jump=distance == 2, stand=stand):
                         if (await route.probe.floor_check(snap, stand)).safe:
                             stands.add(stand)
-    if stands:
-        return await route.strategy.resource_route(snap, point, stands, "靠近传送门入口", partial=True, uphill=True)
-    return None
+    return await route.strategy.resource_route(snap, point, stands, "靠近传送门入口",
+                                               partial=True, uphill=True)
 
 
 def low_floor_landing(pos, stand, floor):

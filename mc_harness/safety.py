@@ -184,13 +184,13 @@ def needs_air(status, threshold=8):
     return not status.get("in_lava") and (bool(status.get("submerged")) or low_oxygen(status, threshold))
 
 
-def environmental_danger(snap, probe, *, protected_burn=False):
+def environmental_danger(snap, probe, *, protected_burn=False, swimming=False):
     status = snap.status
     if status.get("in_lava") or (status.get("on_fire") and not protected_burn):
         return "岩浆或着火"
-    if low_oxygen(status):
+    if low_oxygen(status, 12 if swimming else 8):
         return LOW_OXYGEN
-    if status.get("submerged"):
+    if status.get("submerged") and (not swimming or not isinstance(status.get("oxygen"), (int, float))):
         return SUBMERGED
     if snap.pos and not probe.inside(snap, snap.pos, 1):
         return "接近活动边界"
@@ -201,8 +201,8 @@ def immediate_danger(snap, probe, combat=None):
             (combat and (combat.ghast_flight(snap) or combat.incoming_shulker_bullet(snap))))
 
 
-def danger(snap, probe, *, threats=None):
-    if reason := environmental_danger(snap, probe):
+def danger(snap, probe, *, threats=None, swimming=False):
+    if reason := environmental_danger(snap, probe, swimming=swimming):
         return reason
     if snap.arrows and probe.incoming_arrow(snap):
         return INCOMING_ARROW

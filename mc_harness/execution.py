@@ -19,6 +19,7 @@ from .world import cell, position, stand_position
 
 HELD_MOVEMENT = {"sprint", "evade", "burst"}
 UNCERTAIN_ERRORS = {"interrupted", "dead", "not_connected", "inventory_full"}
+PENDING_RECHECK_TIMEOUT = 8.0
 RETREAT_HANDOFF_LEAD = 0.45
 RETREAT_HANDOFF_MARGIN = 0.30
 
@@ -85,6 +86,7 @@ class Executor:
         self._next_stop = 0
         self.pending = {}
         self.recovery_started = {}
+        self.confirmed_actions = 0
         self.confirmed_ore_breaks = set()
         self.held_movement = None
         self.shield_scope = None
@@ -100,10 +102,10 @@ class Executor:
         self.strategy.enter(snap)
         self.confirmed_ore_breaks.clear()
 
-        workstations, walks, mining, supply = await asyncio.gather(
+        workstations, walks, mining, supply, abandoned = await asyncio.gather(
             self.journal.confirmed_station_actions(WORKSTATIONS), self.journal.recent_confirmed_walks(),
             self.journal.confirmed_mining_actions(LEGACY_PASSAGE_SUMMARY),
-            self.journal.latest_mining_supply(),
+            self.journal.latest_mining_supply(), self.journal.abandoned_veins(snap.scope),
         )
         if supply and same_world(supply["before"], snap.scope):
             self.strategy.mining_supply = PassageSupply.restore(supply["mining_supply"])
@@ -117,7 +119,11 @@ class Executor:
                 if not self.probe.walked or self.probe.walked[-1] != point:
                     self.probe.walked.append(point)
         last_ore = None
-        restored_vein = None
+        restored_vein = abandoned[-1]["state"] if abandoned else None
+        vein_cutoff = abandoned[-1]["after_action"] if abandoned else 0
+        self.strategy.abandoned_vein_points.update(
+            (record["item"], tuple(point)) for record in abandoned for point in record["points"]
+        )
         for entry in mining:
             if not same_world(entry["before"], snap.scope):
                 continue
@@ -125,13 +131,13 @@ class Executor:
             if entry.get("mine_walk"):
                 self.strategy.mine_exit.record(action, cell(entry["before"]["pos"]), entry.get("mine_exit_entrance"))
             self.strategy.record_passage_action(action, entry["before"].get("pos"))
-            if entry.get("vein"):
+            if entry["id"] > vein_cutoff and entry.get("vein"):
                 restored_vein = entry["vein"]
             if action.name == "dig" and (ore := MINE_ORES.get(action.block)) and action.item == ore[0]:
                 self.confirmed_ore_breaks.add(action.item)
                 if action.verify in BLOCK_BREAKS and (last_ore is None or ore[1] >= last_ore[0]):
                     last_ore = ore[1], entry, action
-        if restored_vein:
+        if restored_vein is not None:
             self.strategy.vein_item = restored_vein["item"]
             self.strategy.vein_frontier.update(map(tuple, restored_vein["points"]))
             self.strategy.pending_veins.update(
@@ -213,7 +219,7 @@ class Executor:
                     or not follows_surface(crossing.start, stand_position(crossing.landing), snap.pos, crossing.drift))
         if not action.route or (action.name != "move_to" and action.verify != "sprint"):
             return False
-        if snap.status.get("in_water") or snap.status.get("submerged"):
+        if (snap.status.get("in_water") or snap.status.get("submerged")) and not action.args.get("allow_water"):
             return True
         if action.route["kind"] == "pathfinder" or not action.route.get("waypoints"):
             return False
@@ -231,7 +237,6 @@ class Executor:
             self.probe.defer("move_to", landing, cooldown)
         elif route["kind"] == "pathfinder":
             self.probe.defer("pathfinder_goal", tuple(route["target"][::2]), cooldown)
-            self.probe.defer("move_to", landing, cooldown)
         else:
             self.probe.defer_edge(origin, landing, route["kind"], cooldown)
         if action.purpose != "retreat_walk":
@@ -282,7 +287,9 @@ class Executor:
             return False
         if self.intentional(action):
             return not self.combat.can_continue(snap, action, in_flight=in_flight)
-        return (self.observer.danger != serial or danger(snap, self.probe)
+        swimming = in_flight and action.name == "move_to" and action.args.get("allow_water") is True
+        return (self.observer.danger != serial
+                or (danger(snap, self.probe, swimming=True) if swimming else danger(snap, self.probe))
                 or (action.verify == "surface_move" and low_oxygen(snap.status, 12))
                 or ((action.name == "move_to" or action.verify in HELD_MOVEMENT | {"move"}) and action.evidence
                     and unsafe_destination(snap, action.evidence, probe=self.probe)))
@@ -539,6 +546,9 @@ class Executor:
                     and point != home and (not passage or point != passage.landing)):
                 if not await Terrain(self.probe, snap).dry_step(home, point):
                     return False
+            if action.args.get("require_full_path"):
+                return (bool(point) and not unsafe_destination(snap, point, probe=self.probe)
+                        and await Terrain(self.probe, snap, renewed=True).dry_step(point, point))
             renewed = ((action.route and action.route["kind"] == "pathfinder")
                        or (action.verify == "gain" and point == home))
             return (bool(point) and (action.emergency or not unsafe_destination(snap, point, probe=self.probe))
@@ -1083,6 +1093,7 @@ class Executor:
         if outcome.get("mine_walk"):
             mine_exit.record(action, cell(entry["before"]["pos"]), entry.get("mine_exit_entrance"))
         if status == "已确认":
+            self.confirmed_actions += 1
             before = entry["before"] if entry else {}
             self.strategy.record_station_action(action, before.get("count", 0), before.get("pos"))
             self.strategy.record_passage_action(action, entry["before"].get("pos") if entry else None)
@@ -1149,9 +1160,21 @@ class Executor:
                 await self.finish(ident, action, "中断后未确认效果", reason="偏离已核对路线")
                 continue
             self.observer.invalidate_inventory()
-            verdict = await self.verify(action, entry["before"], {}, snap)
+            started = self.recovery_started[ident]
+            remaining = max(0.0, started + PENDING_RECHECK_TIMEOUT - time.monotonic())
+            recheck = asyncio.timeout(remaining)
+            try:
+                async with recheck:
+                    verdict = await self.verify(action, entry["before"], {}, snap)
+            except TimeoutError:
+                verdict = None
             if verdict is True:
                 await self.finish(ident, action, "已确认")
-            elif verdict is False and time.monotonic() - self.recovery_started[ident] >= 1.2:
-                reason = "timeout" if entry.get("direct_return_timeout") else "重新规划"
-                await self.finish(ident, action, "中断后未确认效果", reason=reason)
+                continue
+            delay = 1.2 if verdict is False else PENDING_RECHECK_TIMEOUT
+            if not recheck.expired() and time.monotonic() - started < delay:
+                continue
+            reason = "重新规划" if verdict is False else "核对超时"
+            if entry.get("direct_return_timeout"):
+                reason = "timeout"
+            await self.finish(ident, action, "中断后未确认效果", reason=reason)

@@ -1,26 +1,26 @@
 import math
-import time
 from dataclasses import replace
 
 from .achievement_branches import hunt_for, optional, window
+from .achievement_chests import visit_chest
 from .achievement_portals import build_portal, gravel, leave_portal, portal_travel
 from .achievement_rules import (ANCIENT, BASTION, BLAZE, DIAMOND_ARMOR, FORTRESS, FORTRESS_BLOCKS,
                                 NETHERITE_ARMOR, NETHERITE_HOE, NETHERITE_TEMPLATE, NETHER_BIOMES, PIGLIN_BARTER, PORTAL_TYPES,
                                 SPYGLASS_GHAST, WITHER_SKULL)
 from .actions import Action
 from .probe import CARDINAL, TYPED_SCAN_MAX_RADIUS
-from .strategy import action_key
+from .strategy import MiningPassage, action_key
 from .world import cell
 
 TEMPLATE = NETHERITE_TEMPLATE
 BASTION_BLOCKS = {"polished_blackstone_bricks", "cracked_polished_blackstone_bricks",
                   "polished_blackstone_brick_stairs", "polished_blackstone_brick_wall",
                   "chiseled_polished_blackstone", "gilded_blackstone"}
-STRUCTURE_BLOCKS = {FORTRESS: FORTRESS_BLOCKS, BASTION: BASTION_BLOCKS}
+FORTRESS_MARKERS = FORTRESS_BLOCKS - {"spawner"}
+STRUCTURE_BLOCKS = {FORTRESS: FORTRESS_MARKERS, BASTION: BASTION_BLOCKS}
 STRUCTURE_SCAN_RADII = (16, 32, 64, TYPED_SCAN_MAX_RADIUS)
-BIOMES = {"nether_wastes", "crimson_forest", "warped_forest", "soul_sand_valley", "basalt_deltas"}
-NETHER_ROUND_SECONDS = 90
-NETHER_STALLED_ROUNDS = 3
+STRUCTURE_SEARCH_Y = 40
+STRUCTURE_SEARCH_DEBRIS = 16
 
 
 def missing_armor(inventory, bag):
@@ -34,61 +34,143 @@ def netherite_units(bag):
     return bag["ancient_debris"] + bag["netherite_scrap"] + 4 * bag["netherite_ingot"]
 
 
+def needs_debris(inventory, bag, done):
+    required = 4 * len(missing_armor(inventory, bag))
+    if required and not bag[TEMPLATE]:
+        required = max(required, STRUCTURE_SEARCH_DEBRIS)
+    return ANCIENT not in done or netherite_units(bag) < required
+
+
+def needs_template(inventory, bag, done):
+    return not bag[TEMPLATE] and not needs_debris(inventory, bag, done)
+
+
 def can_return(inventory, bag, done):
     if NETHERITE_ARMOR in done:
         return True
-    return ANCIENT in done and bag[TEMPLATE] > 0 and netherite_units(bag) >= 4 * len(missing_armor(inventory, bag))
+    return bag[TEMPLATE] > 0 and not needs_debris(inventory, bag, done)
 
 
-async def structure_hits(route, snap, done):
-    observed = route.probe.observed_blocks(snap, FORTRESS_BLOCKS | BASTION_BLOCKS, STRUCTURE_SCAN_RADII[0])
+async def structure_hits(route, snap, done, *, scan_goals=STRUCTURE_BLOCKS, refresh_distance=None):
+    observed = route.probe.observed_blocks(snap, FORTRESS_MARKERS | BASTION_BLOCKS, STRUCTURE_SCAN_RADII[0])
     structures = {}
     confirmed = ANCIENT in done
     scans = route.state.setdefault("nether_structure_scans", {}) if confirmed else {}
     for goal, blocks in STRUCTURE_BLOCKS.items():
         hits = {(name, point) for name, point in observed if name in blocks}
-        if confirmed:
-            scan = scans.get(goal)
-            if scan is None or math.dist(snap.pos, scan["center"]) > scan["radius"]:
+        scan = scans.get(goal)
+        if confirmed and goal in scan_goals:
+            if scan is not None:
+                distance = scan["radius"] if refresh_distance is None else min(scan["radius"], refresh_distance)
+            if scan is None or math.dist(snap.pos, scan["center"]) > distance:
                 for radius in STRUCTURE_SCAN_RADII:
                     found = await route.hits(snap, blocks, radius)
                     if found:
                         break
                 scan = scans[goal] = {"center": list(snap.pos), "radius": radius,
                                       "hits": [[name, list(point)] for name, point in found]}
-            hits.update((name, tuple(point)) for name, point in scan["hits"])
+        if scan:
+            hits.update((name, tuple(point)) for name, point in scan["hits"] if name in blocks)
         if hits:
             structures[goal] = sorted(hits, key=lambda hit: (math.dist(snap.pos, hit[1]), hit[1]))
     return structures
 
 
-def track_exploration(route, snap, bag, done, structures):
-    now = time.time()
-    work = route.state.setdefault("nether_work", {})
-    seen_biomes = work.setdefault("biomes", [])
-    biome = snap.status.get("biome")
-    if isinstance(biome, str):
-        biome = biome.removeprefix("minecraft:")
-        if biome in BIOMES and biome not in seen_biomes:
-            seen_biomes.append(biome)
-    discovered = work.setdefault("structures", [])
-    for label in structures:
-        if label not in discovered:
-            discovered.append(label)
-    progress = [netherite_units(bag), bag[TEMPLATE], len(seen_biomes), len(discovered), len(done)]
-    previous = work.get("progress", ())
-    if not previous or any(value > old for value, old in zip(progress, previous)):
-        work.update(until=now + NETHER_ROUND_SECONDS, stalled=0,
-                    progress=[max(value, old) for value, old in zip(progress, previous)] if previous else progress)
-    elif now >= work["until"]:
-        work["until"] = now + NETHER_ROUND_SECONDS
-        work["stalled"] += 1
-        if work["stalled"] >= NETHER_STALLED_ROUNDS:
-            work["stalled"] = 0
-            work["direction"] = (work.get("direction", -1) + 1) % len(CARDINAL)
-            route.strategy.tunnel_anchor = None
-            route.strategy.detour_heading = None
-    return work
+def remember_structure_sites(route, snap, structures, work):
+    sites = work.setdefault("structure_sites", {})
+    if "structure_order" not in work:
+        work.pop("structure_target", None)
+    order = work.setdefault("structure_order", [])
+    for goal, site in sites.items():
+        point = tuple(site["pos"])
+        if (goal not in structures and site["block"] in STRUCTURE_BLOCKS.get(goal, ())
+                and route.probe.inside(snap, point, 1)):
+            structures[goal] = [(site["block"], point)]
+    for goal in sorted(structures, key=lambda goal: math.dist(snap.pos, structures[goal][0][1])):
+        name, point = structures[goal][0]
+        sites.setdefault(goal, {"block": name, "pos": list(point)})
+        if goal not in order:
+            order.append(goal)
+
+
+async def advance_structure_passage(route, snap, inv, bag, work, *, toward=None):
+    strategy = route.strategy
+    home = cell(snap.pos)
+    x, y, z = home
+    if y != STRUCTURE_SEARCH_Y:
+        distances = strategy.mine_exit.distances(home)
+        stand = min((point for point in distances if point[1] == STRUCTURE_SEARCH_Y),
+                    key=lambda point: (distances[point], point), default=None)
+        if stand is not None and (action := await strategy.follow_mine_route(snap, stand, repair_with=bag)):
+            return action
+        if y < STRUCTURE_SEARCH_Y:
+            return await strategy.climb_surface(snap, inv, bag, (x, STRUCTURE_SEARCH_Y, z), stand_goal=True)
+        return await strategy.descend(snap, inv, bag, item="ancient_debris", passage_only=True)
+
+    heading = tuple(work.get("structure_heading", ()))
+    if heading in CARDINAL:
+        directions = (heading,)
+    elif toward is not None:
+        directions = sorted(CARDINAL, key=lambda direction: math.dist((x + direction[0], y, z + direction[1]), toward))
+    else:
+        directions = CARDINAL
+    for dx, dz in directions:
+        landing = x + dx, y, z + dz
+        if not route.probe.waypoint_available(snap, landing):
+            continue
+        if action := await strategy.continue_mining_passage(
+                snap, inv, bag, step=MiningPassage(home, landing), supply_target=toward,
+                dig_summary="沿 Y=40 开挖通道寻找下界结构"):
+            work["structure_heading"] = [dx, dz]
+            return action
+    strategy.blocked_reason = strategy.blocked_reason or "Y=40 的勘探方向暂无可安全施工的下一段"
+    return None
+
+
+async def approach_structure(route, snap, inv, bag, hits, *, enter=False):
+    points = [point for _, point in hits[:8]]
+    if enter:
+        stands = [(x, y + 1, z) for _, (x, y, z) in hits]
+        if action := await route.strategy.resource_route(
+                snap, points[0], stands, "前往已核验的下界要塞站位", avoid=route.probe.walked):
+            return action
+    for point in points:
+        if action := await route.strategy.move_toward(
+                snap, point, "靠近已发现的下界结构", detour=True, work_block=True):
+            if not route.probe.deferred(action.name, action_key(action)):
+                return action
+    return await route.strategy.plan_mining_approach(
+        snap, inv, bag, points, can_interact=route.strategy.work_block_reachable, liquid=None)
+
+
+async def search_structures(route, snap, inv, bag, done, scores, structures, work):
+    current = work.get("structure_target")
+    if FORTRESS in done:
+        goal = BASTION
+    elif current in structures:
+        goal = current
+    else:
+        goal = next((site for site in work["structure_order"] if site in structures), None)
+    if current != goal:
+        work["structure_target"] = goal
+        work.pop("structure_heading", None)
+        route.strategy.mining_route = None
+    hits = structures.get(goal, ())
+    if goal == BASTION and hits:
+        if work["bastion_near"]:
+            if action := await visit_chest(
+                    route, snap, inv, bag, done, scores, len(missing_armor(inv, bag)),
+                    surface_allowed=False, structure=True, search_bastion=True):
+                return route.choice("寻找堡垒遗迹的升级模板", action)
+        if math.dist(snap.pos, hits[0][1]) <= 5:
+            return route.choice("在堡垒遗迹中寻找宝箱", await route.scout(snap))
+    if hits:
+        action = await approach_structure(route, snap, inv, bag, hits, enter=goal == FORTRESS)
+        if action is None:
+            action = await advance_structure_passage(route, snap, inv, bag, work, toward=hits[0][1])
+        return route.choice(goal, action)
+    objective = "沿 Y=40 寻找堡垒遗迹" if goal == BASTION else "沿 Y=40 寻找下界要塞或堡垒遗迹"
+    return route.choice(objective, await advance_structure_passage(route, snap, inv, bag, work))
 
 
 async def spot_ghast(route, snap, bag):
@@ -103,15 +185,16 @@ async def spot_ghast(route, snap, bag):
     return None
 
 
-async def return_from_nether(route, snap, inv, bag):
-    route.state["nether_returning"] = True
+async def return_from_nether(route, snap, inv, bag, *, kind="nether_return"):
+    if kind == "nether_return":
+        route.state["nether_returning"] = True
     if route.strategy.mine_exit.entrance and route.in_mine(snap):
         if action := await route.strategy.return_to_mine_entrance(snap, bag, direct=True):
             return action
     if not route.state["portals"].get("nether", {}).get("valid"):
         # Reconcile a legacy checkpoint whose previous route already dismantled its portal.
         return await build_portal(route, snap, inv, bag)
-    return await portal_travel(route, snap, "overworld", "nether_return")
+    return await portal_travel(route, snap, "overworld", kind)
 
 
 async def explore_nether(route, snap, inv, bag, done, scores, remaining):
@@ -157,11 +240,24 @@ async def explore_nether(route, snap, inv, bag, done, scores, remaining):
     if site and not route.strategy.mine_exit.entrance and (await route.probe.floor_check(snap, tuple(site))).safe:
         route.strategy.mine_exit.entrance = tuple(site)
 
-    structures = await structure_hits(route, snap, done)
-    work = track_exploration(route, snap, bag, done, structures)
+    work = route.state.setdefault("nether_work", {})
+    need_debris = needs_debris(inv, bag, done)
+    seeking_template = not need_debris and not bag[TEMPLATE]
+    target = work.get("structure_target")
+    if seeking_template and FORTRESS in done:
+        scan_goals = (BASTION,)
+    elif seeking_template and target in work.get("structure_order", ()):
+        scan_goals = (target,)
+    else:
+        scan_goals = STRUCTURE_BLOCKS
+    structures = await structure_hits(route, snap, done, scan_goals=scan_goals,
+                                      refresh_distance=STRUCTURE_SCAN_RADII[0] if seeking_template else None)
+    remember_structure_sites(route, snap, structures, work)
     nearby_structures = {label for label, hits in structures.items() if math.dist(snap.pos, hits[0][1]) <= 16}
     work["structure_near"] = bool(nearby_structures)
     work["bastion_near"] = BASTION in nearby_structures
+    if seeking_template:
+        return await search_structures(route, snap, inv, bag, done, scores, structures, work)
     for goal, item, mobs in ((BLAZE, "blaze_rod", {"blaze"}),
                              (WITHER_SKULL, "wither_skeleton_skull", {"wither_skeleton"})):
         if goal in scores and goal not in done:
@@ -184,7 +280,6 @@ async def explore_nether(route, snap, inv, bag, done, scores, remaining):
                                  only=scores.keys() - {ANCIENT}):
         return choices
 
-    need_debris = ANCIENT not in done or netherite_units(bag) < 4 * len(missing_armor(inv, bag))
     if need_debris:
         if not route.strategy.mine_exit.entrance and (await route.probe.floor_check(snap, home)).safe:
             route.state["nether_mine_entrance"] = list(home)
@@ -201,19 +296,11 @@ async def explore_nether(route, snap, inv, bag, done, scores, remaining):
                 if action := await route.strategy.move_toward(snap, point, "靠近已发现的下界结构", detour=True):
                     if not route.probe.deferred(action.name, action_key(action)):
                         return route.choice(goal, action)
-    if not need_debris and not bag[TEMPLATE] and route.in_mine(snap):
-        if action := await route.strategy.return_to_mine_entrance(snap, bag, direct=True):
-            return route.choice("返回矿口寻找堡垒遗迹", action)
     if choices := await optional(route, snap, inv, bag, done, scores, remaining, only=scores.keys() - {ANCIENT}):
         return choices
-    direction = work.get("direction")
-    action = await route.scout(snap, direction=CARDINAL[direction]) if direction is not None else None
-    if not action:
-        action = await route.scout(snap)
-    objective = ("寻找堡垒遗迹的升级模板" if not bag[TEMPLATE] and not need_debris
-                 else "寻找未探索的下界群系" if NETHER_BIOMES in scores and NETHER_BIOMES not in done
+    objective = ("寻找未探索的下界群系" if NETHER_BIOMES in scores and NETHER_BIOMES not in done
                  else "沿安全路线继续勘探")
-    return route.choice(objective, action)
+    return route.choice(objective, await route.scout(snap))
 
 
 async def smith(route, snap, inv, bag, base, product, slot=None):

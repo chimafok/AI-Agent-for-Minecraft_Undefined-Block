@@ -7,7 +7,8 @@ WOODS = ("oak", "birch", "spruce", "jungle", "acacia", "dark_oak", "mangrove", "
 LOGS = {wood + "_log" for wood in WOODS}
 PLANKS = {wood + "_planks" for wood in WOODS}
 BRIDGE_BLOCKS = ("cobblestone", "cobbled_deepslate", "andesite", "diorite", "granite", "tuff",
-                 "stone", "deepslate", "blackstone", "netherrack", "dirt", "coarse_dirt", "rooted_dirt")
+                 "stone", "deepslate", "blackstone", "netherrack", "dirt", "coarse_dirt", "rooted_dirt",
+                 "basalt", "smooth_basalt", "soul_soil", "nether_bricks", "red_nether_bricks")
 DISCARDABLE_JUNK = ("rotten_flesh", "spider_eye", "poisonous_potato", "gunpowder", "ink_sac")
 DISCARDABLE_MINERALS = (
     "redstone", "raw_copper", "copper_ingot",
@@ -21,7 +22,6 @@ COOKED_MEAT = {
 }
 RAW_MEAT = frozenset(COOKED_MEAT)
 LOW_FOOD_HEALTH = 12
-FOOD_RESTOCK = 11
 MEAT_RESERVE = 8
 # Minecraft Java 1.21.11 food points, in the existing preference order for ties.
 FOOD_POINTS = {

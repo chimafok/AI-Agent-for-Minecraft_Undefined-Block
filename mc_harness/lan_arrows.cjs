@@ -1,7 +1,7 @@
 'use strict'
 
 const path = require('node:path')
-const { installMovementApi, usesWaterCorridor } = require('./lan_movement.cjs')
+const { installMovementApi, usesWaterCorridor, withTravelLimits } = require('./lan_movement.cjs')
 const BOW_MOBS = new Set(['skeleton', 'stray', 'bogged', 'parched'])
 
 function limitLongMoves (bot, session) {
@@ -15,28 +15,7 @@ function limitLongMoves (bot, session) {
         !(Math.hypot(goal.x - origin.x, goal.z - origin.z) > 24)) {
       return goto.call(this, goal, ...args)
     }
-    const water = bot.registry.blocksByName.water?.id
-    const saved = {
-      allowParkour: movements.allowParkour,
-      allowSprinting: movements.allowSprinting,
-      maxDropDown: movements.maxDropDown,
-      infiniteLiquidDropdownDistance: movements.infiniteLiquidDropdownDistance,
-      liquidCost: movements.liquidCost,
-      blocksToAvoid: movements.blocksToAvoid,
-    }
-    Object.assign(movements, {
-      allowParkour: false,
-      allowSprinting: false,
-      maxDropDown: 1,
-      infiniteLiquidDropdownDistance: false,
-      liquidCost: 100,
-      blocksToAvoid: new Set(water === undefined ? saved.blocksToAvoid : [...saved.blocksToAvoid, water]),
-    })
-    try {
-      return await goto.call(this, goal, ...args)
-    } finally {
-      Object.assign(movements, saved)
-    }
+    return withTravelLimits(bot, () => goto.call(this, goal, ...args))
   }
   walk.dryLongMove = true
   pathfinder.goto = walk

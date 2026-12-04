@@ -10,7 +10,7 @@ from .api import GameError
 from .drops import collectible_drops
 from .furnace import FURNACE_COOK_SECONDS, take_action, view_action, view_is_current, view_sections
 from .inventory import (
-    ANIMALS, BRIDGE_BLOCKS, COOKED_MEAT, FOOD_PRIORITY, FOOD_RESTOCK, LOGS, LOW_FOOD_HEALTH, MEAT_RESERVE,
+    ANIMALS, BRIDGE_BLOCKS, COOKED_MEAT, FOOD_PRIORITY, LOGS, LOW_FOOD_HEALTH, MEAT_RESERVE,
     PICK_DURABILITY, PICK_GROUPS, PICK_TIERS, PICKS, PLANKS, RAW_MEAT, WOODS,
     can_eat, count_items, inventory_cleanup_amounts, meets_pick_requirement, needs_food, pick_choices, stock, worn_pick,
 )
@@ -61,6 +61,8 @@ WOOD_AXES = {f"{material}_axe" for material in
 WOOD_AXE_RECIPES = {"wooden_axe", "stone_axe"}
 MINING_LOG_RESERVE = 16
 MINING_COAL_RESERVE = 2
+PASSAGE_MATERIAL_RESERVE = 32
+MIN_TUNNEL_FOOD = 14
 MIN_TUNNEL_HEALTH = 10
 MINED_DROP_RECOVERY_SECONDS = 8
 MINED_DROP_SETTLE_SECONDS = 0.6
@@ -222,6 +224,10 @@ class PassageSupply:
     target: tuple | None
     step: MiningPassage | None
 
+    @property
+    def stock_target(self):
+        return max(self.required, PASSAGE_MATERIAL_RESERVE)
+
     @classmethod
     def restore(cls, data):
         step = data["step"]
@@ -276,6 +282,14 @@ def move(point, description, *, emergency=False, purpose=""):
                   evidence=tuple(point), purpose=purpose)
 
 
+def pathfinder_move(origin, point, description, *, purpose="", reason=None, target=None):
+    action = move(point, description, purpose=purpose)
+    route = {"origin": origin, "landing": point, "kind": "pathfinder", "target": point if target is None else target,
+             "goal": point, "cost": math.dist(origin, point), "complete": True,
+             "reason": reason or description, "waypoints": []}
+    return replace(action, args={**action.args, "range": 0, "timeout": 60_000}, route=route)
+
+
 def retreat_edge(pos, point):
     origin = cell(pos)
     return origin, tuple((end > start) - (end < start) for start, end in zip(origin, point))
@@ -295,9 +309,10 @@ def shield_action(inventory, hostile, *, ms=1600):
 
 class Strategy:
     def __init__(self, api, probe, *, allow_pickup=True, buried_routes=False, enclosed_mining=False,
-                 continuous_approach=False):
+                 continuous_approach=False, journal=None):
         self.api = api
         self.probe = probe
+        self.journal = journal
         self.allow_pickup = allow_pickup
         self.buried_routes = buried_routes
         self.enclosed_mining = enclosed_mining
@@ -307,6 +322,8 @@ class Strategy:
         self.food_batches = {}
         self.restocking_meat = False
         self.food_reserves = {}
+        self.food_search_failed = False
+        self.waiting_for_food = False
         self.placed_stations = {}
         self.station_stands = {}
         self.used_stations = set()
@@ -326,6 +343,7 @@ class Strategy:
         self.vein_item = None
         self.vein_frontier = set()
         self.pending_veins = {}
+        self.abandoned_vein_points = set()
         self.mining_targets = {}
         self.mining_route = None
         self.mining_supply = None
@@ -353,6 +371,8 @@ class Strategy:
 
     def enter(self, snap):
         if self.scope != snap.scope:
+            if self.scope is None or self.scope[1] != snap.scope[1] or self.scope[3] != snap.scope[3]:
+                self.food_search_failed = False
             self.scope = snap.scope
             self.furnaces.clear()
             self.food_batches.clear()
@@ -374,6 +394,7 @@ class Strategy:
             self.vein_item = None
             self.vein_frontier.clear()
             self.pending_veins.clear()
+            self.abandoned_vein_points.clear()
             self.mining_targets.clear()
             self.mining_route = None
             self.mining_supply = None
@@ -464,6 +485,11 @@ class Strategy:
                     finishing=finishing, departing=departing):
                 return [Candidate("回收工作站", action, 1000)]
             self.reclaiming = None
+        if allow_supplies:
+            if supply := await self.supplies(snap, inventory, bag, achievement_route=achievement_route):
+                return [Candidate("补给", supply, 1000)]
+            if self.waiting_for_food:
+                return []
         if self.climb_target:
             if time.monotonic() < self.climb_retry_until:
                 if action := await self.climb_surface(snap, inventory, bag, self.climb_target):
@@ -471,8 +497,6 @@ class Strategy:
                 self.blocked_reason = "等待上行施工面刷新"
                 return []
             self.climb_target = None
-        if allow_supplies and (supply := await self.supplies(snap, inventory, bag)):
-            return [Candidate("补给", supply, 1000)]
         if self.mining_retreat_target is not None:
             target = self.mining_retreat_target
             if action := await self.follow_mine_route(snap, target, retreat=True):
@@ -503,7 +527,7 @@ class Strategy:
             self.blocked_reason = "等待刚挖出的矿物进入可拾取范围"
             return []
         if supply := self.mining_supply:
-            if stock(bag, "@bridge_blocks") >= supply.required:
+            if stock(bag, "@bridge_blocks") >= supply.stock_target:
                 if cell(snap.pos) != supply.origin:
                     action = await self.follow_mine_route(snap, supply.origin)
                     if action is None:
@@ -541,6 +565,9 @@ class Strategy:
             if (follows_vein(self.vein_item, bag[self.vein_item])
                     and (action := await self.finish_vein(snap, inventory, bag))):
                 return [Candidate("采相邻矿物", action, 1000)]
+            if self.journal is not None:
+                await self.journal.abandon_vein(snap.scope, self.vein_item, self.vein_frontier, self.pending_veins)
+            self.abandoned_vein_points.update((self.vein_item, point) for point in self.vein_frontier)
             self.vein_frontier.clear()
             self.vein_item = None
         preparing_shield = self.shield_preparation_pending(inventory, bag)
@@ -683,7 +710,38 @@ class Strategy:
         reserve = self.food_reserves.get(item, 0) if status.get("health", 20) > LOW_FOOD_HEALTH else 0
         return bag is None or bag[item] > reserve
 
-    async def supplies(self, snap, inventory, bag):
+    @staticmethod
+    def low_mining_vitals(status, *, default=20):
+        return status.get("food", default) < MIN_TUNNEL_FOOD or status.get("health", default) < MIN_TUNNEL_HEALTH
+
+    async def leave_for_food(self, snap, inventory, bag, achievement_route):
+        dim = snap.scope[2]
+        if dim == "nether":
+            if achievement_route is None:
+                return True, None
+            action = await achievement_route.return_for_food(snap, inventory, bag)
+            self.waiting_for_food = action is None and achievement_route.food_portal_pending()
+            return True, action
+        if dim != "overworld":
+            return False, None
+        home = cell(snap.pos)
+        entrance = self.mine_exit.entrance
+        if entrance is not None and home[1] <= entrance[1] and self.mine_exit.in_mine(snap, self.passage_rooms):
+            if action := await self.return_to_mine_entrance(snap, bag, direct=True):
+                return True, action
+        if not await self.probe.underground_cover(snap, home):
+            return False, None
+        x, y, z = home
+        target = entrance if entrance is not None and entrance[1] > y else (x, y + 16, z)
+        return True, await self.climb_surface(snap, inventory, bag, target, stand_goal=True)
+
+    async def finish_food_search(self, snap, *, reached_surface):
+        self.food_search_failed = True
+        if self.journal is not None:
+            await self.journal.event("补给搜索结束", 结果="继续任务", 到达地表=reached_surface, 坐标=snap.pos,
+                                     饱食度=snap.status.get("food"), 血量=snap.status.get("health"))
+
+    async def supplies(self, snap, inventory, bag, *, achievement_route=None, search=True):
         def available(action):
             if action and not self.probe.deferred(action.name, action_key(action)):
                 return replace(action, food_supply=True)
@@ -692,6 +750,10 @@ class Strategy:
         def preference(name):
             return (bag[name] <= self.food_reserves.get(name, 0), name in RAW_MEAT)
 
+        self.waiting_for_food = False
+        low_vitals = self.low_mining_vitals(snap.status)
+        if not low_vitals:
+            self.food_search_failed = False
         meat_count = sum(bag[raw] + bag[COOKED_MEAT[raw]] for raw in ANIMALS.values())
         if meat_count >= MEAT_RESERVE:
             self.restocking_meat = False
@@ -729,14 +791,31 @@ class Strategy:
                     self.probe.defer(FOOD_SUPPLY, point, FURNACE_COOK_SECONDS / 2)
                     cooking_here |= has_input and (view[1].get("info") or {}).get("burning") is True
 
-        if eligible or (cooking_here and snap.status.get("health", 20) > LOW_FOOD_HEALTH):
+        if eligible:
+            return None
+        if cooking_here and snap.status.get("health", 20) > LOW_FOOD_HEALTH:
+            if search and low_vitals and not self.food_search_failed:
+                self.waiting_for_food = True
+                self.blocked_reason = "等待附近的食物烤熟"
             return None
         raw = next((name for name in COOKED_MEAT if bag[name]), None)
         if raw and needs_food(snap.status):
             action = await self.smelt(snap, inventory, bag, COOKED_MEAT[raw], 1, (), local_only=True)
             if action := available(action):
                 return action
-        needs_supplies = snap.status.get("food", 20) <= FOOD_RESTOCK
+        if not search or self.food_search_failed:
+            return None
+        needs_supplies = low_vitals and snap.status.get("food", 20) < 20
+        if needs_supplies or self.restocking_meat:
+            leaving, action = await self.leave_for_food(snap, inventory, bag, achievement_route)
+            if leaving:
+                if action := available(action):
+                    return replace(action, summary=f"外出补给，{action.summary}")
+                if not self.waiting_for_food:
+                    self.restocking_meat = False
+                    if needs_supplies:
+                        await self.finish_food_search(snap, reached_surface=False)
+                return None
         if meat_count < MEAT_RESERVE and (self.restocking_meat or needs_supplies):
             action = available(await self.pickup(snap, "@meat")) if self.allow_pickup else None
             if action is None:
@@ -747,8 +826,13 @@ class Strategy:
         if not needs_supplies:
             return None
         if bag["wheat"] >= 3:
-            return available(await self.need(snap, inventory, bag, "bread", 1))
-        return available(await self.gather(snap, inventory, bag, "wheat"))
+            action = await self.need(snap, inventory, bag, "bread", 1)
+        else:
+            action = await self.gather(snap, inventory, bag, "wheat")
+        if action := available(action):
+            return action
+        await self.finish_food_search(snap, reached_surface=snap.scope[2] == "overworld")
+        return None
 
     async def recover(self, snap, inventory, reason, *, combat=None):
         status = snap.status
@@ -1365,11 +1449,8 @@ class Strategy:
                 and not snap.status.get("submerged")):
             home = cell(snap.pos)
             if home != entrance and home not in mine.direct_return_origins:
-                action = move(entrance, "直达矿洞入口", purpose=MINE_EXIT_DIRECT)
-                route = {"origin": home, "landing": entrance, "kind": "pathfinder", "target": entrance,
-                         "goal": entrance, "cost": math.dist(home, entrance), "complete": True,
-                         "reason": "向已记录的矿洞入口寻路", "waypoints": []}
-                return replace(action, args={**action.args, "range": 0, "timeout": 60_000}, route=route)
+                return pathfinder_move(home, entrance, "直达矿洞入口", purpose=MINE_EXIT_DIRECT,
+                                       reason="向已记录的矿洞入口寻路")
             if home != entrance:
                 mine.direct_return_blocked = True
         return await self.follow_mine_route(snap, entrance, repair_with=bag)
@@ -1449,7 +1530,7 @@ class Strategy:
         nearby = {point for point in distances if math.dist(home, point) <= 5}
         if nearby:
             action = await self.resource_route(snap, target, nearby, "绕过障碍返回地表",
-                                               avoid=neighbors, uphill=True)
+                                               avoid=neighbors, uphill=True, dry_only=True)
             if action:
                 return replace(action, purpose=purpose, route={**action.route, "goal": target,
                                "complete": action.evidence == target})
@@ -1483,18 +1564,51 @@ class Strategy:
                 return True
         return False
 
+    async def direct_walk(self, snap, target, stands, label, *, terrain, avoid=(), check=None, pickup=None,
+                          dry_only=False):
+        status = snap.status
+        home = cell(snap.pos)
+        if (status.get("move_to_require_full_path") is not True or status.get("on_ground") is not True
+                or status.get("in_water") or status.get("submerged") or status.get("in_lava")
+                or snap.scope[2] in self.probe.bounds or home in self.passage_rooms or home in self.mine_exit.mine_stands
+                or any(adjacent_stands(home, point) for point in avoid)):
+            return None
+        for stand in sorted(stands, key=lambda point: (math.dist(home, point), point)):
+            goal = stand if target is None else target
+            if (stand in avoid or not self.probe.waypoint_available(snap, stand)
+                    or not self.probe.inside(snap, stand, 1) or self.probe.deferred("pathfinder_goal", goal[::2])
+                    or unsafe_destination(snap, stand, probe=self.probe)
+                    or not await terrain.dry_step(stand, stand)
+                    or (check is not None and not await check(SearchState(stand), terrain))):
+                continue
+            action = pathfinder_move(home, stand, label, target=target)
+            if pickup:
+                pickup_action = self.approach_drop(stand, *pickup)
+                action = replace(pickup_action, route=action.route)
+            timeout = min(60_000, path_timeout(math.dist(home, stand)))
+            args = {**action.args, "require_full_path": True, "timeout": timeout}
+            if not dry_only and not pickup and status.get("move_to_allow_water") is True:
+                args["allow_water"] = True
+            return replace(action, args=args)
+        return None
+
     async def resource_route(self, snap, target, stands, label, *, wood=False, pickup=None, avoid=(),
                              check=None, walk_span=1, partial=False, descent=None, uphill=False, known_only=False,
-                             sheltered=False):
+                             sheltered=False, dry_only=False):
         status = getattr(snap, "status", {})
+        home = cell(snap.pos)
+        avoid = set(avoid)
+        stands = set(stands) - {home} - avoid
+        confined = home in self.passage_rooms
         if status.get("on_ground") is False or status.get("in_water") or status.get("submerged"):
             return None
-        home = cell(snap.pos)
-        stands = set(stands) - {home} - set(avoid)
         known_stands = self.passage_rooms | self.mine_exit.links.keys() | set(self.probe.walked) if known_only else None
         terrain = Terrain(self.probe, snap)
+        if not (known_only or sheltered or descent):
+            if action := await self.direct_walk(snap, target, stands, label, terrain=terrain, avoid=avoid,
+                                                check=check, pickup=pickup, dry_only=dry_only):
+                return action
         radius = WOOD_SEARCH_RADIUS if wood else HORIZONTAL_RANGE
-        confined = home in self.passage_rooms
         pickup_entry = None
         new_pickup_entry = confined and pickup and target in stands and target not in self.passage_links.get(home, ())
         if new_pickup_entry:
@@ -1536,8 +1650,6 @@ class Strategy:
                 home, route.steps, span,
                 lambda point: point not in avoid and self.probe.waypoint_available(snap, point),
             ))
-            if not route.complete:
-                landings = tuple(point for point in landings if point not in progress_avoid)
             if not landings:
                 return None
             waypoint = landings[-1]
@@ -1634,14 +1746,12 @@ class Strategy:
             snap, point, stands, label, wood=local_steps, avoid=avoid, check=interaction if local_steps else None,
             walk_span=span, partial=partial, descent=descent,
             uphill=detour and not surface_trip and point[1] >= home[1] + 3)
-        if (detour and (not action or not action.route["complete"])
-                and (crossing := await self.approach_over_water(snap, point))):
-            return crossing
         if action is None:
             self.probe.defer("approach", point)
             return None
         if (self.continuous_approach and not (work_block or local_steps or surface_trip)
-                and action.name == "move_to" and not self.probe.deferred("control", action.evidence)):
+                and action.name == "move_to" and not action.args.get("require_full_path")
+                and not self.probe.deferred("control", action.evidence)):
             if args := await self.probe.sprint_args(snap, action.evidence):
                 return replace(action, name="control", args=args, verify="sprint")
         return action
@@ -1662,7 +1772,8 @@ class Strategy:
         if (home in self.passage_rooms or horizontal < 2
                 or self.probe.deferred("surface_crossing", key)
                 or not (swimming or status.get("on_ground"))
-                or (not (swimming or retreat) and (status.get("health", 20) < 14 or status.get("food", 20) < 8))):
+                or (not (swimming or retreat or self.food_search_failed)
+                    and (status.get("health", 20) < 14 or status.get("food", 20) < 8))):
             return None
         terrain = Terrain(self.probe, snap)
         # Only look for a crossing if the route toward the goal reaches a water edge.
@@ -1785,6 +1896,7 @@ class Strategy:
 
     def note_navigation_failure(self, action, origin, reason):
         if (not action.route or action.route.get("kind") != "pathfinder"
+                or action.args.get("require_full_path")
                 or reason not in {"path_not_found", "stalled", "timeout"}):
             return
         target = tuple(action.route.get("target") or ())
@@ -1951,7 +2063,7 @@ class Strategy:
         return (await terrain.surface_stand(crossing.landing)
                 and await terrain.surface_lane(snap.pos, end, crossing.water_y, drift=crossing.drift) is not None)
 
-    async def explore_action(self, snap, point, *, avoid=()):
+    async def explore_action(self, snap, point, *, avoid=(), dry_only=False):
         home = cell(snap.pos)
         label = "沿已确认路点探路"
         dx, dy, dz = (b - a for a, b in zip(home, point))
@@ -1960,9 +2072,13 @@ class Strategy:
             return None
         if home in self.passage_rooms or dy or (dx and dz):
             descent = point if dy < -1 and distance == 1 else None
-            return await self.resource_route(snap, point, (point,), label, descent=descent, avoid=avoid)
+            return await self.resource_route(snap, point, (point,), label, descent=descent, avoid=avoid,
+                                             dry_only=dry_only)
 
         terrain = Terrain(self.probe, snap)
+        if action := await self.direct_walk(snap, point, (point,), label, terrain=terrain, avoid=avoid,
+                                            dry_only=dry_only):
+            return action
         direction = dx // distance, dz // distance
         edges = []
         origin = home
@@ -2206,7 +2322,7 @@ class Strategy:
                     return action, point
         if not self.enclosed_mining or (not self.probe.cube_batch and not confined):
             return None, None
-        if snap.status.get("food", 20) < 14 or snap.status.get("health", 20) < MIN_TUNNEL_HEALTH:
+        if not self.food_search_failed and self.low_mining_vitals(snap.status):
             self.blocked_reason = "体力不足，无法开矿道"
             return None, None
         if not confined and not purpose and (preparation := await self.prepare_mining_wood(snap, inventory, bag)):
@@ -2313,13 +2429,14 @@ class Strategy:
         recent = [point for point in reversed(self.probe.walked)
                   if point not in avoid and self.probe.waypoint_available(snap, point)]
         for point in recent[:2]:
-            if action := await self.resource_route(snap, point, (point,), "返回已走过的安全站位重新探路", avoid=avoid):
+            if action := await self.resource_route(
+                    snap, point, (point,), "返回已走过的安全站位重新探路", avoid=avoid, dry_only=True):
                 return action
         return None
 
     async def expose_stone(self, snap, inventory, bag):
         if (not snap.status.get("on_ground") or snap.status.get("in_water")
-                or snap.status.get("health", 20) < 10):
+                or (not self.food_search_failed and snap.status.get("health", 20) < MIN_TUNNEL_HEALTH)):
             return None
         home = cell(snap.pos)
         if not (await self.probe.floor_check(snap, home)).safe:
@@ -2494,7 +2611,8 @@ class Strategy:
         blocks = await asyncio.gather(*(self.probe.block(snap, point) for point in points))
         for point, block in zip(points, blocks):
             mineral = MINE_ORES.get(block.get("name"))
-            if not mineral or not follows_vein(mineral[0], bag[mineral[0]]):
+            if (not mineral or (mineral[0], point) in self.abandoned_vein_points
+                    or not follows_vein(mineral[0], bag[mineral[0]])):
                 continue
             if point == (x, y - 1, z) and (not stock(bag, "@bridge_blocks") or not self.mine_exit.repair_stands(point)):
                 continue
@@ -2718,7 +2836,7 @@ class Strategy:
 
     async def tunnel(self, snap, inventory, bag, item, *, toward=None):
         status = snap.status
-        if status.get("food", 0) < 14 or status.get("in_water") or status.get("health", 0) < MIN_TUNNEL_HEALTH:
+        if status.get("in_water") or (not self.food_search_failed and self.low_mining_vitals(status, default=0)):
             if self.enclosed_mining:
                 self.mining_route_blocked = True
                 self.blocked_reason = "体力不足或脚下有水，无法开矿道"
@@ -3029,8 +3147,12 @@ class Strategy:
 
     async def replenish_passage_materials(self, snap, inventory, bag, required, *, target=None, step=None,
                                           local_only=False):
+        supply = None
+        if not local_only:
+            supply = self.mining_supply or PassageSupply(cell(snap.pos), required, target, step)
+        stock_target = supply.stock_target if supply else required
         available = stock(bag, "@bridge_blocks")
-        missing = required - available
+        missing = stock_target - available
         action = await self.pickup(snap, "@bridge_blocks") if self.allow_pickup and not local_only else None
         if action is None:
             action = await self.cut_passage_material(snap, inventory, bag, target, step)
@@ -3040,11 +3162,11 @@ class Strategy:
             if stands:
                 action = await self.resource_route(snap, None, stands, "沿已核对的矿道返回补料", known_only=True)
         if action is None:
-            self.blocked_reason = f"贯通下一段缺少 {missing} 块搭路材料（需要 {required} 块，已有 {available} 块）"
+            self.blocked_reason = f"搭路材料还缺 {missing} 块（补料目标 {stock_target} 块，已有 {available} 块）"
             return None
-        if not local_only and self.mining_supply is None:
-            self.mining_supply = PassageSupply(cell(snap.pos), required, target, step)
-        return replace(action, summary=f"补充搭路材料（缺 {missing} 块），{action.summary}")
+        if supply:
+            self.mining_supply = supply
+        return replace(action, summary=f"补充搭路材料（{available}/{stock_target} 块，缺 {missing} 块），{action.summary}")
 
     async def cut_passage_material(self, snap, inventory, bag, target, pending):
         x, y, z = home = cell(snap.pos)

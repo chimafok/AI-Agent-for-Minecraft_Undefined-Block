@@ -25,6 +25,12 @@ from .world import cell
 SCORE_TABLE = json.loads(Path(__file__).with_name("score_v2.json").read_text(encoding="utf-8"))
 AUTH_ERRORS = {"invalid_credentials", "no_profile", "auth_error"}
 TOKEN_ERRORS = {"unauthorized", "invalid_token"}
+WAIT_RECHECK_AFTER = 15.0
+WAIT_EXIT_AFTER = 60.0
+
+
+class WaitTimedOut(Exception):
+    pass
 
 
 def timestamp(value):
@@ -56,7 +62,7 @@ class Runtime:
         self.from_empty = from_empty
         self.logger = logger
         self.strategy = Strategy(api, probe, allow_pickup=not from_empty, buried_routes=buried_routes,
-                                 enclosed_mining=True, continuous_approach=continuous_approach)
+                                 enclosed_mining=True, continuous_approach=continuous_approach, journal=journal)
         self.combat = Combat(probe, self.strategy, goal_mob)
         self.route = (AchievementRoute(self.strategy, journal, unavailable=unavailable_achievements)
                       if competition_route else None)
@@ -72,6 +78,10 @@ class Runtime:
         self.next_reconnect = 0
         self.wait_reason = None
         self.wait_logged_at = 0
+        self.wait_started = None
+        self.wait_progress = None
+        self.wait_rechecked = False
+        self.reconnect_requested = False
 
     async def report_decision(self, objective, action, source):
         data = {"目标": objective, "来源": source, "动作": action.name, "说明": action.summary}
@@ -98,10 +108,40 @@ class Runtime:
         return record
 
     async def report_wait(self, reason, snap=None, **details):
-        now = time.monotonic()
+        now = self.observer.clock()
+        route_state = self.route.state if self.route else {}
+        scout_rounds = route_state.get("overworld_work", {}).get("rounds", 0)
+        progress = (self.executor.confirmed_actions, len(self.completed), route_state.get("stage"), scout_rounds)
+        if self.wait_started is None or progress != self.wait_progress:
+            self.wait_started = now
+            self.wait_progress = progress
+            self.wait_rechecked = False
+            self.wait_reason = None
+        location = snap.pos if snap else None
+        elapsed = now - self.wait_started
+        if elapsed >= WAIT_EXIT_AFTER:
+            await self.journal.event("等待超时", 原因=reason, 坐标=location, 等待秒=round(elapsed, 1))
+            raise WaitTimedOut(reason)
         if self.journal.live_log is not None and (reason != self.wait_reason or now - self.wait_logged_at >= 5):
             self.wait_reason, self.wait_logged_at = reason, now
-            await self.journal.event("等待", 原因=reason, 坐标=snap.pos if snap else None, **details)
+            await self.journal.event("等待", 原因=reason, 坐标=location, **details)
+        if elapsed < WAIT_RECHECK_AFTER or self.wait_rechecked:
+            return
+        self.wait_rechecked = True
+        self.observer.wake_status.set()
+        self.observer.invalidate_inventory()
+        self.probe.invalidate()
+        self.last_progress = 0
+        self.strategy.mining_route = None
+        self.strategy.mining_targets.clear()
+        self.strategy.climb_target = None
+        if self.route:
+            self.route.expire_idle_overworld_round()
+        await self.journal.event("等待恢复", 原因=reason, 坐标=location, 等待秒=round(elapsed, 1))
+        current = self.observer.latest
+        if (self.observer.usable(current) and current.status.get("busy") is not None
+                and not current.status.get("using_item") and not self.executor.pending):
+            await self.executor.interrupt()
 
     async def sync_progress(self, snap, start, finish):
         now = time.monotonic()
@@ -314,6 +354,7 @@ class Runtime:
         if self.route:
             await self.route.load()
         mine_return = await self.journal.pending_mine_return()
+        checked_inventory = not self.from_empty or await self.journal.empty_start_verified()
         while time.time() < start:
             await asyncio.sleep(min(start - time.time(), 5))
         deadline = time.monotonic() + max(0, finish - time.time())
@@ -329,7 +370,6 @@ class Runtime:
         if self.probe.cube_batch and not self.goal_mob:
             tasks.append(asyncio.create_task(self.probe.scan_cube(observer)))
         outcome = "时间到"
-        checked_inventory = not self.from_empty
         inventory = {}
         noticed_diamonds = set()
         boots_diamonds_needed = RECIPES["diamond_boots"][1]["diamond"] if self.goal == "diamond_boots" else 0
@@ -679,7 +719,7 @@ class Runtime:
                         if (action and action.purpose != MINE_EXIT_FLOOR_REPAIR
                                 and not self.strategy.mine_exit.floor_repair and executor.can_start_supply(current)
                                 and (supply := await self.plan_while_safe(
-                                    current, serial, self.strategy.supplies(current, inventory, bag)))):
+                                    current, serial, self.strategy.supplies(current, inventory, bag, search=False)))):
                             action = supply
                         if action:
                             objective = "补给" if action.food_supply else "返回矿洞入口"
@@ -821,7 +861,6 @@ class Runtime:
                     if planner:
                         planner.record_result(selected, result, current, bag)
                     if result == "success":
-                        self.wait_reason = None
                         if self.route:
                             self.last_progress = 0
                         item = selected.action.item
@@ -833,6 +872,12 @@ class Runtime:
                         self.probe.defer("explore", selected.action.evidence, 120)
                     if result != "success":
                         await asyncio.sleep(0.2)
+                except WaitTimedOut as exc:
+                    outcome = f"连续等待超时：{exc}"
+                    if self.route and self.route.state:
+                        await self.route.save()
+                    self.reconnect_requested = True
+                    break
                 except GameError as exc:
                     await self.journal.event("接口异常", **exc.log_fields())
                     if exc.code in AUTH_ERRORS:

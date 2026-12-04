@@ -247,7 +247,7 @@ class HybridPlanner:
                 point = await self.strategy.probe.explore(snap, avoid=visited)
                 if point is None:
                     break
-                exit_route = await self.strategy.explore_action(snap, point, avoid=visited)
+                exit_route = await self.strategy.explore_action(snap, point, avoid=visited, dry_only=True)
                 visited.add(point)
                 if exit_route:
                     visited.update(map(tuple, exit_route.route["waypoints"]))

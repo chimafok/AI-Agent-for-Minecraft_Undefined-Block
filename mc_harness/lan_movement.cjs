@@ -2,6 +2,7 @@
 
 const configured = new WeakSet()
 const corridorMoves = new WeakSet()
+const limitedMoves = new WeakSet()
 const waterBlocks = new Set(['water', 'bubble_column', 'seagrass', 'tall_seagrass', 'kelp', 'kelp_plant'])
 
 function isWaterBlock (block) {
@@ -19,6 +20,35 @@ function corridorContains ({ x, z }, { start: [sx, sz], width, min_y: minY }) {
     const projection = lengthSquared ? ((px - sx) * dx + (pz - sz) * dz) / lengthSquared : 0
     const t = Math.min(1, Math.max(0, projection))
     return py >= minY && Math.hypot(px - sx - t * dx, pz - sz - t * dz) <= width
+  }
+}
+
+async function withTravelLimits (bot, move, allowWater = false) {
+  const movements = bot.pathfinder?.movements
+  if (!movements || limitedMoves.has(bot)) return move()
+  const water = bot.registry?.blocksByName?.water?.id
+  const saved = {
+    allowParkour: movements.allowParkour,
+    allowSprinting: movements.allowSprinting,
+    maxDropDown: movements.maxDropDown,
+    infiniteLiquidDropdownDistance: movements.infiniteLiquidDropdownDistance,
+    liquidCost: movements.liquidCost,
+    blocksToAvoid: movements.blocksToAvoid,
+  }
+  Object.assign(movements, {
+    allowParkour: false,
+    allowSprinting: false,
+    maxDropDown: 1,
+    infiniteLiquidDropdownDistance: false,
+    liquidCost: allowWater ? saved.liquidCost : 100,
+    blocksToAvoid: allowWater || water === undefined ? saved.blocksToAvoid : new Set([...(saved.blocksToAvoid || []), water]),
+  })
+  limitedMoves.add(bot)
+  try {
+    return await move()
+  } finally {
+    limitedMoves.delete(bot)
+    Object.assign(movements, saved)
   }
 }
 
@@ -76,12 +106,16 @@ function installMovementApi ({ api, fail }) {
     status.move_to_require_full_path = typeof bot.pathfinder?.goto === 'function'
     status.move_to_path_corridor = status.move_to_require_full_path &&
       typeof bot.pathfinder.movements?.getNeighbors === 'function'
+    status.move_to_allow_water = status.move_to_require_full_path && !!bot.pathfinder.movements
     return status
   }
 
   api.move_to = async function (session, args = {}) {
-    const { require_full_path: full = false, path_corridor: corridor, ...move } = args
+    const { require_full_path: full = false, allow_water: allowWater = false, path_corridor: corridor, ...move } = args
     if (typeof full !== 'boolean') fail('bad_args', 'require_full_path must be a boolean')
+    if (typeof allowWater !== 'boolean' || (allowWater && !full)) {
+      fail('bad_args', 'allow_water must be a boolean and requires require_full_path')
+    }
     if (corridor !== undefined) {
       if (!full || move.entity_id !== undefined || move.y == null || move.range == null || Number(move.range) !== 0 ||
           !Array.isArray(corridor?.start) || corridor.start.length !== 2 || !corridor.start.every(Number.isFinite) ||
@@ -98,8 +132,9 @@ function installMovementApi ({ api, fail }) {
       fail('not_ready', 'Pathfinder movements are unavailable')
     }
     const contains = corridor && corridorContains(move, corridor)
-    return withFullPath(bot, contains, () => moveTo.call(this, session, move))
+    const run = () => moveTo.call(this, session, move)
+    return withFullPath(bot, contains, contains ? run : () => withTravelLimits(bot, run, allowWater))
   }
 }
 
-module.exports = { installMovementApi, usesWaterCorridor: bot => corridorMoves.has(bot) }
+module.exports = { installMovementApi, usesWaterCorridor: bot => corridorMoves.has(bot), withTravelLimits }

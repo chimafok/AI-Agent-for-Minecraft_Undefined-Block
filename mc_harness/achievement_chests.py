@@ -4,7 +4,7 @@ from dataclasses import replace
 
 from .achievement_branches import cached_window, window
 from .achievement_rules import (ADVENTURE, ANCIENT, BLAZE, BREED_ANIMAL, BREW, BUCKET_FISH, CRYING,
-                                DIAMOND_ARMOR, ENCHANT, FISH, HUSBANDRY, LODESTONE,
+                                DIAMOND_ARMOR, EARLY_DIAMOND_PICKAXES, ENCHANT, FISH, HUSBANDRY, LODESTONE,
                                 NETHERITE_ARMOR, NETHERITE_HOE, NETHERITE_TEMPLATE, PIGLIN_BARTER, PLANT,
                                 RESPAWN_ANCHOR, SLEEP, SPYGLASS_GHAST, WITHER_SKULL)
 from .inventory import FOOD_POINTS, FOOD_PRIORITY, stock
@@ -19,7 +19,7 @@ BASTION_SCAN_RETRY_SECONDS = 10
 TEMPLATE = NETHERITE_TEMPLATE
 EARLY_SUPPLIES = {
     "crafting_table": 1, "stone_pickaxe": 1, "furnace": 1, "iron_pickaxe": 1, "shield": 1,
-    "iron_boots": 1, "bucket": 2, "diamond_pickaxe": 1, "diamond_sword": 1, "diamond": 2,
+    "iron_boots": 1, "bucket": 2, "diamond_pickaxe": EARLY_DIAMOND_PICKAXES, "diamond_sword": 1, "diamond": 2,
     **{item: 1 for _, _, item in DIAMOND_ARMOR},
 }
 GOAL_SUPPLIES = {

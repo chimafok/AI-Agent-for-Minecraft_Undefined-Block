@@ -12,14 +12,14 @@ from mc_harness.actions import Action
 from mc_harness.achievement_branches import enchant, fish, lodestone, optional, sleep
 from mc_harness.achievement_chests import remaining_supplies, supplies_to_take, visit_chest
 from mc_harness.achievement_end import gateway, locate_eyes, stronghold
-from mc_harness.achievement_nether import BASTION_BLOCKS, TEMPLATE, can_return, finish_upgrades, structure_hits
+from mc_harness.achievement_nether import BASTION_BLOCKS, FORTRESS_MARKERS, TEMPLATE, can_return, finish_upgrades, structure_hits
 from mc_harness.achievement_portals import (
     build_portal, collect_water, dismantle, first_round_trip, gravel, liquids, mine_obsidian, place, portal_layout,
     portal_travel,
 )
 from mc_harness.achievement_route import AchievementRoute, overworld_attempt
 from mc_harness.achievement_rules import (
-    ANCIENT, BASTION, BREED_ANIMAL, BUCKET_FISH, DIAMOND_ARMOR, ENCHANT, ENTER_END, FORTRESS, FORTRESS_BLOCKS,
+    ANCIENT, BASTION, BREED_ANIMAL, BUCKET_FISH, DIAMOND_ARMOR, ENCHANT, ENTER_END, FORTRESS,
     IRON_ARMOR, LAVA_BUCKET, LODESTONE,
     NETHERITE_ARMOR, PLANT, SLEEP, STRONGHOLD,
     UPGRADE_TOOLS,
@@ -138,6 +138,160 @@ class AchievementRouteTests(unittest.IsolatedAsyncioTestCase):
             travel.assert_awaited_once_with(self.route, snap, "overworld", "nether_return")
             self.assertEqual(self.route.state["portals"]["nether"], portal)
 
+    async def test_nether_food_trip_returns_through_portal_and_resumes_the_same_stage(self):
+        portal = (1, 64, 0)
+        self.world.set(portal, "nether_portal", axis="x")
+        nether = self.snapshot("nether", food=10, health=9)
+        work = {"structure_target": FORTRESS}
+        self.route.state.update(stage=9, nether_work=work,
+                                portals={"nether": {"pos": list(portal), "valid": True}})
+        self.strategy.hunt = AsyncMock(return_value=None)
+        self.strategy.gather = AsyncMock(return_value=None)
+
+        inventory = {"items": [{"name": "bread", "count": 1}]}
+        candidate, = await self.strategy.candidates(nether, inventory, set(), {}, achievement_route=self.route)
+        self.assertEqual((candidate.action.verify, candidate.action.item), ("food", "bread"))
+        self.assertNotIn("crossing", self.route.state)
+
+        candidate, = await self.strategy.candidates(nether, {}, set(), {}, achievement_route=self.route)
+        self.assertEqual((candidate.action.verify, candidate.action.item), ("route_crossing", "overworld"))
+        self.assertEqual(self.route.state["crossing"]["kind"], "food_return")
+        in_portal = self.snapshot("nether", stand_position(portal), food=10, health=9)
+        self.assertEqual(await self.strategy.candidates(in_portal, {}, set(), {}, achievement_route=self.route), [])
+        self.assertFalse(self.strategy.food_search_failed)
+        self.strategy.hunt.assert_not_awaited()
+
+        surface = self.snapshot(food=10, health=9)
+        await self.route.refresh(self.snapshot(pos=stand_position(portal), food=10, health=9))
+        self.assertTrue(self.route.state["resume_nether_after_food"])
+        candidate, = await self.strategy.candidates(surface, {}, set(), {}, achievement_route=self.route)
+        self.assertEqual((candidate.action.verify, candidate.action.item), ("route_crossing", "nether"))
+        self.strategy.hunt.assert_awaited_once()
+        await self.route.refresh(nether)
+        self.strategy.enter(nether)
+        self.assertNotIn("resume_nether_after_food", self.route.state)
+        self.assertNotIn("nether_returned", self.route.state)
+        self.assertEqual((self.route.state["stage"], self.route.state["nether_work"]), (9, work))
+        self.assertTrue(self.strategy.food_search_failed)
+
+    async def test_nether_structure_search_reaches_y40_and_keeps_its_heading_after_restart(self):
+        above = self.snapshot("nether", stand_position((0, 41, 0)))
+        self.route.state["stage"] = 9
+        bag = Counter(ancient_debris=16)
+        done, scores = {ANCIENT}, {ANCIENT: 60}
+        self.route.scout = AsyncMock(side_effect=AssertionError("结构勘探必须沿矿道施工"))
+        self.strategy.descend = AsyncMock(return_value=move((0, 40, 1), "下行"))
+        self.strategy.climb_surface = AsyncMock(return_value=move((0, 40, 0), "上行"))
+
+        choices = await self.route.nether(above, {}, bag, done, scores, 60)
+        self.assertEqual(choices[0][1].evidence, (0, 40, 1))
+        self.strategy.descend.assert_awaited_once_with(above, {}, bag, item="ancient_debris", passage_only=True)
+        below = self.snapshot("nether", stand_position((0, 39, 0)))
+        choices = await self.route.nether(below, {}, bag, done, scores, 60)
+        self.assertEqual(choices[0][1].evidence, (0, 40, 0))
+        self.strategy.climb_surface.assert_awaited_once_with(below, {}, bag, (0, 40, 0), stand_goal=True)
+
+        async def passage(snap, inv, bag, *, step, **options):
+            if step.landing[0] > step.origin[0]:
+                return None
+            return move(step.landing, "继续施工")
+
+        self.strategy.continue_mining_passage = AsyncMock(side_effect=passage)
+        choices = await self.route.nether(self.snapshot("nether", stand_position((0, 40, 0))), {}, bag, done, scores, 60)
+        self.assertEqual(choices[0][1].evidence, (-1, 40, 0))
+        self.assertEqual(self.route.state["nether_work"]["structure_heading"], [-1, 0])
+        await self.route.save()
+
+        self.route = AchievementRoute(self.strategy, self.journal)
+        await self.route.load()
+        self.route.scout = AsyncMock(side_effect=AssertionError("续跑继续施工"))
+        self.strategy.continue_mining_passage.reset_mock()
+        resumed = self.snapshot("nether", stand_position((-1, 40, 0)))
+        choices = await self.route.nether(resumed, {}, bag, done, scores, 60)
+        self.assertEqual(choices[0][1].evidence, (-2, 40, 0))
+        self.assertEqual(self.strategy.continue_mining_passage.await_count, 1)
+
+        self.strategy.gather = AsyncMock(return_value=Action("dig", {}, "采残骸", "break_block", "ancient_debris"))
+        mining = await self.route.nether(resumed, {}, Counter(ancient_debris=15), done, scores, 60)
+        self.assertEqual(mining[0][1].name, "dig")
+
+    async def test_nearer_fortress_is_entered_first_when_both_structures_are_found_together(self):
+        snap = self.snapshot("nether", stand_position((0, 40, 0)))
+        self.route.state["stage"] = 9
+        fortress, bastion = (3, 39, 0), (0, 39, 7)
+        self.world.set(fortress, "nether_bricks")
+        self.world.set(bastion, "gilded_blackstone")
+        await self.probe.block(snap, bastion)
+        self.strategy.resource_route = AsyncMock(return_value=move((3, 40, 0), "进入要塞"))
+        bag = Counter(ancient_debris=16)
+        chest = Action("window/view", {}, "查看堡垒宝箱", "route_receipt")
+        with patch("mc_harness.achievement_nether.visit_chest", new_callable=AsyncMock, return_value=chest) as visit:
+            before = await self.route.nether(snap, {}, bag, {ANCIENT}, {ANCIENT: 60}, 60)
+            self.assertEqual((before[0][0], before[0][1].evidence), (FORTRESS, (3, 40, 0)))
+            self.assertEqual(self.route.state["nether_work"]["structure_target"], FORTRESS)
+            visit.assert_not_awaited()
+            self.assertEqual([args["types"] for name, args in self.world.calls if name == "find_blocks"],
+                             [sorted(FORTRESS_MARKERS), sorted(BASTION_BLOCKS)])
+
+            self.world.calls.clear()
+            after = await self.route.nether(snap, {}, bag, {ANCIENT, FORTRESS}, {ANCIENT: 60}, 60)
+            self.assertEqual(after[0][1], chest)
+            self.assertTrue(visit.await_args.kwargs["search_bastion"])
+            self.assertEqual(self.route.state["nether_work"]["structure_target"], BASTION)
+
+        await self.route.save()
+        restarted = AchievementRoute(self.strategy, self.journal)
+        await restarted.load()
+        sites = restarted.saved["nether_work"]["structure_sites"]
+        self.assertEqual(sites[FORTRESS], {"block": "nether_bricks", "pos": list(fortress)})
+        self.assertEqual(sites[BASTION], {"block": "gilded_blackstone", "pos": list(bastion)})
+
+    async def test_bastion_discovered_first_remains_the_target_after_restart(self):
+        snap = self.snapshot("nether", stand_position((0, 40, 0)))
+        self.route.state["stage"] = 9
+        bastion, fortress = (0, 39, 7), (1, 39, 0)
+        self.world.set(bastion, "gilded_blackstone")
+        bag = Counter(ancient_debris=16)
+        chest = Action("window/view", {}, "查看堡垒宝箱", "route_receipt")
+        with patch("mc_harness.achievement_nether.visit_chest", new_callable=AsyncMock, return_value=chest) as visit:
+            before = await self.route.nether(snap, {}, bag, {ANCIENT}, {ANCIENT: 60}, 60)
+            self.assertEqual(before[0][1], chest)
+            self.assertEqual(self.route.state["nether_work"]["structure_order"], [BASTION])
+            await self.route.save()
+
+            self.route = AchievementRoute(self.strategy, self.journal)
+            await self.route.load()
+            snap = self.snapshot("nether", snap.pos)
+            self.world.set(fortress, "nether_bricks")
+            await self.probe.block(snap, fortress)
+            after = await self.route.nether(snap, {}, bag, {ANCIENT}, {ANCIENT: 60}, 60)
+            self.assertEqual(after[0][1], chest)
+            self.assertEqual(self.route.state["nether_work"]["structure_order"], [BASTION, FORTRESS])
+            self.assertEqual(self.route.state["nether_work"]["structure_target"], BASTION)
+            self.assertEqual(visit.await_count, 2)
+
+    async def test_nether_structure_search_cuts_the_next_slice_at_y40(self):
+        snap = self.snapshot("nether", stand_position((0, 40, 0)))
+        self.route.state["stage"] = 9
+        observe_world = self.world.observe
+        air = {(0, 40, 0), (0, 41, 0)}
+
+        async def observe(name, args=None):
+            if name == "get_block":
+                return {"name": "air" if tuple(args["pos"]) in air else "netherrack"}
+            return await observe_world(name, args)
+
+        self.world.observe = observe
+        bag = Counter(ancient_debris=16, diamond_pickaxe=1)
+        for block in ((1, 41, 0), (1, 40, 0)):
+            choices = await self.route.nether(snap, {}, bag, {ANCIENT}, {ANCIENT: 60}, 60)
+            action = choices[0][1]
+            self.assertEqual((action.name, action.evidence, action.block), ("dig", block, "netherrack"))
+            air.add(block)
+            self.probe.invalidate(block)
+        choices = await self.route.nether(snap, {}, bag, {ANCIENT}, {ANCIENT: 60}, 60)
+        self.assertEqual((choices[0][1].name, choices[0][1].evidence), ("move_to", (1, 40, 0)))
+
     async def test_nether_structures_use_only_observed_blocks_before_ancient_debris_confirmation(self):
         snap = self.snapshot("nether")
         bricks = (3, 64, 0)
@@ -156,8 +310,8 @@ class AchievementRouteTests(unittest.IsolatedAsyncioTestCase):
         calls = []
 
         async def scan(snap, types, radius):
-            goal, found = (FORTRESS, fortress) if types == FORTRESS_BLOCKS else (BASTION, None)
-            self.assertIn(types, (FORTRESS_BLOCKS, BASTION_BLOCKS))
+            goal, found = (FORTRESS, fortress) if types == FORTRESS_MARKERS else (BASTION, None)
+            self.assertIn(types, (FORTRESS_MARKERS, BASTION_BLOCKS))
             calls.append((goal, radius))
             return [found] if found and math.dist(snap.pos, found[1]) <= radius else []
 
@@ -305,7 +459,7 @@ class AchievementRouteTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_equipment_order_and_reserves(self):
         snap = self.snapshot()
-        bag = Counter(iron_ingot=16, diamond=31, wooden_pickaxe=1, cobblestone=20, stick=10,
+        bag = Counter(iron_ingot=16, diamond=34, wooden_pickaxe=1, cobblestone=20, stick=10,
                       oak_planks=10, crafting_table=1)
         inventory = {"armor": {}}
         crafted = []
@@ -335,8 +489,32 @@ class AchievementRouteTests(unittest.IsolatedAsyncioTestCase):
             "diamond_leggings", "diamond_boots",
         ])
         self.assertEqual(equipped, ["iron_boots", *(item for _, _, item in DIAMOND_ARMOR)])
+        self.assertEqual(bag["diamond_pickaxe"], 2)
         self.assertEqual(bag["bucket"], 2)
         self.assertEqual((bag["iron_ingot"], bag["diamond"], self.route.state["stage"]), (2, 2, 6))
+
+    async def test_first_diamond_mining_supplies_both_pickaxes(self):
+        snap = self.snapshot()
+        self.route.state["stage"] = 3
+        inv = {"offhand": {"name": "shield"}}
+        bag = Counter(iron_pickaxe=1, bucket=2, stick=4, diamond=5)
+        del self.strategy.need
+        gather = Action("dig", {}, "挖钻石", "gain", "diamond")
+        self.strategy.gather = AsyncMock(return_value=gather)
+        self.strategy.station = AsyncMock(return_value=(1, 64, 0))
+
+        self.assertIs(await self.route.equipment(snap, inv, bag), gather)
+        self.strategy.gather.assert_awaited_once_with(snap, inv, bag, "diamond")
+        bag["diamond"] = 6
+        action = await self.route.equipment(snap, inv, bag)
+        self.assertEqual((action.name, action.item, action.args["count"]), ("craft", "diamond_pickaxe", 2))
+
+        bag.update(diamond_pickaxe=1)
+        bag["diamond"] = 3
+        early = await self.route.equipment(snap, inv, bag)
+        repair = await self.route.equipment(snap, inv, bag, repair=True)
+        self.assertEqual((early.item, early.args["count"]), ("diamond_pickaxe", 1))
+        self.assertEqual(repair.item, "diamond_sword")
 
     async def test_iron_reserve_gate(self):
         snap = self.snapshot()
@@ -1390,7 +1568,7 @@ class AchievementRouteTests(unittest.IsolatedAsyncioTestCase):
         self.route.state["stage"] = 5
         inventory = {"armor": {slot: {"name": item} for slot, _, item in DIAMOND_ARMOR},
                      "offhand": {"name": "shield"}}
-        bag = Counter(iron_pickaxe=1, diamond_pickaxe=1, diamond_sword=1, diamond=2, bucket=2,
+        bag = Counter(iron_pickaxe=1, diamond_pickaxe=2, diamond_sword=1, diamond=2, bucket=2,
                       lapis_lazuli=1)
         lapis = Action("dig", {}, "采青金石", "break_block", "lapis_lazuli", block="deepslate_lapis_ore")
         obsidian = Action("dig", {}, "采黑曜石", "break_block", "obsidian", block="obsidian")
@@ -1631,6 +1809,69 @@ class AchievementRouteTests(unittest.IsolatedAsyncioTestCase):
         self.route.state["portal_clear_after"] = time.time() - 1
         crossing = await portal_travel(self.route, snap, "nether", "first_enter")
         self.assertEqual((crossing.name, crossing.evidence), ("control", portal))
+
+    async def test_distant_portal_uses_move_to_then_falls_back_after_no_path(self):
+        observer = Observer(self.world)
+        observer.publish({"pos": (0.5, 64, 0.5), "dimension": "overworld", "on_ground": True,
+                          "move_to_require_full_path": True})
+        snap = observer.latest
+        self.probe.enter(snap)
+        self.route.enter(snap)
+        portal, stand = (84, 65, 0), (83, 65, 0)
+        self.world.set(portal, "nether_portal", axis="z")
+        self.world.set((84, 64, 0), "obsidian")
+        self.world.set((83, 64, 0), "stone")
+        self.route.state["portals"]["overworld"] = {"pos": list(portal), "valid": True}
+        self.route.hits = AsyncMock(return_value=[])
+
+        with patch("mc_harness.strategy.find_walk_route", new_callable=AsyncMock, return_value=None) as segmented:
+            action = await portal_travel(self.route, snap, "nether", "nether_enter")
+            self.assertEqual((action.name, action.evidence, action.route["kind"]), ("move_to", stand, "pathfinder"))
+            self.assertTrue(action.args["require_full_path"])
+            self.assertFalse(action.args["allow_partial"])
+            segmented.assert_not_awaited()
+
+            executor = Executor(self.world, observer, self.probe, self.journal, self.strategy)
+            self.assertTrue(await executor.precheck(action, snap))
+            await executor.reject_route(action, "path_not_found", 30)
+            self.strategy.note_navigation_failure(action, snap.pos, "path_not_found")
+            self.assertIsNone(self.strategy.climb_target)
+            self.assertIsNone(await portal_travel(self.route, snap, "nether", "nether_enter"))
+            segmented.assert_awaited_once()
+
+    async def test_known_portal_uses_a_single_move_to_that_allows_swimming(self):
+        home, bank, portal = (0, 63, 0), (5, 63, 0), (6, 63, 0)
+        self.world.set(portal, "nether_portal", axis="z")
+        self.world.set((6, 62, 0), "obsidian")
+        observe_world = self.world.observe
+
+        async def observe(name, args=None):
+            if name == "get_block":
+                point = tuple(args["pos"])
+                if point in self.world.blocks:
+                    return self.world.blocks[point]
+                if point[1] == 62:
+                    return {"name": "water" if 1 <= point[0] <= 4 else "stone"}
+                return {"name": "air"}
+            return await observe_world(name, args)
+
+        self.world.observe = observe
+        observer = Observer(self.world)
+        observer.publish({"pos": stand_position(home), "dimension": "overworld", "on_ground": True,
+                          "move_to_require_full_path": True, "move_to_path_corridor": True, "move_to_allow_water": True})
+        snap = observer.latest
+        self.probe.enter(snap)
+        self.route.enter(snap)
+        self.route.state["portals"]["overworld"] = {"pos": list(portal), "valid": True}
+
+        action = await portal_travel(self.route, snap, "nether", "nether_enter")
+        self.assertEqual((action.name, action.verify, action.route["kind"], action.evidence),
+                         ("move_to", "move", "pathfinder", bank))
+        self.assertTrue(action.args["allow_water"])
+        self.assertNotIn("path_corridor", action.args)
+        self.assertIsNone(self.strategy.surface_crossing)
+        executor = Executor(self.world, observer, self.probe, self.journal, self.strategy)
+        self.assertTrue(await executor.precheck(action, snap))
 
     async def test_fishing_aims_at_the_surface_with_water_in_front_of_the_target(self):
         snap = self.snapshot()

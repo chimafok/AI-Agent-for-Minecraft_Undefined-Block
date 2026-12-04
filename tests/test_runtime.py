@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 
-from mc_harness.__main__ import main, options
+from mc_harness.__main__ import main, options, run_live
 from mc_harness.actions import FOOD_SUPPLY
 from mc_harness.api import TERRAIN_CONNECTIONS, GameClient, GameError
 from mc_harness.demo import DemoWorld, run_demo
@@ -27,7 +27,7 @@ from mc_harness.minerals import follows_vein
 from mc_harness.model import Advisor
 from mc_harness.navigation import Terrain
 from mc_harness.probe import Probe, SCAN_OFFSETS, cube_scan_interval
-from mc_harness.runtime import Runtime
+from mc_harness.runtime import Runtime, WaitTimedOut
 from mc_harness.safety import ARCHER_RANGE
 from mc_harness.strategy import (
     MINED_DROP_SETTLE_SECONDS, ROUTES, Action, Candidate, MiningPassage, PassageSupply, Strategy, move,
@@ -36,6 +36,126 @@ from mc_harness.world import Observer, cell, stand_position
 
 
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_continuous_wait_replans_across_reasons_and_resets_after_progress(self):
+        now = 100.0
+        api = SimpleNamespace(session=1, stop=AsyncMock(return_value={"released": True}))
+        observer = Observer(api, clock=lambda: now)
+        observer.publish({"ready": True, "alive": True, "on_ground": True, "pos": [0.5, 64, 0.5], "busy": "dig"})
+        journal = SimpleNamespace(live_log=None, event=AsyncMock())
+        runtime = Runtime(api, observer, Probe(api), journal, competition_route=True)
+        idle_until = time.time() + 60
+        work = {"rounds": 0, "idle_until": idle_until, "round": {"until": idle_until}}
+        runtime.route.state = {"stage": 8, "overworld_work": work}
+        runtime.strategy.mining_targets["diamond"] = ("diamond_ore", (1, 64, 0))
+        runtime.strategy.climb_target = (1, 67, 0)
+
+        await runtime.report_wait("等待游戏就绪")
+        now += 15
+        observer.publish(observer.latest.status)
+        await runtime.report_wait("等待上一条动作核对", observer.latest)
+        api.stop.assert_awaited_once()
+        self.assertFalse(runtime.strategy.mining_targets)
+        self.assertIsNone(runtime.strategy.climb_target)
+        self.assertLess(work["round"]["until"], idle_until)
+        self.assertEqual([call.args[0] for call in journal.event.await_args_list], ["等待恢复", "中断"])
+
+        now += 10
+        await runtime.report_wait("等待空闲或刷新状态")
+        api.stop.assert_awaited_once()
+        self.assertEqual(journal.event.await_count, 2)
+
+        work["rounds"] += 1
+        now += 50
+        await runtime.report_wait("等待新的主世界观测")
+        self.assertEqual(journal.event.await_count, 2)
+
+        action = Action("craft", {"item": "stick"}, "制作木棍", "gain", "stick")
+        journal.finish_action = AsyncMock()
+        await runtime.executor.finish(1, action, "已确认")
+        now += 60
+        await runtime.report_wait("暂无可确认的返程路段")
+        self.assertEqual(journal.event.await_count, 2)
+
+        now += 60
+        with self.assertRaisesRegex(WaitTimedOut, "等待熔炉完成熔炼"):
+            await runtime.report_wait("等待熔炉完成熔炼")
+        self.assertEqual(journal.event.await_args.args, ("等待超时",))
+
+    async def test_run_exits_after_readiness_wait_times_out(self):
+        world = DemoWorld()
+        async with GameClient("http://demo/api/v1", "demo", "demo", transport=httpx.MockTransport(world)) as api:
+            with tempfile.TemporaryDirectory() as directory:
+                journal = Journal(Path(directory) / "runtime.sqlite3", "wait-timeout")
+                await journal.initialize()
+                checkpoint = {"server": "mock", "stage": 6, "portals": {}, "eyes": []}
+                await journal.event("成就路线检查点", state=checkpoint)
+                observer = Observer(api, interval=0.02)
+                runtime = Runtime(api, observer, Probe(api), journal, logger=None, competition_route=True)
+                with (patch.object(runtime, "ready", return_value=False),
+                      patch("mc_harness.runtime.WAIT_RECHECK_AFTER", 0.01),
+                      patch("mc_harness.runtime.WAIT_EXIT_AFTER", 0.3)):
+                    outcome = await asyncio.wait_for(runtime.run(time.time(), float("inf")), 3)
+                events = [event for event in await journal.export() if event["类型"] != "动作"]
+                self.assertEqual(outcome, "连续等待超时：等待游戏就绪")
+                self.assertTrue(runtime.reconnect_requested)
+                self.assertIn("等待恢复", [event["类型"] for event in events])
+                self.assertIn("等待超时", [event["类型"] for event in events])
+                self.assertEqual(events[-1]["类型"], "结束")
+                self.assertEqual(events[-1]["数据"]["原因"], outcome)
+                self.assertEqual(await journal.achievement_checkpoint(), checkpoint)
+
+    async def test_live_run_reconnects_after_wait_timeout_and_keeps_the_verified_start(self):
+        world = DemoWorld()
+        world.bag["raw_iron"] = 1
+        connections, closed, windows = [], [], []
+        original_ready, original_run = Runtime.ready, Runtime.run
+
+        @asynccontextmanager
+        async def connect(*_):
+            self.assertEqual(closed, connections)
+            async with GameClient("http://demo/api/v1", "demo", "demo", transport=httpx.MockTransport(world)) as api:
+                connections.append(api)
+                yield api
+            closed.append(api)
+
+        async def ready(runtime):
+            if runtime.api is connections[0]:
+                return False
+            return await original_ready(runtime)
+
+        async def run_attempt(runtime, start, finish):
+            windows.append((start, finish))
+            return await original_run(runtime, start, finish)
+
+        args = options(["--lan-port", "12345", "--lan-auth", "offline", "run", "--from-empty", "--duration", "30"])
+        with tempfile.TemporaryDirectory() as directory:
+            journal = Journal(Path(directory) / "runtime.sqlite3", "reconnect")
+            await journal.initialize()
+            await journal.event("空背包开局")
+            dig = Action("dig", {"pos": [1, 64, 0]}, "采铁", "break_block", "raw_iron",
+                         block="iron_ore", evidence=(1, 64, 0))
+            ident = await journal.start_action({"action": dig.serialize(), "before": {"pos": (0.5, 64, 0.5), "count": 0}})
+            await journal.finish_action(ident, {"状态": "已确认"})
+
+            with (patch("mc_harness.__main__.game_connection", new=connect),
+                  patch.object(Runtime, "ready", new=ready),
+                  patch.object(Runtime, "run", new=run_attempt),
+                  patch("mc_harness.runtime.WAIT_RECHECK_AFTER", 0.01),
+                  patch("mc_harness.runtime.WAIT_EXIT_AFTER", 1.0),
+                  redirect_stdout(io.StringIO())):
+                outcome = await asyncio.wait_for(run_live(args, journal), 8)
+
+            self.assertEqual(outcome, "目标完成")
+            self.assertEqual(len(connections), 2)
+            self.assertEqual(closed, connections)
+            self.assertEqual(windows, [windows[0]] * 2)
+            self.assertEqual((await journal.run_configuration())[:2], windows[0])
+            events = [event for event in await journal.export() if event["类型"] != "动作"]
+            self.assertEqual([event["类型"] for event in events].count("空背包开局"), 1)
+            self.assertEqual([event["类型"] for event in events].count("自动重进"), 1)
+            self.assertEqual([event["数据"]["原因"] for event in events if event["类型"] == "结束"],
+                             ["连续等待超时：等待游戏就绪", "目标完成"])
+
     async def test_full_inventory_cleanup_runs_for_item_and_mob_goals(self):
         class FullInventoryWorld(DemoWorld):
             def __init__(self, *, lose_first_reply):
@@ -1677,6 +1797,75 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         cut = Action("dig", {"pos": list(lower)}, "开凿矿道", "dig", block="stone", evidence=lower)
         self.assertFalse(await Executor(api, observer, probe, None, strategy).precheck(cut, snap))
 
+    async def test_abandoned_vein_stays_dropped_on_resume_without_losing_other_minerals(self):
+        entry, home = (0, 64, 0), (1, 64, 0)
+        iron, lapis, new_lapis = (1, 64, 1), (1, 64, -1), (4, 64, 0)
+        blocks = {iron: "iron_ore", lapis: "lapis_ore"}
+
+        async def observe(name, args):
+            self.assertEqual(name, "get_block")
+            return {"name": blocks.get(tuple(args["pos"]), "air")}
+
+        api = SimpleNamespace(session=1, observe=observe)
+        observer = Observer(api)
+        status = {"server": "mock", "dimension": "overworld", "on_ground": True, "health": 20, "food": 20,
+                  "pos": stand_position(home)}
+        observer.publish(status)
+        inventory = {"items": [{"name": "stone_pickaxe", "count": 1}]}
+
+        with tempfile.TemporaryDirectory() as directory:
+            journal = Journal(Path(directory) / "runtime.sqlite3", "abandoned-vein")
+            await journal.initialize()
+
+            async def record(action, origin, **result):
+                ident = await journal.start_action({"action": action.serialize(), "before": {
+                    "pos": stand_position(origin), "server": "mock", "dimension": "overworld", "count": 0,
+                }})
+                await journal.finish_action(ident, {"状态": "已确认", **result})
+
+            async def start():
+                api.session += 1
+                observer.publish(status)
+                probe = Probe(api)
+                probe.enter(observer.latest)
+                runtime = Runtime(api, observer, probe, journal, logger=None)
+                await runtime.executor.restore_confirmed_state(observer.latest)
+                return runtime.strategy
+
+            await record(move(home, "进入矿道", purpose="passage_entry"), entry)
+            old_dig = Action("dig", {}, "采铁", "break_block", "raw_iron", block="iron_ore", evidence=entry)
+            await record(old_dig, entry, 矿脉={"item": "raw_iron", "points": [iron], "pending": {"lapis_lazuli": [lapis]}})
+            strategy = await start()
+
+            lapis_dig = Action("dig", {}, "采青金石", "break_block", "lapis_lazuli", block="lapis_ore", evidence=lapis)
+
+            async def finish_vein(*_):
+                return lapis_dig if strategy.vein_item == "lapis_lazuli" else None
+
+            with patch.object(strategy, "finish_vein", side_effect=finish_vein):
+                candidate, = await strategy.candidates(observer.latest, inventory, set(), {}, allow_supplies=False)
+            self.assertEqual(candidate.action, lapis_dig)
+
+            resumed = await start()
+            self.assertFalse(resumed.vein_frontier)
+            self.assertEqual(resumed.pending_veins, {"lapis_lazuli": {lapis}})
+            self.assertIn(iron, resumed.passage_ore_sites[home])
+            await resumed.queue_passage_ores(observer.latest, Counter())
+            self.assertEqual(resumed.vein_item, "lapis_lazuli")
+            self.assertEqual(resumed.vein_frontier, {lapis})
+            self.assertFalse(resumed.pending_veins)
+
+            with patch.object(resumed, "finish_vein", return_value=None):
+                self.assertFalse(await resumed.candidates(observer.latest, inventory, set(), {}, allow_supplies=False))
+            empty = await start()
+            await empty.queue_passage_ores(observer.latest, Counter())
+            self.assertFalse(empty.has_vein_work(observer.latest))
+
+            await record(lapis_dig, home, 矿脉={"item": "lapis_lazuli", "points": [new_lapis]})
+            newer = await start()
+            self.assertEqual(newer.vein_item, "lapis_lazuli")
+            self.assertEqual(newer.vein_frontier, {new_lapis})
+
     async def test_restored_miner_protects_built_walls_after_a_legacy_pickup(self):
         back, home, mined = (-1, 64, 0), (0, 64, 0), (1, 64, 0)
         wall, opening = (1, 64, 1), (1, 64, -1)
@@ -2074,7 +2263,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
               patch.object(probe, "ore_candidates", return_value=([("diamond_ore", ore)], {ore}))):
             retreat = await choose(2)
             self.assertEqual(retreat.evidence, back)
-            self.assertIn("缺 3 块", retreat.summary)
+            self.assertIn("缺 30 块", retreat.summary)
             self.assertTrue(await executor.precheck(retreat, observer.latest))
             self.assertEqual(strategy.mining_targets["diamond"], ("diamond_ore", ore))
 
@@ -2083,18 +2272,19 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             drop_present = False
             digging = await choose(2, diorite=1)
             self.assertEqual(digging.item, "@stone")
-            self.assertIn("缺 2 块", digging.summary)
-            self.assertIn("缺 1 块", (await choose(3, diorite=1)).summary)
+            self.assertIn("缺 29 块", digging.summary)
+            self.assertIn("缺 27 块", (await choose(4, diorite=1)).summary)
+            self.assertIn("缺 1 块", (await choose(30, diorite=1)).summary)
 
             with patch.object(strategy, "plan_mining_approach", side_effect=AssertionError("补料站位不能开辟新矿道")):
-                resume = await choose(4, diorite=1)
+                resume = await choose(31, diorite=1)
             self.assertEqual((resume.purpose, resume.evidence, resume.route["target"]),
                              (MINE_SUPPLY_RETURN, home, home))
             self.assertTrue(await executor.precheck(resume, observer.latest))
             self.assertEqual(strategy.mining_supply.origin, home)
 
             observer.publish({**status, "pos": stand_position(home)})
-            resume = await choose(4, diorite=1)
+            resume = await choose(31, diorite=1)
             self.assertIsNone(strategy.mining_supply)
             self.assertEqual((resume.name, resume.evidence), ("place", bridge[0]))
             self.assertEqual(strategy.mining_targets["diamond"], ("diamond_ore", ore))
@@ -2125,7 +2315,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             executor = Executor(api, observer, probe, journal, strategy)
             await executor.restore_confirmed_state(snap)
             self.assertEqual(strategy.mining_supply, supply)
-            inventory = {"items": [{"name": "cobblestone", "count": 3}]}
+            self.assertEqual(strategy.mining_supply.stock_target, 32)
+            inventory = {"items": [{"name": "cobblestone", "count": 32}]}
             action = (await strategy.candidates(snap, inventory, set(), {}))[0].action
             self.assertEqual((action.evidence, action.purpose), (origin, MINE_SUPPLY_RETURN))
             self.assertTrue(await executor.precheck(action, snap))
@@ -3779,6 +3970,55 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         finish.assert_awaited_once_with(1, action, "世界变化后重新规划")
         verify.assert_not_awaited()
         interrupt.assert_not_awaited()
+
+    async def test_pending_dig_replans_after_block_state_remains_unavailable(self):
+        home, target = (0, 64, 0), (1, 64, 0)
+        api = SimpleNamespace(session=1, stop=AsyncMock(return_value={"released": True}),
+                              observe=AsyncMock(side_effect=GameError("transport_error")))
+        observer = Observer(api)
+        observer.publish({"server": "mock", "dimension": "overworld", "ready": True,
+                          "alive": True, "on_ground": True, "pos": stand_position(home)})
+        snap = observer.latest
+        probe = Probe(api)
+        probe.enter(snap)
+        strategy = Strategy(api, probe, enclosed_mining=True)
+        step = MiningPassage(home, target)
+        strategy.mining_passage = step
+        action = Action("dig", {"pos": target, "collect": False}, "开出封闭矿道的通行空间", "dig",
+                        block="deepslate", evidence=target, purpose="passage_clearance",
+                        route={"origin": home, "landing": target, "target": target, "kind": "passage"})
+
+        async def stalled_observation(*_):
+            await asyncio.Event().wait()
+
+        with tempfile.TemporaryDirectory() as directory:
+            journal = Journal(Path(directory) / "runtime.sqlite3", "recheck")
+            await journal.initialize()
+            ident = await journal.start_action({"action": action.serialize(),
+                                                "before": {"pos": stand_position(home), "count": 0}})
+            executor = Executor(api, observer, probe, journal, strategy)
+            await executor.load()
+            await executor.reconcile(snap)
+
+            self.assertIn(ident, executor.pending)
+            self.assertEqual(len(await journal.pending_actions()), 1)
+            self.assertEqual(strategy.mining_passage, step)
+
+            api.observe = AsyncMock(side_effect=stalled_observation)
+            executor.recovery_started[ident] = time.monotonic()
+            with patch("mc_harness.execution.PENDING_RECHECK_TIMEOUT", 0.05):
+                await asyncio.wait_for(executor.reconcile(snap), 1)
+
+            self.assertFalse(executor.pending)
+            self.assertFalse(executor.recovery_started)
+            self.assertEqual(await journal.pending_actions(), [])
+            self.assertIsNone(strategy.mining_passage)
+            self.assertTrue(probe.edge_deferred(home, target, "passage"))
+            api.stop.assert_awaited_once()
+            api.observe.assert_awaited_once_with("get_block", {"pos": list(target)})
+            record, = (entry for entry in await journal.export() if entry["类型"] == "动作")
+            self.assertEqual(record["结果"]["状态"], "中断后未确认效果")
+            self.assertEqual(record["结果"]["原因"], "核对超时")
 
     async def test_pending_legacy_spare_pick_swap_is_settled_on_resume(self):
         api = SimpleNamespace(session=1)
@@ -5511,7 +5751,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         api = SimpleNamespace(session=1)
         probe = Probe(api)
         strategy = Strategy(api, probe)
-        snap = SimpleNamespace(status={"food": 11, "health": 13})
+        snap = SimpleNamespace(scope=(1, "server", "overworld", 0), pos=(0.5, 64, 0.5),
+                               status={"food": 11, "health": 13})
+        probe.underground_cover = AsyncMock(return_value=False)
         bag = Counter(beef=1, bread=1, cooked_salmon=1)
         self.assertEqual((await strategy.supplies(snap, {}, bag)).item, "cooked_salmon")
         probe.defer("use_item", "cooked_salmon", 10)
@@ -5561,7 +5803,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_each_food_shortage_rebuilds_the_meat_reserve_from_inventory(self):
         api = SimpleNamespace(session=1)
         strategy = Strategy(api, Probe(api), allow_pickup=False)
-        snap = SimpleNamespace(status={"food": 20, "health": 20})
+        snap = SimpleNamespace(scope=(1, "server", "overworld", 0), pos=(0.5, 64, 0.5),
+                               status={"food": 20, "health": 20})
+        strategy.probe.underground_cover = AsyncMock(return_value=False)
         hunt_action = Action("attack", {"entity_id": 7}, "补充食物", "gain", "beef")
         with patch.object(strategy, "hunt", new=AsyncMock(return_value=hunt_action)) as hunt, patch.object(
             strategy, "smelt", new=AsyncMock(return_value=None),
@@ -5585,6 +5829,81 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(await strategy.supplies(snap, {}, Counter(beef=4)))
             self.assertIsNone(await strategy.supplies(snap, {}, Counter(beef=4)))
             self.assertEqual(hunt.await_count, 2)
+
+    async def test_food_shortage_below_tunnel_threshold_prioritizes_supplies(self):
+        api = SimpleNamespace(session=1)
+        observer = Observer(api)
+        status = {"pos": [0.5, 64, 0.5], "dimension": "overworld", "on_ground": True, "health": 20}
+        hunt_action = Action("attack", {"entity_id": 7}, "补充食物", "gain", "beef")
+        harvest = Action("dig", {"pos": [1, 64, 0]}, "采小麦", "gain", "wheat")
+        for food, nearby_meat in ((13, hunt_action), (12, None)):
+            with self.subTest(food=food):
+                strategy = Strategy(api, Probe(api), allow_pickup=False)
+                strategy.probe.underground_cover = AsyncMock(return_value=False)
+                with patch.object(strategy, "hunt", new=AsyncMock(return_value=nearby_meat)) as hunt, patch.object(
+                    strategy, "gather", new=AsyncMock(return_value=harvest),
+                ) as gather:
+                    observer.publish({**status, "food": 14})
+                    self.assertIsNone(await strategy.supplies(observer.latest, {}, Counter()))
+                    hunt.assert_not_awaited()
+                    gather.assert_not_awaited()
+                    observer.publish({**status, "food": food})
+                    candidate, = await strategy.candidates(observer.latest, {}, set(), {})
+                    self.assertEqual(candidate.objective, "补给")
+                    self.assertTrue(candidate.action.food_supply)
+                    self.assertEqual(candidate.action.item, (nearby_meat or harvest).item)
+
+    async def test_food_search_leaves_mine_then_continues_after_an_empty_surface_search(self):
+        api = SimpleNamespace(session=1)
+        observer = Observer(api)
+        strategy = Strategy(api, Probe(api), allow_pickup=False)
+        status = {"dimension": "overworld", "food": 10, "health": 8, "on_ground": True}
+        home, entrance = (1, 25, 0), (0, 64, 0)
+        observer.publish({**status, "pos": stand_position(home)})
+        snap = observer.latest
+        strategy.enter(snap)
+        strategy.mine_exit.entrance = entrance
+        strategy.passage_rooms.add(home)
+        strategy.hunt = AsyncMock(return_value=None)
+        strategy.gather = AsyncMock(return_value=None)
+        strategy.probe.underground_cover = AsyncMock(return_value=False)
+        preparation = Action("dig", {}, "采原木", "gain", "oak_log")
+        strategy.prepare_mining_wood = AsyncMock(return_value=preparation)
+
+        candidate, = await strategy.candidates(snap, {}, set(), {})
+        self.assertEqual((candidate.action.purpose, candidate.action.evidence), (MINE_EXIT_DIRECT, entrance))
+        strategy.hunt.assert_not_awaited()
+        strategy.gather.assert_not_awaited()
+        self.assertIsNone(await strategy.tunnel(snap, {}, Counter(), "diamond"))
+
+        observer.publish({**status, "pos": stand_position(entrance)})
+        self.assertIsNone(await strategy.supplies(observer.latest, {}, Counter()))
+        strategy.hunt.assert_awaited_once()
+        strategy.gather.assert_awaited_once()
+        self.assertIsNone(await strategy.supplies(snap, {}, Counter()))
+        self.assertIs(await strategy.tunnel(snap, {}, Counter(), "diamond"), preparation)
+        strategy.hunt.assert_awaited_once()
+
+        observer.publish({**status, "pos": stand_position(entrance), "food": 18, "health": 15})
+        await strategy.supplies(observer.latest, {}, Counter())
+        self.assertIsNone(await strategy.tunnel(snap, {}, Counter(), "diamond"))
+
+    async def test_food_search_climbs_out_of_a_cave_without_a_recorded_exit(self):
+        api = SimpleNamespace(session=1)
+        observer = Observer(api)
+        observer.publish({"dimension": "overworld", "pos": [0.5, 25, 0.5], "on_ground": True,
+                          "food": 16, "health": 9})
+        snap = observer.latest
+        strategy = Strategy(api, Probe(api))
+        strategy.probe.underground_cover = AsyncMock(return_value=True)
+        climb = Action("move_to", {}, "沿台阶上行", "move", evidence=(0, 26, 0))
+        strategy.climb_surface = AsyncMock(return_value=climb)
+        strategy.hunt = AsyncMock(return_value=None)
+
+        candidate, = await strategy.candidates(snap, {}, set(), {})
+        self.assertEqual((candidate.action.evidence, candidate.action.food_supply), (climb.evidence, True))
+        strategy.climb_surface.assert_awaited_once_with(snap, {}, Counter(), (0, 41, 0), stand_goal=True)
+        strategy.hunt.assert_not_awaited()
 
     async def test_food_supply_waits_for_controls_and_rechecks_health_at_dispatch(self):
         api = SimpleNamespace(session=1, act=AsyncMock())
