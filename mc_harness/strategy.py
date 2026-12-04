@@ -53,6 +53,7 @@ RESOURCE_WALK_SPAN = 6
 LONG_WOOD_WALK_RANGE = 64
 WOOD_DIG_FOOT_RANGE = 3.75
 MINERAL_DIG_FOOT_RANGE = 4
+MIN_ORE_Y = -57
 MINE_RETREAT_REACH = 4
 BULK_WOOD_MINIMUM = 6
 WOOD_AXES = {f"{material}_axe" for material in
@@ -221,6 +222,10 @@ class Candidate:
     objective: str
     action: Action
     rank: float
+
+
+def ore_target_allowed(block, point):
+    return point[1] >= MIN_ORE_Y or block == "obsidian" or block not in MINE_ORES
 
 
 def eye_distance(snap, point):
@@ -639,6 +644,7 @@ class Strategy:
         points = [action.evidence]
         for _, point in hits:
             if (point in (action.evidence, support) or eye_distance(snap, point) > 4.1
+                    or not ore_target_allowed(action.block, point)
                     or self.probe.deferred("dig", point) or self.probe.deferred("approach", point)
                     or not await self.passage_cut_allowed(snap, point, action.block)):
                 continue
@@ -2067,6 +2073,7 @@ class Strategy:
             nearby = set().union(*(MINERAL_TARGETS[name][0] for name in companions))
             names.update((point, name) for name, point in self.probe.mineral_hits(snap, nearby))
         names.update((point, name) for name, point in hits)
+        names = {point: name for point, name in names.items() if ore_target_allowed(name, point)}
         hits = sorted(((name, point) for point, name in names.items()),
                       key=lambda hit: (hit[0] not in types, bool(preferred) and hit[1] not in preferred,
                                        math.dist(snap.pos, hit[1]), hit[1]))
@@ -2097,7 +2104,8 @@ class Strategy:
         floors = []
         for block, point in hits:
             drop, tier = MINE_ORES[block]
-            if (any(self.probe.deferred(kind, point) for kind in ("dig", "approach", "mining_target"))
+            if (not ore_target_allowed(block, point)
+                    or any(self.probe.deferred(kind, point) for kind in ("dig", "approach", "mining_target"))
                     or (self.enclosed_mining and self.mining_crowded(snap, point))):
                 continue
             if return_cell_protected(self, point):
