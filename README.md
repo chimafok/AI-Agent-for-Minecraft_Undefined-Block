@@ -1,11 +1,12 @@
 # Minecraft 竞赛 Harness
 
-面向 Minecraft Java 1.21.11 的 Bot 控制程序。默认 `run` 按 13 步成就路线准备装备、往返下界、完成主世界成就，并在场次条件允许时继续探索要塞与末地。观察通道持续更新世界状态，动作通道串行操作，紧急控制可中断危险动作。规则负责选路和核对结果，混合模式可请 Qwen 协助选择候选，决策目标 1 秒，最多等 3 秒。
+面向 Minecraft Java 1.21.11 的 Bot 控制程序。默认 `run` 先准备装备并完成首次下界往返，再做主世界成就。第二次进入下界优先采远古残骸、找下界合金升级模板，备齐后沿原门回主世界锻造护甲并补做成就。观察通道持续更新世界状态，动作通道串行操作，紧急控制可中断危险动作。规则负责选路和核对结果，混合模式可请 Qwen 协助选择候选，决策目标 1 秒，最多等 3 秒。
 
 ## 仓库结构
 
 - 运行参数、复测命令和故障排查见 [开发与测试指南](docs/development.md)。战斗场景及判定证据见 [LAN 怪物场景](docs/lan-combat-fixture.md)。
-- 13 步流程见 [成就任务线](docs/achievement-route.md)。成就 ID、原始分和接口见 [计分与 API 参考](docs/achievement-scoring-api.md)。
+- 流程见 [成就任务线](docs/achievement-route.md)。成就 ID、原始分和接口见 [计分与 API 参考](docs/achievement-scoring-api.md)。
+- 宝箱会按维度和坐标保存。地下和下界可顺路开箱，地表在当前小目标完成后回访。取物按未完成任务和补给需求判断。[宝箱回访](docs/achievement-route.md#chest-revisit)
 - 实现位于 [mc_harness/](mc_harness/)，回归位于 [tests/](tests/)。模块关系见 [架构设计](docs/architecture.md)，各版本的验收结果见 [变更报告](CHANGE_REPORT.md)，早期方案见 [初版设计](docs/archive/initial-design.md)。
 - `.harness/` 存放本地运行状态。历史实测资料归档在 `.harness/archive/`，`.env` 用于本地配置。Git 会忽略本地状态目录和配置文件。
 
@@ -96,7 +97,9 @@ uv run --no-sync python -m mc_harness --env-file .\.env run --from-empty
 
 上面的 `run --from-empty` 是粗铁验收。运行完整成就路线时，使用下面的正式场次命令。四件钻石甲穿齐并留两颗钻石后，Bot 会亲自开采青金石，再处理岩浆桶与黑曜石。首次下界回程后，第 8 步优先做附魔、播种、钓鱼、睡床和繁殖，桶装鱼可顺路完成。混合模式在必做缺项卡住时每轮至多询问模型一次搜索方向。有效进展会清零，连续三轮无进展会记录缺项并转入第 9 步。具体转进条件见 [第 8 步](docs/achievement-route.md#stage-8)。
 
-正式计分使用裁判公布的起始时间和活动边界。将示例变量换成该场的实际值。`$matchStart` 采用带时区的 ISO 8601 时间。边界格式为 `维度,中心X,中心Z,半径`，主世界边界必填，前往下界时提供公布的 `nether` 边界，共用末地可另外配置边界。最终计分表确定后，用 `--conditional 进度ID` 逐项启用条件分。主世界要塞或进入末地计分时才会启动要塞定位，实际进入末地需启用 `minecraft:story/enter_the_end`。[计分草案 v2](https://github.com/Zyzzyva0381/mc-agent-api/blob/1ba4c9efd9401c79a76d9a8e15920d2fb4b31780/docs/RULES.md)
+正式计分使用裁判公布的起始时间和活动边界。将示例变量换成该场的实际值。`$matchStart` 采用带时区的 ISO 8601 时间。边界格式为 `维度,中心X,中心Z,半径`，主世界边界必填，前往下界时提供公布的 `nether` 边界。最终计分表确定后，用 `--conditional 进度ID` 逐项启用条件分。[计分草案 v2](https://github.com/Zyzzyva0381/mc-agent-api/blob/1ba4c9efd9401c79a76d9a8e15920d2fb4b31780/docs/RULES.md)
+
+第二次下界的备料目标是足够升级剩余护甲的下界合金原料，以及至少一份升级模板。从零开始时可用 16 块远古残骸和一份模板作为回程基准。若裁判确认该场计入全套下界合金护甲，可在运行命令末尾加 `--conditional minecraft:nether/netherite_armor`。[第二趟下界成就表](docs/achievement-scoring-api.md#second-nether-scoring)
 
 ```powershell
 $matchStart = '2026-12-03T09:00:00+08:00'

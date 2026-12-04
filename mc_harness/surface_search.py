@@ -22,7 +22,7 @@ async def surface_dig(route, snap, point, block, item):
     return route.strategy.dig_action(point, block, item, f"开采{block}", stationary=True, purpose=SURFACE_DIG)
 
 
-async def find_surface_block(route, snap, types, radii, plan_block):
+async def find_surface_block(route, snap, types, radii, plan_block, *, search=None):
     """Prefer an immediate action or a route all the way to a usable stand."""
     home = cell(snap.pos)
     floor = add(home, dy=-1)
@@ -32,7 +32,6 @@ async def find_surface_block(route, snap, types, radii, plan_block):
     visited = route.probe.visited_stands | set(route.probe.walked)
     checked = set()
     distant = []
-    advance = None
     for radius in radii:
         points = []
         for block, point in await route.hits(snap, types, radius):
@@ -51,11 +50,12 @@ async def find_surface_block(route, snap, types, radii, plan_block):
         by_stand = {}
         for point, action in candidates:
             stands = interaction_stands(action.evidence, heights=(0, -1, 1))
-            for stand in stands - mine_stands - {home}:
-                dx, dy, dz = (abs(a - b) for a, b in zip(stand, home))
-                if max(dx, dz) <= HORIZONTAL_RANGE and dy <= VERTICAL_RANGE:
+            stands = {stand for stand in stands - mine_stands - {home}
+                      if abs(stand[1] - home[1]) <= VERTICAL_RANGE}
+            for stand in stands:
+                if max(abs(stand[0] - home[0]), abs(stand[2] - home[2])) <= HORIZONTAL_RANGE:
                     by_stand.setdefault(stand, []).append(action.evidence)
-            if max(abs(point[0] - home[0]), abs(point[2] - home[2])) > HORIZONTAL_RANGE:
+            if stands and max(abs(point[0] - home[0]), abs(point[2] - home[2])) > HORIZONTAL_RANGE:
                 distant.append(action.evidence)
 
         async def reachable(state, terrain):
@@ -67,19 +67,23 @@ async def find_surface_block(route, snap, types, radii, plan_block):
 
         if by_stand and (action := await strategy.resource_route(
                 snap, None, by_stand, "前往能安全采集的站位", avoid=mine_stands,
-                check=reachable, walk_span=HORIZONTAL_RANGE, partial=True)):
-            if action.route["complete"]:
-                return action
-            if advance is None and action.evidence not in visited:
-                advance = action
+                check=reachable, walk_span=HORIZONTAL_RANGE)):
+            return action
 
-    if advance is not None:
-        return advance
+    if search is not None:
+        if search.get("heading") or search.get("goal"):
+            return None
+        if target := search.get("distant"):
+            distant = [point for point in distant if point == tuple(target)]
     for point in distant:
         if action := await strategy.move_toward(
                 snap, point, "靠近远处的资源", avoid=mine_stands, detour=True, work_block=True):
             if action.evidence not in visited:
+                if search is not None:
+                    search["distant"] = list(point)
                 return action
+    if search is not None:
+        search.pop("distant", None)
     return None
 
 

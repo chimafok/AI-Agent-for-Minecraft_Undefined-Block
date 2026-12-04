@@ -8,22 +8,19 @@ from .actions import Action
 from .api import GameError
 from .inventory import count_items, meets_pick_requirement, obsolete_pickaxes, stock
 from .achievement_branches import optional
-from .achievement_end import explore_end, gateway, gateway_pending, observe_gateway, prepare_eyes, stronghold
+from .achievement_chests import remember_chests, surface_milestones, visit_chest
+from .achievement_end import gateway, observe_gateway
+from .achievement_nether import can_return, explore_nether, finish_upgrades, missing_armor
 from .achievement_rules import (
-    BLAZE,
     BREED_ANIMAL,
     BREEDING_FOOD,
     BREEDING_SECONDS,
     DIAMOND_ARMOR,
-    ENTER_END,
-    FORTRESS,
-    FORTRESS_BLOCKS,
     IRON_ARMOR,
     LAVA_BUCKET,
     OVERWORLD_REQUIRED,
     PORTAL_TYPES,
     SLOT_NAMES,
-    STRONGHOLD,
     UPGRADE_TOOLS,
     add,
     wearing_diamond_armor,
@@ -33,11 +30,8 @@ from .achievement_portals import (
     LAVA_SEARCH_LEVEL,
     LIQUID_SCAN_RADIUS,
     OBSIDIAN_RESERVE,
-    build_portal,
     collect_lava,
-    dismantle,
     first_round_trip,
-    gravel,
     lava_bucket_surfaces,
     liquids,
     low_floor_landing,
@@ -126,8 +120,13 @@ class AchievementRoute:
             else:
                 self.state = {"server": snap.scope[1], "stage": 1, "portals": {}, "eyes": []}
         if self.state.get("death") != snap.scope[3]:
+            if (self.state["stage"] == 9 and self.state.get("nether_entered")
+                    and snap.scope[2] == "overworld" and not self.state.get("nether_returned")):
+                self.state["nether_died"] = True
+                self.state.pop("overworld_work", None)
             self.state["death"] = snap.scope[3]
             self.state.pop("crossing", None)
+            self.state.pop("chest_visit", None)
             self.state.pop("lava_heading", None)
             self.state.pop("underground_lava_sources", None)
             self.state.pop("obsidian_water_trip", None)
@@ -259,6 +258,8 @@ class AchievementRoute:
         if action.purpose == "route_hunt_material":
             return any(entity["id"] == action.target_entity and math.dist(snap.pos, pos) <= 3
                        for entity, pos in await self.entities(snap, {action.block}, 4))
+        if action.purpose == "route_spyglass":
+            return any(entity["id"] == action.target_entity for entity, _ in await self.entities(snap, {"ghast"}, 32))
         if action.verify in {"route_entity", "route_frame"} or action.purpose == "route_entity_window":
             target = action.args.get("target") or action.args
             result = await self.api.observe("get_entities", {"radius": 4})
@@ -445,6 +446,31 @@ class AchievementRoute:
         self.mob = None
         dim = snap.scope[2]
         await observe_crossing(self, snap)
+        remaining_armor = len(missing_armor(inv, bag))
+        if dim == "overworld":
+            milestones = surface_milestones(self, inv, bag, done)
+            previous = set(self.state.get("surface_milestones", milestones))
+            if milestones - previous:
+                self.state["surface_chest_visit"] = True
+            self.state["surface_milestones"] = sorted(previous | milestones)
+        eligible = (dim == "overworld" or (dim == "nether" and self.state.get("nether_work")
+                                          and (not can_return(inv, bag, done) or self.state.get("chest_visit"))))
+        if (remaining > 0 and eligible and not self.state.get("outside_island") and not self.state.get("crossing")
+                and not self.state.get("sleep_bed")):
+            action = await visit_chest(self, snap, inv, bag, done, scores, remaining_armor,
+                                       surface_allowed=self.state.get("surface_chest_visit"),
+                                       structure=self.state.get("nether_work", {}).get("structure_near"))
+            if action:
+                return self.choice("回访已记录的宝箱", action)
+        elif dim == "nether" and self.state["stage"] == 7 and remaining > 0:
+            await remember_chests(self, snap)
+        choices = await self.route_candidates(snap, inv, bag, done, scores, remaining)
+        if dim == "overworld" and choices:
+            self.state.pop("surface_chest_visit", None)
+        return choices
+
+    async def route_candidates(self, snap, inv, bag, done, scores, remaining):
+        dim = snap.scope[2]
         stage = self.state["stage"]
         if dim == "overworld" and self.state.get("sleep_bed"):
             if snap.status.get("is_sleeping") is True:
@@ -452,7 +478,8 @@ class AchievementRoute:
             self.state.pop("sleep_bed", None)
         if stage > 6 and stage < 13 and self.state.get("outside_island"):
             return []
-        if 6 <= stage < 13 and dim == "overworld" and stage not in {8, 11}:
+        if (stage in {6, 7, 9} and dim == "overworld"
+                and not (self.state.get("nether_returned") or self.state.get("nether_died"))):
             repair = await self.equipment(snap, inv, bag, repair=True)
             if repair:
                 return [("补齐主线装备", repair, 1000)]
@@ -497,27 +524,11 @@ class AchievementRoute:
             return await self.overworld(snap, inv, bag, done, scores, remaining)
         if stage == 9:
             return await self.nether(snap, inv, bag, done, scores, remaining)
-        if stage in (10, 11):
-            if dim != "overworld":
-                return []
-            if remaining < 180 or (ENTER_END not in scores and STRONGHOLD not in scores):
-                self.state["stage"] = 13
-            else:
-                action = await stronghold(self, snap, inv, bag, done, scores)
-                if action:
-                    return self.choice("第 10–11 步 主世界要塞与末地门", action)
-                if self.state["stage"] < 13:
-                    return await optional(self, snap, inv, bag, done, scores, remaining)
-        if self.state["stage"] == 12 and dim == "end":
-            if remaining > 240:
-                if gateway_pending(self.state):
-                    return []
-                if action := await explore_end(self, snap, inv, bag, done):
-                    return self.choice("第 12 步 末地探索", action)
-                if self.mob:
-                    return []
-            self.state["stage"] = 13
-        elif self.state["stage"] == 12:
+        if stage in {10, 11, 12}:
+            # Migrate old checkpoints without dispatching the old stronghold or End route.
+            if dim == "nether":
+                self.state["stage"] = 9
+                return await self.nether(snap, inv, bag, done, scores, remaining)
             self.state["stage"] = 13
         return await self.finish(snap, inv, bag, done, scores, remaining)
 
@@ -794,7 +805,7 @@ class AchievementRoute:
             if type(index) is int and 0 <= index < len(CARDINAL):
                 search["direction"] = index
 
-    async def overworld(self, snap, inv, bag, done, scores, remaining):
+    async def overworld(self, snap, inv, bag, done, scores, remaining, *, final=False):
         if snap.scope[2] != "overworld" or self.state.get("outside_island"):
             return []
         if remaining <= 0:
@@ -802,6 +813,8 @@ class AchievementRoute:
         missing = self.overworld_missing(done, scores)
         needed = missing - self.unavailable.keys()
         work = self.state.setdefault("overworld_work", {"rounds": 0, "visited": [], "progress": {}})
+        if final and (not needed or work["rounds"] >= OVERWORLD_STALLED_ROUNDS):
+            return []
         now = time.time()
         home = list(cell(snap.pos))
         if home not in work["visited"]:
@@ -895,13 +908,10 @@ class AchievementRoute:
         await self.journal.event("主世界成就卡关", 轮数=work["rounds"], 缺项=sorted(needed),
                                  尝试=work["last_attempts"])
         if work["rounds"] >= OVERWORLD_STALLED_ROUNDS:
+            if final:
+                return []
             return await self.advance_overworld(snap, inv, bag, done, scores, remaining, "连续三轮无进展")
         return []
-
-    @staticmethod
-    def blaze_needed(bag):
-        powder = max(0, 14 - bag["ender_eye"] - bag["blaze_powder"])
-        return (powder + 1) // 2
 
     async def entities(self, snap, types, radius=16):
         result = await self.api.observe("get_entities", {"types": sorted(types), "radius": radius})
@@ -909,83 +919,19 @@ class AchievementRoute:
                 and (pos := position(row.get("pos"))) and self.probe.inside(snap, pos, 1)]
 
     async def nether(self, snap, inv, bag, done, scores, remaining):
-        dim = snap.scope[2]
-        if self.state.get("outside_island"):
-            return []
-        if dim == "overworld":
-            if self.state.get("nether_returned"):
-                if ENTER_END not in scores and STRONGHOLD not in scores:
-                    self.state["stage"] = 13
-                    return await self.finish(snap, inv, bag, done, scores, remaining)
-                if bag["ender_eye"] >= 14:
-                    self.state["stage"] = 10
-                    return self.choice("第 10 步 扫描末地门框",
-                                       await stronghold(self, snap, inv, bag, done, scores))
-                started = self.state.setdefault("pearl_search_started", time.time())
-                if remaining > 600 and time.time() - started < 2100:
-                    if action := await prepare_eyes(self, snap, inv, bag):
-                        return self.choice("第 9 步 备齐 14 颗末影之眼", action)
-                    if self.mob or bag["blaze_rod"] >= self.blaze_needed(bag):
-                        if action := await self.scout(snap, surface=True, bag=bag):
-                            return self.choice("第 9 步 搜寻末影珍珠", action)
-                self.state["stage"] = 13
-                return await self.finish(snap, inv, bag, done, scores, remaining)
-            if remaining <= 600 or not self.probe.dimension_allowed("nether"):
-                self.state["stage"] = 13
-                return await self.finish(snap, inv, bag, done, scores, remaining)
-            if not bag["flint_and_steel"]:
-                return self.choice("第 9 步 准备打火石", await gravel(self, snap, inv, bag))
-            return self.choice("第 9 步 前往下界", await portal_travel(self, snap, "nether", "nether_enter"))
-        if dim != "nether":
-            return []
-        started = self.state.setdefault("nether_started", time.time())
-        if not self.state.get("salvaged") and not self.state.get("nether_returning"):
-            if not bag["flint_and_steel"] or not bag["diamond_pickaxe"] or remaining <= 420:
-                self.state["nether_returning"] = True
-            elif action := await dismantle(self, snap, inv, bag):
-                return self.choice("第 9 步 回收下界门框", action)
-            elif not self.state.get("salvaged"):
-                if not self.state.get("salvage"):
-                    self.state["nether_returning"] = True
-                else:
-                    self.strategy.blocked_reason = "留在门区，等待确认重建用的黑曜石"
-                    return []
-        needed = self.blaze_needed(bag)
-        end_enabled = ENTER_END in scores or STRONGHOLD in scores
-        need_blaze = (end_enabled and bag["blaze_rod"] < needed) or (BLAZE in scores and BLAZE not in done)
-        need_fortress = FORTRESS in scores and FORTRESS not in done
-        if remaining <= 420 or time.time() - started > 2400:
-            self.state["nether_returning"] = True
-        if not self.state.get("nether_returning"):
-            if end_enabled and bag["ender_eye"] + bag["ender_pearl"] < 15:
-                if action := await self.strategy.pickup(snap, "ender_pearl"):
-                    return self.choice("第 9 步 拾取沿途末影珍珠", action)
-            if need_blaze:
-                if action := await self.strategy.pickup(snap, "blaze_rod"):
-                    return self.choice("第 9 步 拾取烈焰棒", action)
-                if await self.entities(snap, {"blaze"}, 16):
-                    self.mob = "blaze"
-            if branches := await optional(self, snap, inv, bag, done, scores, remaining, nearby=True):
-                return branches
-            if need_blaze or need_fortress:
-                for _, point in await self.hits(snap, FORTRESS_BLOCKS, 72):
-                    if action := await self.strategy.move_toward(snap, point, "沿安全路线靠近下界要塞", detour=True):
-                        return self.choice("第 9 步 找下界要塞", action)
-                if action := await self.scout(snap):
-                    return self.choice("第 9 步 搜索下界要塞", action)
-                if self.mob:
-                    return []
-            elif branches := await optional(self, snap, inv, bag, done, scores, remaining):
-                return branches
-            self.state["nether_returning"] = True
-        if not self.state["portals"].get("nether", {}).get("valid"):
-            if action := await build_portal(self, snap, inv, bag):
-                return self.choice("第 9 步 重建下界门", action)
-        return self.choice("第 9 步 用下界门回程", await portal_travel(self, snap, "overworld", "nether_return"))
+        return await explore_nether(self, snap, inv, bag, done, scores, remaining)
 
     async def finish(self, snap, inv, bag, done, scores, remaining):
         if self.state.get("outside_island"):
             return []
+        if snap.scope[2] == "overworld" and (self.state.get("nether_returned") or self.state.get("nether_died")):
+            if action := await finish_upgrades(self, snap, inv, bag, done, scores):
+                if not self.probe.deferred(action.name, action_key(action)):
+                    return self.choice("在主世界完成下界合金装备", action)
+            if choices := await self.overworld(snap, inv, bag, done, scores, remaining, final=True):
+                return choices
+            if self.mob:
+                return []
         if branches := await optional(self, snap, inv, bag, done, scores, remaining):
             return branches
         if self.mob:
@@ -1000,8 +946,8 @@ class AchievementRoute:
                                                             names={"end_portal"}))
             if landing := self.state.get("end_landing"):
                 return self.choice("第 13 步 沿落点返回末地出口", await self.scout(snap, landing[::2]))
-        if remaining > 180 and snap.scope[2] == "nether":
-            return self.choice("第 13 步 返回主世界",
-                               await portal_travel(self, snap, "overworld", "nether_return"))
+        if snap.scope[2] == "nether":
+            self.state["stage"] = 9
+            return await self.nether(snap, inv, bag, done, scores, remaining)
         self.strategy.blocked_reason = "等待可在截止前完成的计分目标"
         return []

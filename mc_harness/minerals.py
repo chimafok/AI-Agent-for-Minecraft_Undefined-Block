@@ -15,6 +15,7 @@ MINERAL_TARGETS.update({
     "gold_nugget": ({"nether_gold_ore"}, 1),
     "quartz": ({"nether_quartz_ore"}, 1),
     "ancient_debris": ({"ancient_debris"}, 4),
+    "amethyst_shard": ({"amethyst_cluster"}, 3),
     "obsidian": ({"obsidian"}, 4),
 })
 MINE_ORES = {block: (item, tier) for item, (blocks, tier) in MINERAL_TARGETS.items() for block in blocks}

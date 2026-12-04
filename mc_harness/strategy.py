@@ -70,7 +70,7 @@ PASSAGE_ORES = set(MINE_ORES)
 HUNT_SEARCH_RADII = (10, 20, 40, 64)
 SOIL_DROPS = {"grass_block": "dirt", "podzol": "dirt", "dirt": "dirt",
               "coarse_dirt": "coarse_dirt", "rooted_dirt": "rooted_dirt"}
-WORKSTATIONS = {"crafting_table": "工作台", "furnace": "熔炉"}
+WORKSTATIONS = {"crafting_table": "工作台", "furnace": "熔炉", "smithing_table": "锻造台"}
 STATION_RECOVERY_SECONDS = 12
 BLOCK_BREAKS = {"break_block", "break_ore", "break_log", "break_workbench"}
 DIAMOND_GOALS = {"diamond", "diamond_pickaxe", "diamond_sword", "diamond_helmet", "diamond_chestplate",
@@ -78,7 +78,8 @@ DIAMOND_GOALS = {"diamond", "diamond_pickaxe", "diamond_sword", "diamond_helmet"
 FUELS = {"coal": 8, "charcoal": 8, **{wood + "_planks": 1.5 for wood in WOODS}}
 DEFENSE_WEAPONS = tuple(f"{material}_{tool}" for tool in ("sword", "axe")
                         for material in ("netherite", "diamond", "iron", "stone", "copper", "wooden", "golden"))
-SMELTS = {"iron_ingot": "raw_iron", "charcoal": "@log",
+SMELTS = {"iron_ingot": "raw_iron", "gold_ingot": "raw_gold", "copper_ingot": "raw_copper",
+          "netherite_scrap": "ancient_debris", "charcoal": "@log",
           **{cooked: raw for raw, cooked in COOKED_MEAT.items()}}
 RECIPES = {
     **{wood + "_planks": (4, {wood + "_log": 1}, False) for wood in WOODS},
@@ -96,6 +97,9 @@ RECIPES = {
     "iron_pickaxe": (1, {"stick": 2, "iron_ingot": 3}, True),
     "diamond_pickaxe": (1, {"stick": 2, "diamond": 3}, True),
     "iron_boots": (1, {"iron_ingot": 4}, True),
+    "iron_helmet": (1, {"iron_ingot": 5}, True),
+    "iron_chestplate": (1, {"iron_ingot": 8}, True),
+    "iron_leggings": (1, {"iron_ingot": 7}, True),
     "diamond_boots": (1, {"diamond": 4}, True),
     "diamond_chestplate": (1, {"diamond": 8}, True),
     "torch": (4, {"@coal": 1, "stick": 1}, False),
@@ -105,6 +109,13 @@ RECIPES = {
     "diamond_sword": (1, {"stick": 1, "diamond": 2}, True),
     "diamond_helmet": (1, {"diamond": 5}, True),
     "diamond_leggings": (1, {"diamond": 7}, True),
+    "diamond_hoe": (1, {"diamond": 2, "stick": 2}, True),
+    "smithing_table": (1, {"iron_ingot": 2, "@planks": 4}, True),
+    "netherite_ingot": (1, {"netherite_scrap": 4, "gold_ingot": 4}, True),
+    "netherite_upgrade_smithing_template": (
+        2, {"netherite_upgrade_smithing_template": 1, "diamond": 7, "netherrack": 1}, True
+    ),
+    "spyglass": (1, {"copper_ingot": 2, "amethyst_shard": 1}, True),
     "enchanting_table": (1, {"book": 1, "diamond": 2, "obsidian": 4}, True),
     "book": (1, {"paper": 3, "leather": 1}, False),
     "paper": (3, {"sugar_cane": 3}, True),
@@ -127,6 +138,7 @@ GATHER = {
     **MINERAL_TARGETS,
     "wheat": ({"wheat"}, 0),
     "wheat_seeds": ({"short_grass", "tall_grass"}, 0),
+    "netherrack": ({"netherrack"}, 1),
     "carrot": ({"carrots"}, 0),
     "sugar_cane": ({"sugar_cane"}, 0),
 }
@@ -472,6 +484,9 @@ class Strategy:
         if advancement in ROUTES and advancement not in completed:
             protected_goals.append(ROUTES[advancement][0])
         if achievement_route is not None:
+            if ("minecraft:adventure/spyglass_at_ghast" in scores
+                    and "minecraft:adventure/spyglass_at_ghast" not in completed and not bag["spyglass"]):
+                protected_goals.extend(("raw_copper", "copper_ingot"))
             for early_goal, step in ((UPGRADE_TOOLS, 1), (IRON_ARMOR, 2)):
                 item = ROUTES[early_goal][0]
                 if item in bag and early_goal not in completed and achievement_route.state["stage"] <= step:
@@ -1091,7 +1106,9 @@ class Strategy:
             if self.allow_pickup and (pickup := await self.pickup(snap, item)):
                 return pickup
         output, materials, table = RECIPES[item]
-        items = math.ceil((quantity - have) / output)
+        # Copying a template consumes one of the two output templates' worth of stock.
+        items = (1 if item == "netherite_upgrade_smithing_template"
+                 else math.ceil((quantity - have) / output))
         for ingredient, amount in materials.items():
             if stock(bag, ingredient) < amount * items:
                 return await self.need(snap, inventory, bag, ingredient, amount * items, chain)
@@ -1106,8 +1123,9 @@ class Strategy:
                 return await self.need(snap, inventory, bag, "crafting_table", 1, chain)
             if not nearby_only and not await self.work_block_reachable(snap, station):
                 return await self.move_toward(snap, station, "走近工作台", detour=True, work_block=True)
+        expected = 1 if item == "netherite_upgrade_smithing_template" else items * output
         return Action("craft", {"item": item, "count": items * output},
-                      LABELS.get(item, "合成物品"), "gain", item, items * output, evidence=station or ())
+                      LABELS.get(item, "合成物品"), "gain", item, expected, evidence=station or ())
 
     async def station(self, snap, inventory, bag, name, *, nearby_only=False):
         owned = []
@@ -1725,12 +1743,12 @@ class Strategy:
             swimming = snap.status.get("in_water") or snap.status.get("submerged")
             self.surface_crossing = SurfaceCrossing(None if swimming else cell(snap.pos), landing, water_y,
                                                    snap.pos, drift)
-            action = await self.continue_surface_crossing(snap, retreat=retreat)
+            action = await self.continue_surface_crossing(snap, retreat=retreat, terrain=terrain)
             if action or self.surface_crossing:
                 return action
         return None
 
-    async def continue_surface_crossing(self, snap, *, retreat=False):
+    async def continue_surface_crossing(self, snap, *, retreat=False, terrain=None):
         crossing = self.surface_crossing
         landing = crossing.landing
         if on_dry_shore(snap.status, landing):
@@ -1743,7 +1761,8 @@ class Strategy:
         if needs_air(snap.status, 12):
             return await self.recover_air(snap, emergency=retreat or bool(snap.status.get("submerged")))
         action = self.surface_action(snap, landing, retreat=retreat)
-        if not self.probe.deferred("surface_move", landing) and await self.surface_precheck(snap, action):
+        if (not self.probe.deferred("surface_move", landing)
+                and await self.surface_precheck(snap, action, terrain=terrain)):
             return action
         if not retreat and wet and crossing.source is not None and not self.probe.deferred("surface_move", crossing.source):
             self.surface_crossing = SurfaceCrossing(None, crossing.source, crossing.water_y, snap.pos, crossing.drift)
@@ -1916,7 +1935,7 @@ class Strategy:
         self.blocked_reason = "当前 API 不支持在已核验水道内确认完整的渡水路径"
         return False
 
-    async def surface_precheck(self, snap, action, *, renewed=False):
+    async def surface_precheck(self, snap, action, *, renewed=False, terrain=None):
         crossing = self.surface_crossing
         if (not crossing or tuple(action.evidence) != crossing.landing
                 or not self.can_require_full_surface_path(snap)
@@ -1927,7 +1946,8 @@ class Strategy:
         end = stand_position(crossing.landing)
         if not follows_surface(crossing.start, end, snap.pos, crossing.drift):
             return False
-        terrain = Terrain(self.probe, snap, renewed=renewed)
+        if terrain is None or renewed:
+            terrain = Terrain(self.probe, snap, renewed=renewed)
         return (await terrain.surface_stand(crossing.landing)
                 and await terrain.surface_lane(snap.pos, end, crossing.water_y, drift=crossing.drift) is not None)
 
@@ -2041,11 +2061,11 @@ class Strategy:
             return await self.tunnel(snap, inventory, bag, item, toward=toward)
         return None
 
-    async def gather_mineral(self, snap, inventory, bag, item, *, local_only, preferred=(), explore=True):
+    async def gather_mineral(self, snap, inventory, bag, item, *, local_only, preferred=(), explore=True, exclude=()):
         types, _ = MINERAL_TARGETS[item]
         preferred = set(preferred)
         lock = self.mining_targets.get(item) if not local_only else None
-        if lock and (not preferred or lock[1] in preferred):
+        if lock and lock[1] not in exclude and (not preferred or lock[1] in preferred):
             name, point = lock
             if (await self.probe.block(snap, point)).get("name") == name:
                 exposed = () if self.mining_route and self.mining_route[3] == point else (point,)
@@ -2073,7 +2093,8 @@ class Strategy:
             nearby = set().union(*(MINERAL_TARGETS[name][0] for name in companions))
             names.update((point, name) for name, point in self.probe.mineral_hits(snap, nearby))
         names.update((point, name) for name, point in hits)
-        names = {point: name for point, name in names.items() if ore_target_allowed(name, point)}
+        names = {point: name for point, name in names.items()
+                 if point not in exclude and ore_target_allowed(name, point)}
         hits = sorted(((name, point) for point, name in names.items()),
                       key=lambda hit: (hit[0] not in types, bool(preferred) and hit[1] not in preferred,
                                        math.dist(snap.pos, hit[1]), hit[1]))

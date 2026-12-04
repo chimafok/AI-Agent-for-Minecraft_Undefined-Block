@@ -113,6 +113,21 @@ class Journal:
             return row["start"], row["finish"]
         return await self._run(work)
 
+    async def run_configuration(self):
+        def work(db):
+            row = db.execute(
+                "SELECT start,finish,profile FROM runs WHERE name=?", (self.run_id,)).fetchone()
+            if row is None:
+                return None
+            activity = db.execute("""
+                SELECT MAX(at) FROM (
+                    SELECT MAX(at) AS at FROM events WHERE run=?
+                    UNION ALL SELECT MAX(at) FROM actions WHERE run=?
+                )
+            """, (self.run_id, self.run_id)).fetchone()[0]
+            return row["start"], row["finish"], json.loads(row["profile"]), activity or row["start"]
+        return await self._run(work)
+
     async def achievement_checkpoint(self):
         def work(db):
             row = db.execute(

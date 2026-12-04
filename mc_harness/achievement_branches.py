@@ -523,7 +523,7 @@ async def brew(route, snap, inv, bag):
                 for dx, dz in CARDINAL:
                     if action := await place(route, snap, add(home, dx * 2, 0, dz * 2), "brewing_stand"):
                         return action
-            elif bag["blaze_rod"] > route.blaze_needed(bag) and bag["cobblestone"] >= 3:
+            elif bag["blaze_rod"] and bag["cobblestone"] >= 3:
                 return await route.need(snap, inv, bag, "brewing_stand")
         return None
     block, point = hits[0]

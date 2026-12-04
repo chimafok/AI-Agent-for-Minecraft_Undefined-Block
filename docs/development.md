@@ -15,7 +15,7 @@
 | 拾取矿物 | 通用 `run` 会优先捡刚挖出的煤、粗铁或钻石，即使当前任务需要的是其他物品。短路段通过干燥、支撑和敌情检查后才走过去。矿块挖掉和掉落入包分别核对。 |
 | 工具与工作站 | 镐剩余耐久约 20% 时尝试提前制作备镐。备用镐留在背包，由 API 的 /dig 自动选用合适的工具。石镐还能用且正在准备铁镐时，保留合成所需的最后两根木棍。离开工作区时可回收自己放置、已使用的工作站。同一场次续跑时恢复已确认的放置和使用记录。依次取出熔炉的产物、原料和燃料，再拆除熔炉。 |
 | 生存与移动 | 普通敌怪按地形可达性、距离和种类计入敌情，射手另核对射线。撤退优先沿已核对的地面移动或横移躲避来袭弹射物，根据路面使用 `move_to` 或短时操控。 |
-| 成就主线 | 默认 `run` 推进 13 步，保存阶段、传送门和定位记录。第 6 步核对青金石开采，第 7 步从矿道返回地表后建门，第 8 步补做五项主世界成就。 |
+| 成就主线 | 默认 `run` 保存阶段、下界门和宝箱位置。第 6 步核对青金石开采，第 7 步从矿道返回地表后建门，第 8 步补做五项主世界成就。 |
 | 地表资源 | 燧石准备会检查可达的沙砾作业面，必要时先清理薄雪或安全返回地表。手头有沙砾时可找安全站位放下重挖，直到燧石实际入包。 |
 | 执行与日志 | 动作发送前保存意图，结束后用位置、方块、背包或容器核对。未知回执先核对再考虑重试。`run --from-empty` 会实时打印动作和结果，并写入独立的 JSONL 日志。 |
 | 模型时限 | Qwen 使用非思考模式，从规则生成的候选中返回一个 ID。决策目标 1 秒，最多等 3 秒，每个凭据同时最多 1 个在途请求。危险、超时或只有一个候选时由规则推进。 |
@@ -32,7 +32,8 @@
 | [inventory.py](../mc_harness/inventory.py)、[minerals.py](../mc_harness/minerals.py)、[drops.py](../mc_harness/drops.py)、[furnace.py](../mc_harness/furnace.py) | 统一计算库存与工具等级，管理矿脉续采、掉落追踪和熔炉状态。 |
 | [mine_exit.py](../mc_harness/mine_exit.py) | 保存已走过的矿道路段和地表入口，标记返程需要保留的方块。 |
 | [achievement_route.py](../mc_harness/achievement_route.py)、[achievement_rules.py](../mc_harness/achievement_rules.py)、[achievement_branches.py](../mc_harness/achievement_branches.py) | 保存成就阶段、执行进入下一阶段的条件，准备和核对成就分支。 |
-| [achievement_portals.py](../mc_harness/achievement_portals.py)、[achievement_end.py](../mc_harness/achievement_end.py)、[surface_search.py](../mc_harness/surface_search.py) | 规划黑曜石、下界门和末地相关动作，并复用地表资源与侦察路线。 |
+| [achievement_portals.py](../mc_harness/achievement_portals.py)、[surface_search.py](../mc_harness/surface_search.py) | 规划青金石之后的黑曜石备料、原门往返和地表侦察。 |
+| [achievement_nether.py](../mc_harness/achievement_nether.py)、[achievement_chests.py](../mc_harness/achievement_chests.py) | 处理第二趟下界、按需回访宝箱、核对返程库存和完成锻造。 |
 | [safety.py](../mc_harness/safety.py)、[combat.py](../mc_harness/combat.py) | 评估附近威胁，规划主动战斗、盾防与撤退。 |
 | [runtime.py](../mc_harness/runtime.py)、[planning.py](../mc_harness/planning.py)、[model.py](../mc_harness/model.py) | 编排四条通道，处理候选选择、卡关改道和模型请求，核对进度与终止条件。 |
 | [actions.py](../mc_harness/actions.py)、[api.py](../mc_harness/api.py)、[execution.py](../mc_harness/execution.py)、[journal.py](../mc_harness/journal.py) | 定义动作和日志格式，请求公开 API，处理前置检查、`/stop`、结果核对及日志导出。容器查询 `window/view` 也经过动作通道。 |
@@ -119,19 +120,21 @@ LLM_MODEL=qwen3.6-35b-a3b
 ### 成就路线回归与 LAN 验收
 
 ```powershell
-uv run --no-sync python -m unittest discover -s tests -p 'test_achievement_route.py' -v
+uv run --no-sync python -m unittest -v tests.test_achievement_route tests.test_local_full_test tests.test_lan
 node --test tests/lan/movement.test.cjs
 ```
 
-路线回归覆盖青金石前置、黑曜石库存、矿道返程、下界门低落脚点、第 8 步进展清零与三轮转进、夜间入睡后起床，以及末影之眼和末地门。LAN 战斗需要独立测试场景，命令与判定见 [LAN 怪物场景](lan-combat-fixture.md)。
+路线回归覆盖采矿、下界门往返、宝箱取物、下界合金备料、锻造和主世界成就。LAN 战斗需要独立测试场景，命令与判定见 [LAN 怪物场景](lan-combat-fixture.md)。
 
-从授权的本机 LAN 世界验收整条路线时，使用主世界生存模式、空背包、空装备栏且尚未取得验收成就的角色。将示例端口换成实际游戏端口。脚本默认创建离线测试角色，需要 Microsoft 登录时追加 `--lan-auth microsoft`。脚本预先启用下界要塞、烈焰棒、主世界要塞与进入末地四项条件分。
+首次验收整条路线时，在允许离线角色加入的本机 LAN 世界使用生存模式。测试角色须在主世界，背包和装备栏为空，尚未取得验收成就。将示例端口换成聊天栏显示的端口。脚本启用要塞、堡垒、五种下界群系和下界合金装备相关条件分。用于全流程验收的世界需具备可到达的堡垒和升级模板。以下混合模式示例从 `.env` 读取 `LLM_API_KEY`，游戏连接使用离线角色。
 
 ```powershell
-uv run --no-sync python -m tests.lan.run_local --lan-port 51234 --duration 28800
+uv run --no-sync python -m tests.lan.run_local --lan-port 51234 --lan-auth offline --run-id local-full-hybrid --mode hybrid --env-file .\.env
 ```
 
-本轮文件位于 `.harness/local-full-test/local-*/`。查看 `result.json` 的缺项、下界回程、末地落点和最后阶段，再用 `report.json`、`events.jsonl` 与 `live.jsonl` 核对证据。完整脚本的 `PASS` 要求指定成就齐全、到达第 13 步并正常到时。验收第 8 步五项是否齐全时，另查成就清单与 `第 8 步结束` 事件。离线铁镐演示与全量回归可以用 `uv run --no-sync python -m tests.lan.run_local --offline` 一起执行。
+按 `Ctrl+C` 暂停，重跑同一条命令即可用原角色和检查点继续。在同一个存档重开 LAN 后，将端口换成新的值。新场次默认不限时，旧场次已到时可追加 `--duration 0` 继续。要独立复测，使用新的 `--run-id` 和符合开局条件的角色。
+
+文件保存在 `.harness/local-full-test/<run-id>/`。脚本确认指定成就齐全、从下界返回主世界并到达收尾阶段后，写入 `PASS`。查看 `result.json` 的缺项和阶段，再用 `report.json`、`events.jsonl` 与 `live.jsonl` 核对证据。用 `第 8 步结束` 事件检查首次下界回程后的主世界任务。完整路线通过条件还包括远古残骸、全套下界合金护甲、主世界五项成就及原门回程。离线铁镐演示与全量回归可以用 `uv run --no-sync python -m tests.lan.run_local --offline` 一起执行。
 
 ### 采矿回归与 LAN 复测
 

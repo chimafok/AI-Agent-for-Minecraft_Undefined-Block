@@ -79,68 +79,40 @@
 
 前五項合計 60 分，也是 `--unavailable-achievement '進度ID=已核實原因'` 接受的 ID。場次限制只作用於第 8 步的必做清單。沿途已完成的成就以 `/advancements` 結果核對，計分仍取決於場次時間窗。轉進條件與卡關紀錄見 [第 8 步流程](achievement-route.md#stage-8)。附魔與互動介面見 [附魔台操作](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L665-L695) · [方塊及生物互動](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L426-L459)。
 
-## 第 9 步　回收傳送門並找下界要塞
+## 第 9 步　第二次下界採礦與開箱
 
-第 8 步結束且時限與維度邊界允許時，使用已保存的主世界門前往下界。下界任務按裝備、可達性和計分條件安排。要塞、烈焰棒和釀一瓶藥水合計最多 75 分，按已啟用且實際完成的項目計。第 9 步回程使用在下界重建的門。 [下界候選成就](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L145-L170)
+用原門進入下界，沿用礦物搜尋、採掘和拾取。需要模板時找堡壘遺跡，透過 `window/view` 讀箱子，再用 `window/act` 從 `container` 取用符合需求的物品。下界材料達到護甲目標後由原門返回。
 
-裝備和時限允許時，使用鑽石鎬和 `/dig` 採集原下界門框，按背包確認足夠重建的普通黑曜石，並保存門已拆除的狀態。找下界要塞取得烈焰棒，沿途可收末影珍珠並做已可行的下界成就。 [挖掘 API](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L394-L409) · [下界門說明](https://www.minecraft.net/en-us/article/visit-nether-)
+<a name="second-nether-scoring"></a>
+## 第二趟下界成就
 
-若原門已拆除，回程在安全位置用 `/place` 搭門框，再用 `/interact` 帶 `flint_and_steel` 點火，並記下重建的下界門座標。回到主世界後，從 `GET /status` 的 `dimension` 核對維度，確認出口在本島，再保存實際的主世界門座標。啟用主世界要塞或進入末地條件分時，備齊 14 顆末影之眼後接第 10 步。 [放置 API](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L410-L424) · [切維度回報](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L364-L378)
+以下是新版任務線的 13 項目標。固定 5 項共 125 原始分，條件 8 項共 370 原始分。首次進入下界另有 30 固定分。條件分按該場公布的清單使用 `--conditional` 啟用。全套獄髓護甲仍是任務線的終點。[專案計分表](../mc_harness/score_v2.json)
 
-## 第 10 步　備齊末影之眼並找到主世界要塞
+| 成就 | 進度 ID | 原始分 | 計分條件與觸發 |
+| --- | --- | ---: | --- |
+| 取得遠古殘骸 | `minecraft:nether/obtain_ancient_debris` | 60 | 固定。以鑽石鎬或更高等級的鎬挖取並拾取。 |
+| 取得全套獄髓護甲 | `minecraft:nether/netherite_armor` | 100 | 有堡壘遺跡。用鍛造台升級四件鑽石護甲，回主世界也可完成。 |
+| 取得哭泣的黑曜石 | `minecraft:nether/obtain_crying_obsidian` | 15 | 固定。採掘、開箱或交換後入包，兩個維度的取得結果共用。 |
+| 用金錠轉移豬布林注意 | `minecraft:nether/distract_piglin` | 5 | 固定。對能安全接近的豬布林使用金錠。 |
+| 充滿重生錨 | `minecraft:nether/charge_respawn_anchor` | 30 | 固定。在下界用螢石充至 4 格。 |
+| 取得凋零骷髏頭顱 | `minecraft:nether/get_wither_skull` | 60 | 有下界要塞。擊殺凋零骷髏後確認掉落並拾取。 |
+| 探索五種下界生態域 | `minecraft:nether/explore_nether` | 30 | 地圖包含五種下界生態域。記錄沿途所在的生態域，以伺服器進度確認。 |
+| 找到堡壘遺跡 | `minecraft:nether/find_bastion` | 30 | 有堡壘遺跡。安全抵達後檢查伺服器進度。 |
+| 搜刮堡壘遺跡的箱子 | `minecraft:nether/loot_bastion` | 30 | 有堡壘遺跡。沿寶箱回訪流程開啟遺跡箱，再核對成就。 |
+| 找到下界要塞 | `minecraft:nether/find_fortress` | 30 | 有下界要塞。安全抵達後檢查伺服器進度。 |
+| 取得烈焰棒 | `minecraft:nether/obtain_blaze_rod` | 30 | 有下界要塞。擊殺烈焰人並拾取掉落物。 |
+| 取得獄髓鋤 | `minecraft:husbandry/obtain_netherite_hoe` | 60 | 有堡壘遺跡。護甲所需原料備齊後，用剩餘獄髓材料升級鑽石鋤。 |
+| 用望遠鏡看惡魂 | `minecraft:adventure/spyglass_at_ghast` | 15 | 固定。有望遠鏡時，對安全可觀察的惡魂使用。 |
 
-**找門前先備齊 14 顆末影之眼。** 其中最多 2 顆用於定位，預留最多 12 顆填空門框。由零合成需要 14 顆末影珍珠和 7 支烈焰棒。若打算用末影珍珠穿折躍門，可另外帶 1 顆珍珠。 [末影之眼配方](https://github.com/misode/mcmeta/blob/1.21.11-data/data/minecraft/recipe/ender_eye.json) · [烈焰粉配方](https://github.com/misode/mcmeta/blob/1.21.11-data/data/minecraft/recipe/blaze_powder.json) · [末地門說明](https://www.minecraft.net/en-us/article/stronghold)
+## API 操作與結果
 
-最終表確認計分且背包達標後，先在主世界地表呼叫 `POST /find_blocks`，參數用 `{"types":["end_portal_frame"],"radius":128,"limit":12}`。掃描以 Bot 為中心，使用已載入區塊及三維距離。門框毗鄰空氣或透明方塊時可被掃到。找到後記下回傳的 `pos`。 [方塊搜尋 API](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L243-L277)
-
-掃不到時，先記投擲位置，站在乾地用 `/use_item` 投擲 `ender_eye`。確認回傳實體是末影之眼，才用 `bearing_deg` 選路。與上次掃描的水平距離達 32 格後重新掃描。 [末影之眼 API](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L483-L518) · [方向回傳實作](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/src/session.js#L3482-L3499)
-
-第二次投擲時，與首投點的水平距離須至少 48 格，已有首投方位時還須偏離方位線至少 20 格。用兩個有效方位估算 X、Z 搜尋範圍，再掃門框並保存實測座標及安全入口。 [原版定位目標](https://github.com/misode/mcmeta/blob/1.21.11-data/data/minecraft/tags/worldgen/structure/eye_of_ender_located.json)
-
-實際進入要塞後用 `/advancements` 核對 `minecraft:story/follow_ender_eye`。到達後接續第 11 步。 [官方計分](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L125-L143) · [原版觸發條件](https://github.com/misode/mcmeta/blob/1.21.11-data/data/minecraft/advancement/story/follow_ender_eye.json)
-
-## 第 11 步　啟動末地門並進入末地
-
-到末地門後先數空框，記下門框及安全入口。用 `/interact` 持末影之眼逐格填入空框，確認門已啟動再穿過。實際切換到末地後，用 `/advancements` 核對成就，依最終計分表計 60 分。 [方塊互動 API](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L426-L443) · [官方計分](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L125-L143)
-
-## 第 12 步　探索末地
-
-進入末地後先記下落點和回程路，再依序做以下成就。
-
-1. **穿過末地折躍門（30 分）。** 主島折躍門按草案已啟用。可用另外留下的末影珍珠穿門，抵達外島後記下可用的返回位置。 [比賽世界規則](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L15-L22) · [末地計分](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L172-L183)
-
-2. **到達末地城（60 分）。** 實際抵達後先確認成就，再找附近可安全抵達的末地船。 [末地計分](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L172-L183)
-
-3. **取得鞘翅（60 分）。** 末地船可安全抵達且鞘翅仍在時，拿進背包並核對成就。末地船的戰利品由參賽者共用。 [比賽世界規則](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L15-L22) · [末地計分](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L172-L183)
-
-## 下界與末地成就一覽
-
-| 成就 | 官方難度／分數 | Bot 難度及觸發條件 |
-| --- | ---: | --- |
-| 進入下界 | 3／30 | 中至高。門框建好後用打火石對方塊互動，實際切換到下界後確認成就。 [官方列](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L134) |
-| 用金錠轉移豬布林注意 | 1／5 | 中。維持鑽石裝，對可安全接近的成年豬布林使用金錠。 [官方列](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L170) · [原版觸發](https://github.com/misode/mcmeta/blob/1.21.11-data/data/minecraft/advancement/nether/distract_piglin.json) |
-| 取得哭泣的黑曜石 | 2／15 | 中。主世界或下界見到可安全挖取的方塊，可用鑽石鎬挖 1 塊。也可從可達箱子或豬布林交換取得，入背包後確認。 [官方列](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L169-L169) · [原版觸發](https://github.com/misode/mcmeta/blob/1.21.11-data/data/minecraft/advancement/nether/obtain_crying_obsidian.json) |
-| 取得遠古殘骸 | 4／60 | 高。已觀察到且可安全到達時，用鑽石鎬挖取並拾取。 [官方列](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L158-L158) |
-| 充滿重生錨 | 3／30 | 中至高。已備重生錨與足量螢石，在下界充至 4 格。 [官方列](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L160) |
-| 找到下界要塞 | 3／30（條件） | 高。最終表有計分且可安全到達下界要塞後才追。 [官方列](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L163) |
-| 取得烈焰棒 | 3／30（條件） | 高。有掩體、回血和退路，打烈焰人並拾取烈焰棒。 [官方列](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L165) |
-| 進入主世界要塞 | 4／60（條件） | 高。先掃門框，掃不到再投 `ender_eye` 並沿途重掃。實際進入主世界要塞後確認成就。 [官方列](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L131) |
-| 進入末地 | 4／60（條件） | 高。確認末地門可啟動，帶足末影之眼，實際切換到末地。 [官方列](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L130) |
-| 穿過末地折躍門 | 3／30 | 高。用開賽前已開啟的末地折躍門，確認安全落點。 [官方列](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L183) |
-| 到達末地城 | 4／60 | 高。實際抵達末地城，無需從箱子取戰利品。 [官方列](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L177) |
-| 取得鞘翅 | 4／60 | 高。先到先得，鞘翅必須進背包。 [官方列](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L176) |
-
-下界要塞與烈焰棒合計 60 條件分，主世界要塞與進末地合計 120 條件分。末地折躍門、末地城與鞘翅合計最多 150 分，按已完成項目分別確認。漂浮狀態下垂直移動 50 格另有 60 分，等能控制漂浮路線並安全落地再考慮。末影龍賽前已被擊敗，擊殺不計分，復活違規。 [比賽地圖與末地](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L15-L22) · [末地計分](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L172-L183) · [末地城觸發](https://github.com/misode/mcmeta/blob/1.21.11-data/data/minecraft/advancement/end/find_end_city.json) · [鞘翅觸發](https://github.com/misode/mcmeta/blob/1.21.11-data/data/minecraft/advancement/end/elytra.json)
-
-跨維度後，從 `GET /status` 的 `dimension` 和 `pos` 核對落點。以維度及座標保存每一側門，拆除後停用舊紀錄，重建並過門後更新實際配對。賽前驗證重登後仍可讀取兩側有效座標。 [狀態 API](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L146-L222) · [切維度回報](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L364-L378)
-
-## 第 13 步　賽末補做成就
-
-末地路線完成，或準備、找門、探索暫時卡住時，只要比賽仍有時間，就用最終計分表和 `/advancements` 找出還能得分的未完成成就。
-
-優先做材料已齊、位置已知的項目。例如首次附魔尚未做而材料已齊，就先完成附魔。同一趟可做幾項便合併安排。
-
-把準備、移動和操作都算進剩餘時間，選有把握在截止前完成的任務。每完成一項都用 `/advancements` 核對，再用最新進度和剩餘時間選下一項。 [進度 API](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/API.md#L348-L354) · [官方計分規則](https://github.com/Zyzzyva0381/mc-agent-api/blob/45f702a9adf868b276ba6c1043060d9d9079fe90/docs/RULES.md#L38-L69)
+| 目標 | API 操作 | 核對方式 |
+| --- | --- | --- |
+| 開箱取物 | 對已核對的箱子座標執行 `window/view`。用 `window/act` 的 `take` 從 `container` 取物。 | 刷新背包確認入包數量。堡壘開箱成就以伺服器進度為準。 |
+| 記錄下界生態域 | 讀取 `status` 的 `biome`。 | 記錄實際到過的生態域並核對成就。 |
+| 用望遠鏡觀察 | 對惡魂實體 ID 執行 `use_item`。 | 核對伺服器成就。 |
+| 沿原門返回 | 在安全站位穿過已記錄的門。 | 從 `status` 核對目前維度與實際落點。 |
+| 鍛造獄髓護甲 | 用 `window/act` 將模板、鑽石護甲及獄髓錠放入 `template`、`base` 和 `addition`，再從 `output` 領取。 | 以背包增量核對每件產物，用伺服器進度確認全套護甲。 |
 
 ## 成功判斷
 

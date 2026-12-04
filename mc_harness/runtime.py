@@ -303,7 +303,7 @@ class Runtime:
                                  动作后血量=after.status.get("health") if observed else None)
         combat.blaze_guarded_until[guard.shooter] = guard.until
 
-    async def run(self, start, finish):
+    async def run(self, start, finish, *, route_finished=None):
         observer = self.observer
         executor = self.executor
         combat = self.combat
@@ -691,6 +691,10 @@ class Runtime:
                             await self.report_wait("暂无可确认的返程路段", current, 入口=entrance)
                             await asyncio.sleep(0.5)
                         continue
+                    if (route_finished and self.route and not self.strategy.mine_exit.floor_repair
+                            and await route_finished(self.route.state, self.completed)):
+                        outcome = "目标完成"
+                        break
                     preparing_shield = self.strategy.shield_preparation_pending(inventory, bag)
                     all_goals_done = not (self.route or self.goal or self.advancement) and set(ROUTES) <= self.completed
                     if (boots_diamonds_needed and (not quantity or self.strategy.has_vein_work(current))
@@ -745,7 +749,7 @@ class Runtime:
                         compare_advancements=compare_advancements, shared_iron=planner.shared_iron if planner else 0,
                         achievement_route=self.route, allow_supplies=executor.can_start_supply(current))
                     try:
-                        if stage_eight:
+                        if stage_eight or (self.route and self.route.state["stage"] == 9):
                             work = asyncio.wait_for(work, max(0, deadline - time.monotonic()))
                         candidates = await self.plan_while_safe(current, serial, work)
                     except TimeoutError:

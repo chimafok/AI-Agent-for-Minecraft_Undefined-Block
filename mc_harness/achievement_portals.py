@@ -136,6 +136,19 @@ async def mine_obsidian(route, snap, inv, bag, *, opportunistic):
     if strategy.allow_pickup and (action := await strategy.pickup(snap, "obsidian")):
         if not opportunistic or (action.destination and math.dist(snap.pos, action.destination) <= 5):
             return action
+    dim = snap.scope[2]
+    record = route.state["portals"].get(dim) or {}
+    if record.get("valid"):
+        site = route.state.get("portal_sites", {}).get(dim)
+        if site:
+            frame, _, _ = portal_layout(tuple(site["base"]), site["axis"])
+            excluded = set(frame)
+        else:
+            x, y, z = record["pos"]
+            # A crossing records one interior cell, which may not be the lowest one.
+            excluded = {(x + dx, y + dy, z + dz) for dx in range(-2, 3)
+                        for dy in range(-3, 4) for dz in range(-2, 3)}
+        return await strategy.gather_mineral(snap, inv, bag, "obsidian", local_only=opportunistic, exclude=excluded)
     return await strategy.gather_mineral(snap, inv, bag, "obsidian", local_only=opportunistic)
 
 
@@ -294,6 +307,9 @@ async def observe_crossing(route, snap):
         route.state["overworld_scout"] = list(cell(snap.pos))
     elif crossing["kind"] == "nether_return":
         route.state["nether_returned"] = True
+        route.state.pop("overworld_work", None)
+    elif crossing["kind"] == "nether_enter":
+        route.state["nether_entered"] = True
 
 
 async def gravel(route, snap, inv, bag):
@@ -309,8 +325,11 @@ async def gravel(route, snap, inv, bag):
     work = route.state.get("gravel_work")
     if work and work["dimension"] == dim:
         point = tuple(work["pos"])
-        if action := await route.dig(snap, bag, point, "gravel", "@gravel_drop", tier=0):
-            return action
+        if abs(point[1] - cell(snap.pos)[1]) <= VERTICAL_RANGE + 1:
+            action = await route.dig(snap, bag, point, "gravel", "@gravel_drop", tier=0)
+            if action and (action.name == "dig" or (action.route and action.route.get("complete"))):
+                return action
+        route.state.pop("gravel_work")
     if bag["gravel"]:
         home = cell(snap.pos)
         points = [add(home, dx, dy, dz) for dy in (0, -1, 1) for dx, dz in PLACEMENT_OFFSETS]
@@ -329,9 +348,10 @@ async def gravel(route, snap, inv, bag):
         async def dig_gravel(point, block):
             return await surface_dig(route, snap, point, block, "@gravel_drop")
 
-        if action := await find_surface_block(route, snap, {"gravel"}, GRAVEL_SCAN_RADII, dig_gravel):
+        search = route.state.setdefault("gravel_search", {})
+        if action := await find_surface_block(route, snap, {"gravel"}, GRAVEL_SCAN_RADII, dig_gravel, search=search):
             return action
-        if action := await scout_surface(route, snap, inv, bag, route.state.setdefault("gravel_search", {})):
+        if action := await scout_surface(route, snap, inv, bag, search):
             return action
         route.strategy.blocked_reason = "128 格内没有可采的沙砾，附近也没有可安全到达的新探路点"
         return None
