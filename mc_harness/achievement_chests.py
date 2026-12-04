@@ -14,6 +14,8 @@ from .world import cell, stand_position
 CHESTS = {"chest", "trapped_chest"}
 DETECT_RADIUS = 12
 ROUTE_RADIUS = 8
+BASTION_SCAN_CELL = 6
+BASTION_SCAN_RETRY_SECONDS = 10
 TEMPLATE = NETHERITE_TEMPLATE
 EARLY_SUPPLIES = {
     "crafting_table": 1, "stone_pickaxe": 1, "furnace": 1, "iron_pickaxe": 1, "shield": 1,
@@ -129,40 +131,54 @@ def surface_milestones(route, inv, bag, done):
     return milestones
 
 
-async def remember_chests(route, snap):
+def remember_chests(route, snap):
     records = route.state.setdefault("chests", {}).setdefault(snap.scope[2], {})
-    for _, point in await route.hits(snap, CHESTS, DETECT_RADIUS):
+    for _, point in route.probe.observed_blocks(snap, CHESTS, DETECT_RADIUS):
         key = ",".join(map(str, point))
         records.setdefault(key, {"pos": list(point)})
     return records
 
 
-async def visit_chest(route, snap, inv, bag, done, scores, armor_left, *, surface_allowed, structure=False):
-    dim = snap.scope[2]
-    records = await remember_chests(route, snap)
-    active = route.state.get("chest_visit")
-    if dim == "overworld":
-        if not (active and active[0] == dim) and not (surface_allowed or route.in_mine(snap)):
-            return None
+def chest_candidates(route, snap, records, active, radius):
     candidates = []
     for key, record in records.items():
         point = tuple(record["pos"])
         distance = math.dist(snap.pos, stand_position(point))
-        resuming = active == [dim, key]
-        if not resuming and (record.get("opened") or distance > (DETECT_RADIUS if structure else ROUTE_RADIUS)):
+        resuming = active == [snap.scope[2], key]
+        if not resuming and (record.get("opened") or distance > radius):
             continue
         if not route.probe.inside(snap, point) or route.probe.deferred("chest", point):
             continue
         candidates.append((not resuming, distance, key, point, record))
+    return sorted(candidates)
 
-    for _, _, key, point, record in sorted(candidates):
-        block = await route.probe.block(snap, point, renewed=True)
+
+async def visit_chest(route, snap, inv, bag, done, scores, armor_left, *,
+                      surface_allowed, structure=False, search_bastion=False):
+    dim = snap.scope[2]
+    records = remember_chests(route, snap)
+    active = route.state.get("chest_visit")
+    if dim == "overworld":
+        if not (active and active[0] == dim) and not (surface_allowed or route.in_mine(snap)):
+            return None
+    radius = DETECT_RADIUS if structure or search_bastion else ROUTE_RADIUS
+    candidates = chest_candidates(route, snap, records, active, radius)
+    if not candidates and search_bastion:
+        area = tuple(axis // BASTION_SCAN_CELL for axis in cell(snap.pos))
+        if not route.probe.deferred("bastion_chest_scan", area):
+            route.probe.defer("bastion_chest_scan", area, BASTION_SCAN_RETRY_SECONDS)
+            for _, point in await route.hits(snap, CHESTS, DETECT_RADIUS):
+                records.setdefault(",".join(map(str, point)), {"pos": list(point)})
+            candidates = chest_candidates(route, snap, records, active, radius)
+
+    for _, _, key, point, record in candidates:
+        block = await route.probe.block(snap, point)
         if block.get("name") not in CHESTS:
             if block.get("name"):
                 del records[key]
             continue
         target = {"pos": list(point)}
-        if await route.strategy.work_block_reachable(snap, point, renewed=True):
+        if await route.strategy.work_block_reachable(snap, point):
             view = cached_window(route, snap, target)
             if view:
                 contents = Counter()

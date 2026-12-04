@@ -12,14 +12,15 @@ from mc_harness.actions import Action
 from mc_harness.achievement_branches import enchant, fish, lodestone, optional, sleep
 from mc_harness.achievement_chests import remaining_supplies, supplies_to_take, visit_chest
 from mc_harness.achievement_end import gateway, locate_eyes, stronghold
-from mc_harness.achievement_nether import TEMPLATE, can_return, finish_upgrades
+from mc_harness.achievement_nether import BASTION_BLOCKS, TEMPLATE, can_return, finish_upgrades, structure_hits
 from mc_harness.achievement_portals import (
     build_portal, collect_water, dismantle, first_round_trip, gravel, liquids, mine_obsidian, place, portal_layout,
     portal_travel,
 )
 from mc_harness.achievement_route import AchievementRoute, overworld_attempt
 from mc_harness.achievement_rules import (
-    ANCIENT, BREED_ANIMAL, BUCKET_FISH, DIAMOND_ARMOR, ENCHANT, ENTER_END, IRON_ARMOR, LAVA_BUCKET, LODESTONE,
+    ANCIENT, BASTION, BREED_ANIMAL, BUCKET_FISH, DIAMOND_ARMOR, ENCHANT, ENTER_END, FORTRESS, FORTRESS_BLOCKS,
+    IRON_ARMOR, LAVA_BUCKET, LODESTONE,
     NETHERITE_ARMOR, PLANT, SLEEP, STRONGHOLD,
     UPGRADE_TOOLS,
 )
@@ -137,6 +138,57 @@ class AchievementRouteTests(unittest.IsolatedAsyncioTestCase):
             travel.assert_awaited_once_with(self.route, snap, "overworld", "nether_return")
             self.assertEqual(self.route.state["portals"]["nether"], portal)
 
+    async def test_nether_structures_use_only_observed_blocks_before_ancient_debris_confirmation(self):
+        snap = self.snapshot("nether")
+        bricks = (3, 64, 0)
+        self.world.set(bricks, "nether_bricks")
+        self.world.set((4, 64, 0), "gilded_blackstone")
+        await self.probe.block(snap, bricks)
+        self.world.calls.clear()
+
+        self.assertEqual(await structure_hits(self.route, snap, set()), {FORTRESS: [("nether_bricks", bricks)]})
+        self.assertEqual(self.world.calls, [])
+        self.assertNotIn("nether_structure_scans", self.route.state)
+
+    async def test_confirmed_nether_structure_search_expands_and_reuses_each_last_radius(self):
+        origin = self.snapshot("nether")
+        fortress = ("nether_bricks", (21, 64, 0))
+        calls = []
+
+        async def scan(snap, types, radius):
+            goal, found = (FORTRESS, fortress) if types == FORTRESS_BLOCKS else (BASTION, None)
+            self.assertIn(types, (FORTRESS_BLOCKS, BASTION_BLOCKS))
+            calls.append((goal, radius))
+            return [found] if found and math.dist(snap.pos, found[1]) <= radius else []
+
+        self.route.hits = AsyncMock(side_effect=scan)
+        done = {ANCIENT}
+        self.assertEqual(await structure_hits(self.route, origin, done), {FORTRESS: [fortress]})
+        self.assertEqual(calls, [(FORTRESS, 16), (FORTRESS, 32), (BASTION, 16), (BASTION, 32),
+                                 (BASTION, 64), (BASTION, 128)])
+        calls.clear()
+        self.probe.invalidate()
+        edge = self.snapshot("nether", pos=(32.5, 64, 0.5))
+        self.assertEqual(await structure_hits(self.route, edge, done), {FORTRESS: [fortress]})
+        self.assertEqual(calls, [])
+
+        outside_fortress = self.snapshot("nether", pos=(33.5, 64, 0.5))
+        self.assertEqual(await structure_hits(self.route, outside_fortress, done), {FORTRESS: [fortress]})
+        self.assertEqual(calls, [(FORTRESS, 16)])
+        calls.clear()
+        outside_bastion = self.snapshot("nether", pos=(129.5, 64, 0.5))
+        await structure_hits(self.route, outside_bastion, done)
+        self.assertEqual([radius for goal, radius in calls if goal == BASTION], [16, 32, 64, 128])
+
+    async def test_bastion_chests_are_not_actively_scanned_before_ancient_debris_confirmation(self):
+        snap = self.snapshot("nether")
+        self.route.state.update(stage=9, nether_work={"bastion_near": True})
+        self.route.route_candidates = AsyncMock(return_value=[])
+        self.world.set((3, 64, 0), "chest")
+
+        self.assertEqual(await self.route.candidates(snap, {}, Counter(), set(), {}, 600), [])
+        self.assertEqual(self.world.calls, [])
+
     async def test_smithing_uses_existing_armor_and_the_four_window_sections(self):
         snap = self.snapshot()
         self.strategy.station = AsyncMock(return_value=(1, 64, 0))
@@ -167,12 +219,16 @@ class AchievementRouteTests(unittest.IsolatedAsyncioTestCase):
         snap = self.snapshot(food=20)
         point = (2, 64, 0)
         self.world.set(point, "chest")
+        await self.probe.block(snap, point)
+        self.world.calls.clear()
         bag = Counter(torch=5, bread=1)
         args = (self.route, snap, {"empty_slots": 2}, bag, set(), {ENCHANT: 30}, 0)
         self.assertIsNone(await visit_chest(*args, surface_allowed=False))
         self.assertIn("2,64,0", self.route.state["chests"]["overworld"])
+        self.assertEqual(self.world.calls, [])
         view = await visit_chest(*args, surface_allowed=True)
         self.assertEqual(view.name, "window/view")
+        self.assertEqual(self.world.calls, [])
         self.route.note_receipt(view, {"sections": {"container": [
             {"name": "lapis_lazuli", "count": 5}, {"name": "rotten_flesh", "count": 3},
         ]}}, snap)
@@ -181,6 +237,23 @@ class AchievementRouteTests(unittest.IsolatedAsyncioTestCase):
             {"op": "take", "from": "container", "item": "lapis_lazuli", "count": 5},
         ])
         self.assertEqual(take.item, "lapis_lazuli")
+        self.world.set(point, "stone")
+        self.assertFalse(await self.route.precheck(take, snap))
+        self.assertFalse(any(name == "find_blocks" for name, _ in self.world.calls))
+
+    async def test_explicit_bastion_chest_search_only_scans_when_observations_have_no_candidate(self):
+        snap = self.snapshot("nether")
+        point = (3, 64, 0)
+        self.world.set(point, "chest")
+        args = (self.route, snap, {"empty_slots": 2}, Counter(), set(), {}, 4)
+
+        self.assertIsNone(await visit_chest(*args, surface_allowed=False, structure=True))
+        self.assertEqual(self.world.calls, [])
+        self.assertEqual((await visit_chest(*args, surface_allowed=False, search_bastion=True)).name, "window/view")
+        scans = [(name, data) for name, data in self.world.calls if name == "find_blocks"]
+        self.assertEqual(scans, [("find_blocks", {"types": ["chest", "trapped_chest"], "radius": 12, "limit": 48})])
+        self.assertEqual((await visit_chest(*args, surface_allowed=False, search_bastion=True)).name, "window/view")
+        self.assertEqual(len([name for name, _ in self.world.calls if name == "find_blocks"]), 1)
 
     def test_chest_supplies_keep_food_at_full_hunger_and_torches_at_four(self):
         inventory, bag = {"empty_slots": 2}, Counter(torch=4)

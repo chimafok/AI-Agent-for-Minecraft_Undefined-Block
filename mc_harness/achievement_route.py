@@ -12,12 +12,15 @@ from .achievement_chests import remember_chests, surface_milestones, visit_chest
 from .achievement_end import gateway, observe_gateway
 from .achievement_nether import can_return, explore_nether, finish_upgrades, missing_armor
 from .achievement_rules import (
+    ANCIENT,
+    BASTION_LOOT,
     BREED_ANIMAL,
     BREEDING_FOOD,
     BREEDING_SECONDS,
     DIAMOND_ARMOR,
     IRON_ARMOR,
     LAVA_BUCKET,
+    NETHERITE_TEMPLATE,
     OVERWORLD_REQUIRED,
     PORTAL_TYPES,
     SLOT_NAMES,
@@ -457,13 +460,16 @@ class AchievementRoute:
                                           and (not can_return(inv, bag, done) or self.state.get("chest_visit"))))
         if (remaining > 0 and eligible and not self.state.get("outside_island") and not self.state.get("crossing")
                 and not self.state.get("sleep_bed")):
+            nether_work = self.state.get("nether_work", {})
+            search_bastion = (dim == "nether" and ANCIENT in done and nether_work.get("bastion_near")
+                              and (not bag[NETHERITE_TEMPLATE] or BASTION_LOOT in scores and BASTION_LOOT not in done))
             action = await visit_chest(self, snap, inv, bag, done, scores, remaining_armor,
                                        surface_allowed=self.state.get("surface_chest_visit"),
-                                       structure=self.state.get("nether_work", {}).get("structure_near"))
+                                       structure=nether_work.get("structure_near"), search_bastion=search_bastion)
             if action:
                 return self.choice("回访已记录的宝箱", action)
         elif dim == "nether" and self.state["stage"] == 7 and remaining > 0:
-            await remember_chests(self, snap)
+            remember_chests(self, snap)
         choices = await self.route_candidates(snap, inv, bag, done, scores, remaining)
         if dim == "overworld" and choices:
             self.state.pop("surface_chest_visit", None)

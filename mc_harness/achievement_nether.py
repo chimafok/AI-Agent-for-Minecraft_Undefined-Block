@@ -8,7 +8,7 @@ from .achievement_rules import (ANCIENT, BASTION, BLAZE, DIAMOND_ARMOR, FORTRESS
                                 NETHERITE_ARMOR, NETHERITE_HOE, NETHERITE_TEMPLATE, NETHER_BIOMES, PIGLIN_BARTER, PORTAL_TYPES,
                                 SPYGLASS_GHAST, WITHER_SKULL)
 from .actions import Action
-from .probe import CARDINAL
+from .probe import CARDINAL, TYPED_SCAN_MAX_RADIUS
 from .strategy import action_key
 from .world import cell
 
@@ -16,6 +16,8 @@ TEMPLATE = NETHERITE_TEMPLATE
 BASTION_BLOCKS = {"polished_blackstone_bricks", "cracked_polished_blackstone_bricks",
                   "polished_blackstone_brick_stairs", "polished_blackstone_brick_wall",
                   "chiseled_polished_blackstone", "gilded_blackstone"}
+STRUCTURE_BLOCKS = {FORTRESS: FORTRESS_BLOCKS, BASTION: BASTION_BLOCKS}
+STRUCTURE_SCAN_RADII = (16, 32, 64, TYPED_SCAN_MAX_RADIUS)
 BIOMES = {"nether_wastes", "crimson_forest", "warped_forest", "soul_sand_valley", "basalt_deltas"}
 NETHER_ROUND_SECONDS = 90
 NETHER_STALLED_ROUNDS = 3
@@ -36,6 +38,28 @@ def can_return(inventory, bag, done):
     if NETHERITE_ARMOR in done:
         return True
     return ANCIENT in done and bag[TEMPLATE] > 0 and netherite_units(bag) >= 4 * len(missing_armor(inventory, bag))
+
+
+async def structure_hits(route, snap, done):
+    observed = route.probe.observed_blocks(snap, FORTRESS_BLOCKS | BASTION_BLOCKS, STRUCTURE_SCAN_RADII[0])
+    structures = {}
+    confirmed = ANCIENT in done
+    scans = route.state.setdefault("nether_structure_scans", {}) if confirmed else {}
+    for goal, blocks in STRUCTURE_BLOCKS.items():
+        hits = {(name, point) for name, point in observed if name in blocks}
+        if confirmed:
+            scan = scans.get(goal)
+            if scan is None or math.dist(snap.pos, scan["center"]) > scan["radius"]:
+                for radius in STRUCTURE_SCAN_RADII:
+                    found = await route.hits(snap, blocks, radius)
+                    if found:
+                        break
+                scan = scans[goal] = {"center": list(snap.pos), "radius": radius,
+                                      "hits": [[name, list(point)] for name, point in found]}
+            hits.update((name, tuple(point)) for name, point in scan["hits"])
+        if hits:
+            structures[goal] = sorted(hits, key=lambda hit: (math.dist(snap.pos, hit[1]), hit[1]))
+    return structures
 
 
 def track_exploration(route, snap, bag, done, structures):
@@ -133,13 +157,11 @@ async def explore_nether(route, snap, inv, bag, done, scores, remaining):
     if site and not route.strategy.mine_exit.entrance and (await route.probe.floor_check(snap, tuple(site))).safe:
         route.strategy.mine_exit.entrance = tuple(site)
 
-    structures = {}
-    for label, blocks in ((FORTRESS, FORTRESS_BLOCKS), (BASTION, BASTION_BLOCKS)):
-        hits = await route.hits(snap, blocks, 16 if ANCIENT not in done else 40)
-        if hits:
-            structures[label] = hits
+    structures = await structure_hits(route, snap, done)
     work = track_exploration(route, snap, bag, done, structures)
-    work["structure_near"] = any(math.dist(snap.pos, hits[0][1]) <= 16 for hits in structures.values())
+    nearby_structures = {label for label, hits in structures.items() if math.dist(snap.pos, hits[0][1]) <= 16}
+    work["structure_near"] = bool(nearby_structures)
+    work["bastion_near"] = BASTION in nearby_structures
     for goal, item, mobs in ((BLAZE, "blaze_rod", {"blaze"}),
                              (WITHER_SKULL, "wither_skeleton_skull", {"wither_skeleton"})):
         if goal in scores and goal not in done:

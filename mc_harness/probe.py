@@ -287,6 +287,16 @@ class Probe:
         entry = self.cache.get((scope, point))
         return entry[1] if entry else {}
 
+    def observed_blocks(self, snap, types, radius):
+        """Return matching terrain observations without sending another query."""
+        if snap.scope != self.scope or self.api.session != snap.scope[0]:
+            return []
+        origin = cell(snap.pos)
+        return [(block["name"], point) for (scope, point), (_, block) in self.cache.items()
+                if scope == snap.scope and block.get("name") in types
+                and max(abs(a - b) for a, b in zip(point, origin)) <= radius
+                and self.inside(snap, point, 1)]
+
     def shelter_mobs(self, snap, *, target=None):
         target = snap.pos if target is None else target
         if not self.mining_shelter_enabled or target is None:
