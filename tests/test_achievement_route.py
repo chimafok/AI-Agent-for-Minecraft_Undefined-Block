@@ -12,7 +12,9 @@ from mc_harness.actions import Action
 from mc_harness.achievement_branches import enchant, fish, lodestone, optional, sleep
 from mc_harness.achievement_chests import remaining_supplies, supplies_to_take, visit_chest
 from mc_harness.achievement_end import gateway, locate_eyes, stronghold
-from mc_harness.achievement_nether import BASTION_BLOCKS, FORTRESS_MARKERS, TEMPLATE, can_return, finish_upgrades, structure_hits
+from mc_harness.achievement_nether import (
+    BASTION_BLOCKS, FORTRESS_MARKERS, TEMPLATE, advance_structure_passage, can_return, finish_upgrades, structure_hits,
+)
 from mc_harness.achievement_portals import (
     build_portal, collect_water, dismantle, first_round_trip, gravel, liquids, mine_obsidian, place, portal_layout,
     portal_travel,
@@ -214,6 +216,131 @@ class AchievementRouteTests(unittest.IsolatedAsyncioTestCase):
         self.strategy.gather = AsyncMock(return_value=Action("dig", {}, "采残骸", "break_block", "ancient_debris"))
         mining = await self.route.nether(resumed, {}, Counter(ancient_debris=15), done, scores, 60)
         self.assertEqual(mining[0][1].name, "dig")
+
+    def nether_gravel_passage(self):
+        home, back, blocked = (-107, 40, -11), (-106, 40, -11), (-108, 40, -11)
+        corridor = [back, *((-106, 40, z) for z in range(-12, -15, -1)),
+                    *((x, 40, -14) for x in range(-107, -112, -1)),
+                    *((-111, 40, z) for z in range(-13, -10))]
+        for x in range(-115, -103):
+            for z in range(-16, -5):
+                for y in range(38, 44):
+                    self.world.set((x, y, z), "bedrock" if y in (40, 41) else "netherrack")
+        for x, y, z in (*corridor, blocked, (-107, 40, -10), (-112, 40, -11)):
+            self.world.set((x, y, z), "netherrack")
+            self.world.set((x, y + 1, z), "netherrack")
+        for x, y, z in (home, back):
+            self.world.set((x, y, z), "air")
+            self.world.set((x, y + 1, z), "air")
+        self.world.set((-108, 39, -11), "gravel")
+        self.world.set((-108, 38, -11), "gravel")
+        self.strategy.mine_exit.record(move(home, "已走过的矿道"), back, entrance=back)
+        return home, blocked, corridor
+
+    async def test_nether_structure_detour_rejoins_centerline_past_gravel(self):
+        home, blocked, corridor = self.nether_gravel_passage()
+        snap = self.snapshot("nether", stand_position(home))
+        self.route.state["stage"] = 9
+        work = self.route.state.setdefault("nether_work", {"structure_heading": [-1, 0]})
+        bag = Counter(ancient_debris=16, diamond_pickaxe=1, netherrack=2)
+        supplies = {(-108, 39, -14), (-110, 39, -14)}
+        for point in supplies:
+            self.world.set(point, "air")
+
+        self.assertIsNone(await self.strategy.passage_work(snap, MiningPassage(home, blocked)))
+        self.assertIsNotNone(await self.strategy.passage_work(snap, MiningPassage(home, (-107, 40, -10))))
+        self.assertEqual(await self.route.nether(snap, {}, bag - Counter(netherrack=1), {ANCIENT}, {ANCIENT: 60}, 60), [])
+        self.assertNotIn("path", work["structure_detour"])
+        choices = await self.route.nether(snap, {}, bag, {ANCIENT}, {ANCIENT: 60}, 60)
+        action = choices[0][1]
+        self.assertEqual((action.purpose, action.evidence), ("mine_retreat", corridor[0]))
+        self.assertEqual(work["structure_detour"]["path"], [list(point) for point in (home, *corridor)])
+        await self.route.save()
+        self.route = AchievementRoute(self.strategy, self.journal)
+        await self.route.load()
+
+        walked, placed = [], set()
+        for _ in range(45):
+            self.assertIsNotNone(action)
+            point = action.evidence
+            if action.name == "move_to":
+                self.strategy.mine_exit.record(action, home)
+                self.strategy.record_passage_action(action, snap.pos)
+                home = point
+                walked.append(home)
+            elif action.name in {"dig", "place"}:
+                if action.name == "place":
+                    placed.add(point)
+                    bag[action.item] -= 1
+                self.world.set(point, action.item if action.name == "place" else "air")
+                self.probe.invalidate(point)
+                self.strategy.record_passage_action(action, snap.pos)
+            else:
+                self.fail(f"Unexpected passage action: {action.name}")
+            snap = self.snapshot("nether", stand_position(home))
+            # Reuse the loaded checkpoint via the normal route entry point.
+            choices = await self.route.nether(snap, {}, bag, {ANCIENT}, {ANCIENT: 60}, 60)
+            action = choices[0][1] if choices else None
+            if home == corridor[-1]:
+                break
+
+        self.assertEqual(walked, corridor)
+        self.assertEqual(placed, supplies)
+        self.assertEqual((action.name, action.evidence), ("dig", (-112, 41, -11)))
+        self.assertEqual(self.route.state["nether_work"]["structure_heading"], [-1, 0])
+        self.assertNotIn("structure_detour", self.route.state["nether_work"])
+
+    async def test_nether_structure_passage_keeps_digging_straight_when_safe(self):
+        home, blocked, _ = self.nether_gravel_passage()
+        self.world.set((-108, 39, -11), "netherrack")
+        work = {"structure_heading": [-1, 0]}
+        snap = self.snapshot("nether", stand_position(home))
+
+        action = await advance_structure_passage(self.route, snap, {}, Counter(diamond_pickaxe=1), work)
+
+        self.assertEqual((action.name, action.evidence), ("dig", (blocked[0], 41, blocked[2])))
+        self.assertEqual(work, {"structure_heading": [-1, 0]})
+
+    async def test_nether_structure_stays_put_if_no_rejoin_can_continue(self):
+        home, _, _ = self.nether_gravel_passage()
+        for y in (38, 39):
+            self.world.set((-112, y, -11), "gravel")
+        snap = self.snapshot("nether", stand_position(home))
+        work = {"structure_heading": [-1, 0]}
+        bag = Counter(diamond_pickaxe=1)
+
+        for _ in range(2):
+            action = await advance_structure_passage(self.route, snap, {}, bag, work)
+            self.assertIsNone(action)
+            self.assertIn("没有可确认的绕行路线接回原中线", self.strategy.blocked_reason)
+            self.assertEqual(work["structure_detour"], {"anchor": list(home)})
+
+    async def test_nether_structure_replans_from_current_stand_after_a_block_changes(self):
+        home, _, corridor = self.nether_gravel_passage()
+        snap = self.snapshot("nether", stand_position(home))
+        work = {"structure_heading": [-1, 0]}
+        bag = Counter(diamond_pickaxe=1)
+        action = await advance_structure_passage(self.route, snap, {}, bag, work)
+        self.assertEqual(action.evidence, corridor[0])
+        blocked_head = (-106, 41, -12)
+        self.assertEqual(self.probe.cached_block(snap.scope, blocked_head).get("name"), "netherrack")
+        self.world.set(blocked_head, "bedrock")
+        alternate = [(-106, 40, -10), (-106, 40, -9), (-106, 40, -8),
+                     *((x, 40, -8) for x in range(-107, -112, -1)),
+                     (-111, 40, -9), (-111, 40, -10)]
+        for x, y, z in alternate:
+            for height in (y, y + 1):
+                point = x, height, z
+                self.world.set(point, "netherrack")
+                self.probe.invalidate(point)
+        arrived = self.snapshot("nether", stand_position(corridor[0]))
+
+        action = await advance_structure_passage(self.route, arrived, {}, bag, work)
+
+        self.assertEqual((action.name, action.evidence), ("dig", (-106, 41, -10)))
+        self.assertEqual(work["structure_detour"]["anchor"], list(home))
+        self.assertEqual(work["structure_detour"]["path"], [list(point) for point in
+                                                           (corridor[0], *alternate, corridor[-1])])
 
     async def test_nearer_fortress_is_entered_first_when_both_structures_are_found_together(self):
         snap = self.snapshot("nether", stand_position((0, 40, 0)))

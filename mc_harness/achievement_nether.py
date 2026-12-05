@@ -1,4 +1,6 @@
+import asyncio
 import math
+from collections import deque
 from dataclasses import replace
 
 from .achievement_branches import hunt_for, optional, window
@@ -8,8 +10,11 @@ from .achievement_rules import (ANCIENT, BASTION, BLAZE, DIAMOND_ARMOR, FORTRESS
                                 NETHERITE_ARMOR, NETHERITE_HOE, NETHERITE_TEMPLATE, NETHER_BIOMES, PIGLIN_BARTER, PORTAL_TYPES,
                                 SPYGLASS_GHAST, WITHER_SKULL)
 from .actions import Action
-from .probe import CARDINAL, TYPED_SCAN_MAX_RADIUS
-from .strategy import MiningPassage, action_key
+from .inventory import stock
+from .navigation import SearchState, Terrain
+from .probe import CARDINAL, TYPED_SCAN_MAX_RADIUS, opening_cells
+from .safety import unsafe_destination
+from .strategy import MiningPassage, action_key, passage_tools_ready
 from .world import cell, stand_cell
 
 TEMPLATE = NETHERITE_TEMPLATE
@@ -21,6 +26,9 @@ STRUCTURE_BLOCKS = {FORTRESS: FORTRESS_MARKERS, BASTION: BASTION_BLOCKS}
 STRUCTURE_SCAN_RADII = (16, 32, 64, TYPED_SCAN_MAX_RADIUS)
 STRUCTURE_SEARCH_Y = 40
 STRUCTURE_SEARCH_DEBRIS = 16
+STRUCTURE_DETOUR_RADIUS = 12
+STRUCTURE_DETOUR_SECONDS = 12
+STRUCTURE_DIG_SUMMARY = "沿 Y=40 开挖通道寻找下界结构"
 
 
 def missing_armor(inventory, bag):
@@ -93,6 +101,140 @@ def remember_structure_sites(route, snap, structures, work):
             order.append(goal)
 
 
+def structure_rejoins(anchor, heading, point):
+    dx, dz = heading
+    x, y, z = point
+    offset_x, offset_z = x - anchor[0], z - anchor[2]
+    return (y == anchor[1] and offset_x * dz == offset_z * dx
+            and 2 <= offset_x * dx + offset_z * dz <= STRUCTURE_DETOUR_RADIUS)
+
+
+async def plan_structure_detour(route, snap, bag, anchor, heading):
+    strategy, probe = route.strategy, route.probe
+    home = stand_cell(snap)
+    if not (await probe.floor_check(snap, home, renewed=True)).safe:
+        return []
+    terrain = Terrain(probe, snap)
+    materials = stock(bag, "@bridge_blocks")
+    dx, dz = heading
+
+    async def preview(state, landing):
+        origin = state.point
+        if (probe.edge_deferred(origin, landing, "passage") or probe.deferred("mining_passage", landing)
+                or probe.deferred("move_to", landing)):
+            return None
+        work = await strategy.passage_work(snap, MiningPassage(origin, landing), terrain=terrain, state=state)
+        if work is None:
+            return None
+        places, cuts, opened = work
+        if (state.materials + len(places) > materials or not passage_tools_ready(bag, cuts)
+                or any(probe.deferred("place", point) for point in places)
+                or any(probe.deferred("dig", point) for point, _ in cuts)):
+            return None
+        return state.after_passage(landing, places, opened)
+
+    # Retain the edits on the shortest feasible path to each stand. Only a
+    # complete route whose exit can continue along the centerline is usable.
+    queue = deque([SearchState(home, opened=frozenset(opening_cells(home, home)))])
+    previous = {home: None}
+    while queue:
+        state = queue.popleft()
+        origin = state.point
+        x, y, z = origin
+        if structure_rejoins(anchor, heading, origin) and await preview(state, (x + dx, y, z + dz)):
+            path = []
+            point = origin
+            while point is not None:
+                path.append(point)
+                point = previous[point]
+            return path[::-1]
+        linked = strategy.mine_exit.links.get(origin, ())
+        for sx, sz in CARDINAL:
+            landing = x + sx, y, z + sz
+            if (landing in previous
+                    or max(abs(landing[0] - anchor[0]), abs(landing[2] - anchor[2])) > STRUCTURE_DETOUR_RADIUS
+                    or (origin == home and not probe.waypoint_available(snap, landing))
+                    or not probe.inside(snap, landing, 1) or strategy.mine_retreat_blocked(landing)):
+                continue
+            if landing in linked:
+                if (probe.edge_deferred(origin, landing) or probe.deferred("move_to", landing)
+                        or unsafe_destination(snap, landing, probe=probe)
+                        or not await terrain.dry_step(origin, landing, dict(state.edits))):
+                    continue
+                next_state = replace(state, point=landing, opened=state.opened | set(opening_cells(origin, landing)))
+            else:
+                next_state = await preview(state, landing)
+                if next_state is None:
+                    continue
+            previous[landing] = origin
+            queue.append(next_state)
+    return []
+
+
+async def follow_structure_detour_step(route, snap, inv, bag, landing, toward):
+    strategy, probe = route.strategy, route.probe
+    home = stand_cell(snap)
+    if landing in strategy.mine_exit.links.get(home, ()):
+        kind = "walk"
+        action = await strategy.follow_mine_route(snap, landing, retreat=True)
+        if action and action.evidence == landing:
+            return replace(action, summary="沿已核对的矿道绕行")
+    else:
+        kind = "passage"
+        if (probe.waypoint_available(snap, landing) and not probe.edge_deferred(home, landing, kind)
+                and not probe.deferred("mining_passage", landing) and not strategy.mine_retreat_blocked(landing)):
+            step = MiningPassage(home, landing)
+            work = await strategy.passage_work(snap, step, renewed=True)
+            if work is not None and work[-1] <= stock(bag, "@bridge_blocks"):
+                if action := await strategy.continue_mining_passage(
+                        snap, inv, bag, work=work, supply_target=toward, dig_summary="开挖下界勘探绕行矿道"):
+                    return action
+    probe.defer_edge(home, landing, kind, 30)
+    return None
+
+
+async def advance_structure_detour(route, snap, inv, bag, work, heading, toward):
+    strategy, probe = route.strategy, route.probe
+    detour = work["structure_detour"]
+    anchor = tuple(detour["anchor"])
+    home = stand_cell(snap)
+    x, y, z = home
+    if (not snap.status.get("on_ground") or snap.status.get("in_water")
+            or snap.status.get("submerged") or snap.status.get("in_lava")):
+        strategy.blocked_reason = "等待在安全站位落地后继续 Y=40 绕行"
+        return None
+    if structure_rejoins(anchor, heading, home):
+        dx, dz = heading
+        landing = x + dx, y, z + dz
+        if probe.waypoint_available(snap, landing):
+            checked = await strategy.passage_work(snap, MiningPassage(home, landing), renewed=True)
+            if checked is not None:
+                if action := await strategy.continue_mining_passage(
+                        snap, inv, bag, work=checked, supply_target=toward, dig_summary=STRUCTURE_DIG_SUMMARY):
+                    work.pop("structure_detour")
+                    return action
+        probe.defer_edge(home, landing, "passage", 30)
+
+    path = list(map(tuple, detour.pop("path", ())))
+    if home in path[:-1]:
+        remaining = path[path.index(home):]
+        if action := await follow_structure_detour_step(route, snap, inv, bag, remaining[1], toward):
+            detour["path"] = [list(point) for point in remaining]
+            return action
+    try:
+        async with asyncio.timeout(STRUCTURE_DETOUR_SECONDS):
+            path = await plan_structure_detour(route, snap, bag, anchor, heading)
+    except TimeoutError:
+        strategy.blocked_reason = "Y=40 绕行探查超时，尚未确认能接回原中线"
+        return None
+    if len(path) > 1:
+        if action := await follow_structure_detour_step(route, snap, inv, bag, path[1], toward):
+            detour["path"] = [list(point) for point in path]
+            return action
+    strategy.blocked_reason = strategy.blocked_reason or "Y=40 前方无法安全施工，附近没有可确认的绕行路线接回原中线"
+    return None
+
+
 async def advance_structure_passage(route, snap, inv, bag, work, *, toward=None):
     strategy = route.strategy
     home = stand_cell(snap)
@@ -109,6 +251,9 @@ async def advance_structure_passage(route, snap, inv, bag, work, *, toward=None)
 
     heading = tuple(work.get("structure_heading", ()))
     if heading in CARDINAL:
+        detour = work.get("structure_detour")
+        if detour and home != tuple(detour["anchor"]):
+            return await advance_structure_detour(route, snap, inv, bag, work, heading, toward)
         directions = (heading,)
     elif toward is not None:
         directions = sorted(CARDINAL, key=lambda direction: math.dist((x + direction[0], y, z + direction[1]), toward))
@@ -120,9 +265,13 @@ async def advance_structure_passage(route, snap, inv, bag, work, *, toward=None)
             continue
         if action := await strategy.continue_mining_passage(
                 snap, inv, bag, step=MiningPassage(home, landing), supply_target=toward,
-                dig_summary="沿 Y=40 开挖通道寻找下界结构"):
+                dig_summary=STRUCTURE_DIG_SUMMARY):
             work["structure_heading"] = [dx, dz]
+            work.pop("structure_detour", None)
             return action
+    if heading in CARDINAL:
+        work.setdefault("structure_detour", {"anchor": list(home)})
+        return await advance_structure_detour(route, snap, inv, bag, work, heading, toward)
     strategy.blocked_reason = strategy.blocked_reason or "Y=40 的勘探方向暂无可安全施工的下一段"
     return None
 
@@ -154,6 +303,7 @@ async def search_structures(route, snap, inv, bag, done, scores, structures, wor
     if current != goal:
         work["structure_target"] = goal
         work.pop("structure_heading", None)
+        work.pop("structure_detour", None)
         route.strategy.mining_route = None
     hits = structures.get(goal, ())
     if goal == BASTION and hits:
@@ -165,7 +315,9 @@ async def search_structures(route, snap, inv, bag, done, scores, structures, wor
         if math.dist(snap.pos, hits[0][1]) <= 5:
             return route.choice("在堡垒遗迹中寻找宝箱", await route.scout(snap))
     if hits:
-        action = await approach_structure(route, snap, inv, bag, hits, enter=goal == FORTRESS)
+        action = None
+        if "structure_detour" not in work:
+            action = await approach_structure(route, snap, inv, bag, hits, enter=goal == FORTRESS)
         if action is None:
             action = await advance_structure_passage(route, snap, inv, bag, work, toward=hits[0][1])
         return route.choice(goal, action)

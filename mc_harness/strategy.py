@@ -163,6 +163,11 @@ LABELS = {"@log": "采木", "@planks": "采集木板", "@stone": "采石", "raw_
           "emerald": "采绿宝石", "gold_nugget": "采下界金矿", "quartz": "采下界石英", "ancient_debris": "采远古残骸"}
 
 
+def passage_tools_ready(bag, cuts):
+    return all(meets_pick_requirement(bag, MINE_ORES.get(name, ("", int(name in STAIR_ROCK)))[1])
+               for _, name in cuts)
+
+
 @dataclass(frozen=True)
 class MiningPassage:
     origin: tuple
@@ -3624,17 +3629,14 @@ class Strategy:
                     if (places and cuts and cuts[0][0] == places[0] and cuts[0][1] in PASSAGE_SHELL_OBSTRUCTIONS
                             and self.probe.deferred("dig", places[0])):
                         continue
-                if any((tier := MINE_ORES.get(name, (None, int(name in STAIR_ROCK)))[1])
-                       and tier not in can_cut for _, name in cuts):
+                if not passage_tools_ready(bag, cuts):
                     continue
                 required = state.materials + len(places)
                 if required > materials:
                     if shortage is None or required < shortage[0]:
                         shortage = required, min(targets, key=lambda ore: lower_bound(landing, ore)), step
                     continue
-                next_edits = {**edits, **dict.fromkeys(places, "cobblestone"), **dict.fromkeys(opened, "air")}
-                next_state = SearchState(landing, frozenset(next_edits.items()), state.opened | opened,
-                                         state.sections + 1, state.materials + len(places))
+                next_state = state.after_passage(landing, places, opened)
                 interaction = (step.liquid_source,) if step.liquid_source is not None else ()
                 yield Edge(next_state, "passage", cost + len(places) * PLACE_COST + len(cuts) * DIG_COST,
                            changes, interaction)

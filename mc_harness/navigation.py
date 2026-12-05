@@ -40,6 +40,11 @@ class SearchState:
     sections: int = 0
     materials: int = 0
 
+    def after_passage(self, landing, places, opened):
+        edits = {**dict(self.edits), **dict.fromkeys(places, "cobblestone"), **dict.fromkeys(opened, "air")}
+        return SearchState(landing, frozenset(edits.items()), self.opened | opened,
+                           self.sections + 1, self.materials + len(places))
+
 
 @dataclass(frozen=True)
 class Edge:
