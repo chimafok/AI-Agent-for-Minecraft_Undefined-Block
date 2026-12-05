@@ -157,7 +157,8 @@ class Combat:
         observed = hostile_entities(snap).keys()
         if (unsafe or snap.hostiles_at is None or snap.hostile_scan_radius < self.retreat_search_radius
                 or len(pursuit) != len(self.retreat_pursuers)
-                or any(margin >= 0 or (ident in observed and mob.get("name") in PURSUIT_TRACKING_RADIUS)
+                or any(ident in observed
+                       and (margin >= 0 or mob.get("name") in PURSUIT_TRACKING_RADIUS)
                        for margin, _, ident, mob in pursuit)
                 or (len(snap.hostiles) + len(snap.shulker_bullets) >= ENTITY_SCAN_LIMIT
                     and self.retreat_pursuers.keys() - observed)):

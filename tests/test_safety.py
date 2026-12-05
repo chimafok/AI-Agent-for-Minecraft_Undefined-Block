@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from mc_harness.__main__ import options
-from mc_harness.combat import ATTACK_WINDOW_MS, Combat, melee_spacing
+from mc_harness.combat import ATTACK_WINDOW_MS, ENTITY_SCAN_LIMIT, Combat, melee_spacing
 from mc_harness.execution import Executor, HeldMovement, evade_progress, sprint_progress
 from mc_harness.probe import MINING_THREAT_STEPS, ArrowThreat, Probe, ray_cells
 from mc_harness.runtime import Runtime
@@ -935,6 +935,31 @@ class CombatTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.combat.can_finish_retreat(clear, unsafe=False))
             self.assertIs(await self.combat.retreat_action(clear, {}, "附近有敌对生物"), escape)
             self.assertEqual(route.await_args.args[1], [((5, 64, 0), 98)])
+
+    def test_retreat_ends_when_a_nearby_pursuer_is_missing_from_two_complete_scans(self):
+        creeper = mob(8, 2, "creeper")
+        self.combat.start_retreat(self.combat.threats(self.publish(creeper)))
+        self.assertIn(creeper["id"], self.combat.retreat_pursuers)
+        radius = self.combat.retreat_search_radius
+
+        def scan(*mobs, scan_radius=radius):
+            self.now += 0.2
+            return replace(self.publish(*mobs), hostile_scan_radius=scan_radius)
+
+        first = scan()
+        self.assertFalse(self.combat.can_finish_retreat(first, unsafe=False))
+        self.assertFalse(self.combat.can_finish_retreat(first, unsafe=False))
+
+        self.assertFalse(self.combat.can_finish_retreat(scan(scan_radius=radius - 1), unsafe=False))
+        self.assertFalse(self.combat.can_finish_retreat(scan(), unsafe=False))
+
+        crowded = [mob(ident, 15, "spider") for ident in range(20, 20 + ENTITY_SCAN_LIMIT)]
+        self.assertFalse(self.combat.can_finish_retreat(scan(*crowded), unsafe=False))
+        self.assertFalse(self.combat.can_finish_retreat(scan(), unsafe=False))
+
+        self.assertFalse(self.combat.can_finish_retreat(scan(creeper), unsafe=False))
+        self.assertFalse(self.combat.can_finish_retreat(scan(), unsafe=False))
+        self.assertTrue(self.combat.can_finish_retreat(scan(), unsafe=False))
 
     def test_zombie_retreat_uses_pursuit_range_and_requires_wide_observation(self):
         initial = self.publish(mob(7, 2))
