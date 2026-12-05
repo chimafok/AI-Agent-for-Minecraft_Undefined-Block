@@ -15,6 +15,8 @@ MINERAL_TARGETS.update({
     "gold_nugget": ({"nether_gold_ore"}, 1),
     "quartz": ({"nether_quartz_ore"}, 1),
     "ancient_debris": ({"ancient_debris"}, 4),
+    "amethyst_shard": ({"amethyst_cluster"}, 3),
+    "obsidian": ({"obsidian"}, 4),
 })
 MINE_ORES = {block: (item, tier) for item, (blocks, tier) in MINERAL_TARGETS.items() for block in blocks}
 MINERAL_DROPS = set(MINERAL_TARGETS)
@@ -29,7 +31,7 @@ MINERAL_SEARCH_LEVEL.update({"diamond": -54, "redstone": -54})
 
 VEIN_FOLLOW_LIMIT = 32
 VEIN_ALWAYS = {"diamond"}
-VEIN_NEVER = {"raw_copper"}
+VEIN_NEVER = {"raw_copper", "redstone", "quartz", "obsidian"}
 
 
 def follows_vein(item, quantity):

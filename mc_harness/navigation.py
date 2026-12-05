@@ -4,9 +4,9 @@ import itertools
 import math
 from dataclasses import dataclass, replace
 
-from .probe import CARDINAL, PASSABLE, WATER, opening_cells, ray_cells, standing_support, wet_block
+from .probe import CARDINAL, PASSABLE, WATER, opening_cells, ray_cells, solid_wall, standing_support, walk_clearance, wet_block
 from .safety import unsafe_destination
-from .world import cell
+from .world import cell, position, status_cell
 
 HORIZONTAL_RANGE = 24
 VERTICAL_RANGE = 8
@@ -18,7 +18,9 @@ LEAF_COST = 2
 DIG_COST = 4
 PLACE_COST = 3
 SURFACE_RANGE = 48
+SURFACE_WIDE_DRIFT = 1.2
 SURFACE_SWIM_DRIFT = 0.8
+SURFACE_NARROW_DRIFT = 0.16
 
 
 @dataclass(frozen=True)
@@ -26,7 +28,8 @@ class SurfaceCrossing:
     source: tuple | None
     landing: tuple
     water_y: int
-    continuous_from: tuple | None = None
+    start: tuple
+    drift: float = SURFACE_SWIM_DRIFT
 
 
 @dataclass(frozen=True)
@@ -36,6 +39,11 @@ class SearchState:
     opened: frozenset = frozenset()
     sections: int = 0
     materials: int = 0
+
+    def after_passage(self, landing, places, opened):
+        edits = {**dict(self.edits), **dict.fromkeys(places, "cobblestone"), **dict.fromkeys(opened, "air")}
+        return SearchState(landing, frozenset(edits.items()), self.opened | opened,
+                           self.sections + 1, self.materials + len(places))
 
 
 @dataclass(frozen=True)
@@ -72,13 +80,11 @@ def protected_walk_cells(origin, landing):
 
 
 def return_cell_protected(strategy, point):
-    workbench = getattr(strategy, "workbench_trail", None)
     mine_exit = getattr(strategy, "mine_exit", None)
-    return ((workbench is not None and point in workbench.protected)
-            or (mine_exit is not None and point in mine_exit.protected))
+    return mine_exit is not None and point in mine_exit.protected
 
 
-def walk_prefix(origin, steps, limit, can_stop, *, allow_turns=False):
+def walk_prefix(origin, steps, limit, can_stop):
     """Choose consecutive checked waypoints up to the next change of terrain."""
     previous = origin
     direction = None
@@ -86,7 +92,7 @@ def walk_prefix(origin, steps, limit, can_stop, *, allow_turns=False):
         point = edge.state.point
         delta = tuple(b - a for a, b in zip(previous, point))
         if direction is not None and (edge.kind != "walk" or delta[1]
-                                      or (not allow_turns and delta != direction) or not can_stop(point)):
+                                      or delta != direction or not can_stop(point)):
             break
         yield point
         if edge.kind != "walk" or delta[1]:
@@ -111,13 +117,20 @@ def follows_walk(origin, waypoints, point, *, airborne):
     return False
 
 
-def follows_surface(start, end, point):
+def on_dry_shore(status, landing):
+    pos = position(status.get("pos"))
+    return (pos is not None and cell(pos)[::2] == landing[::2]
+            and (pos[1] >= landing[1] - 0.06 or status_cell(status, pos) == landing)
+            and status.get("on_ground") is True and not (status.get("in_water") or status.get("submerged")))
+
+
+def follows_surface(start, end, point, drift):
     dx, dz = end[0] - start[0], end[2] - start[2]
     distance = dx * dx + dz * dz
     progress = ((point[0] - start[0]) * dx + (point[2] - start[2]) * dz) / distance if distance else 0
     progress = min(1, max(0, progress))
     return math.hypot(point[0] - start[0] - progress * dx,
-                      point[2] - start[2] - progress * dz) <= SURFACE_SWIM_DRIFT
+                      point[2] - start[2] - progress * dz) <= drift
 
 
 class Terrain:
@@ -151,14 +164,70 @@ class Terrain:
 
     async def dry_step(self, origin, landing, edits=None):
         body = await self.step(origin, landing, edits or {})
-        return body is not None and all(map(dry_air, body))
+        return body is not None and all(map(walk_clearance, body))
+
+    async def tunnel_stand(self, stand, edits, *, full_walls=True):
+        x, y, z = stand
+        floor, feet, head, low_roof, high_roof = await self.read(
+            [(x, height, z) for height in range(y - 1, y + 4)], edits)
+
+        if (not standing_support(floor) or wet_block(floor) or not all(map(dry_air, (feet, head)))
+                or not (dry_wall(low_roof) or (dry_air(low_roof) and dry_wall(high_roof)))):
+            return False
+        sides = await self.read([(x + dx, y + dy, z + dz) for dx, dz in CARDINAL for dy in (0, 1)], edits)
+        wall = all if full_walls else any
+        return sum(wall(map(dry_wall, pair)) for pair in zip(sides[::2], sides[1::2])) >= 2
+
+    async def sheltered_work_stand(self, stand, edits):
+        if not await self.tunnel_stand(stand, edits, full_walls=False):
+            return False
+        x, y, z = stand
+        sides = [(x + dx, y, z + dz) for dx, dz in CARDINAL]
+        walls = await self.read([p for sx, sy, sz in sides for p in ((sx, sy, sz), (sx, sy + 1, sz))], edits)
+        for side, feet, head in zip(sides, walls[::2], walls[1::2]):
+            if dry_wall(feet) or dry_wall(head):
+                continue
+            if not (dry_air(feet) and dry_air(head)):
+                return False
+            if await self.tunnel_stand(side, edits):
+                continue
+            lower = side[0], y - 1, side[2]
+            if not (await self.dry_step(stand, lower, edits) and await self.tunnel_stand(lower, edits)):
+                return False
+        return True
+
+    async def lava_compartment(self, stand, source, edits):
+        return stand in await self.lava_compartment_stands(source, edits)
+
+    async def lava_compartment_stands(self, source, edits):
+        x, y, z = source
+        sides = tuple((x + dx, y + 1, z + dz) for dx, dz in CARDINAL)
+        roof, *walls = await self.read([(x, y + 2, z), *sides], edits)
+        if not dry_wall(roof):
+            return ()
+        exposed = tuple(point for point, block in zip(sides, walls) if not dry_wall(block))
+        if exposed:
+            below = await self.read([(px, py - 1, pz) for px, py, pz in exposed], edits)
+            # Open cells directly above adjoining lava are part of the same pool.
+            # The remaining dry opening must still lead back into the tunnel.
+            exposed = tuple(point for point, block in zip(exposed, below) if block.get("name") != "lava")
+        return sides if not exposed else exposed if len(exposed) == 1 else ()
+
+    async def surface_stand(self, stand):
+        x, y, z = stand
+        floor = await self.block((x, y - 1, z), {})
+        if not standing_support(floor) or wet_block(floor):
+            return False
+        return all(map(dry_air, await self.read((stand, (x, y + 1, z)), {})))
 
     async def surface_lane(self, start, end, water_y, *, drift=0):
         dx, dz = end[0] - start[0], end[2] - start[2]
         length = math.hypot(dx, dz)
         nx, nz = (-dz / length, dx / length) if length else (0, 0)
         columns = set()
-        offsets = (0, -0.31, 0.31, -0.31 - drift, 0.31 + drift) if drift else (0, -0.31, 0.31)
+        clearance = 0.31 + drift
+        strips = math.ceil(clearance / 0.5)
+        offsets = (step * clearance / strips for step in range(-strips, strips + 1))
         for offset in offsets:
             a = (start[0] + nx * offset, water_y, start[2] + nz * offset)
             b = (end[0] + nx * offset, water_y, end[2] + nz * offset)
@@ -191,8 +260,13 @@ def dry_air(block):
     return block.get("name") in PASSABLE and not wet_block(block)
 
 
+def dry_wall(block):
+    return solid_wall(block.get("name")) and not wet_block(block)
+
+
 async def find_walk_route(terrain, start, goals, destinations_for, *, radius=HORIZONTAL_RANGE,
-                          avoid=(), check=None, clear_leaves=None, partial=False, progress_avoid=(), uphill=False):
+                          avoid=(), check=None, clear_leaves=None, partial=False, progress_avoid=(), uphill=False,
+                          sheltered=False):
     """Find a route through checked ground to a stand accepted by the caller."""
     probe, snap = terrain.probe, terrain.snap
 
@@ -218,8 +292,10 @@ async def find_walk_route(terrain, start, goals, destinations_for, *, radius=HOR
             body = await terrain.step(origin, landing, edits)
             if body is None:
                 continue
+            if sheltered and not await terrain.sheltered_work_stand(landing, edits):
+                continue
             blockers = [(point, block) for point, block in zip(opening_cells(origin, landing), body)
-                        if not dry_air(block)]
+                        if not walk_clearance(block)]
             if blockers and (clear_leaves is None or any(
                     wet_block(block) or not (block.get("name") or "").endswith("_leaves") for _, block in blockers)):
                 continue

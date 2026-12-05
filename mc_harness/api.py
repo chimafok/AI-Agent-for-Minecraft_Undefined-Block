@@ -26,7 +26,7 @@ READS = {
 }
 ACTIONS = {
     "move_to", "dig", "place", "craft", "equip", "use_item", "interact",
-    "attack", "drop", "window/view", "window/act", "control", "look", "posture",
+    "attack", "shoot", "drop", "window/view", "window/act", "control", "look", "posture",
 }
 TERRAIN_READS = {"get_block", "find_blocks"}
 TERRAIN_CONNECTIONS = 12
@@ -34,9 +34,12 @@ TERRAIN_REQUESTS_PER_SECOND = 64
 
 
 def action_wait_seconds(name, args):
-    milliseconds = (args or {}).get("timeout") if name == "move_to" else None
+    fishing = name == "use_item" and (args or {}).get("item") == "fishing_rod"
+    uses_timeout = name == "move_to" or fishing
+    milliseconds = (args or {}).get("timeout") if uses_timeout else None
     if type(milliseconds) is int:
-        return max(20, min(milliseconds, 60_000) / 1000 + 2)
+        # A fishing request can still reel in and confirm its catch after its cast deadline.
+        return max(20, min(milliseconds, 60_000) / 1000 + (5 if fishing else 2))
     return 20
 
 

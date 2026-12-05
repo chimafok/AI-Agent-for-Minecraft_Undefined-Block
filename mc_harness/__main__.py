@@ -8,7 +8,8 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from .api import GameClient, GameError
-from .combat import MOB_DROPS
+from .achievement_rules import OVERWORLD_REQUIRED
+from .combat import MOB_TARGETS
 from .config import game_credentials, load_settings
 from .journal import Journal, LiveTestLog, lease, print_live_event
 from .lan import lan_bot_name, lan_bridge
@@ -32,6 +33,13 @@ def boundary(value):
     return dimension_name(dimension), Boundary(x, z, radius)
 
 
+def unavailable_achievement(value):
+    ident, _, reason = value.partition("=")
+    if ident not in OVERWORLD_REQUIRED or not reason.strip():
+        raise argparse.ArgumentTypeError("不可完成项目须为第 8 步成就 ID=已核实的场次限制")
+    return ident, reason.strip()
+
+
 def options(argv=None):
     parser = argparse.ArgumentParser(description="Minecraft 竞赛 Harness")
     parser.add_argument("--state-dir", type=Path, default=Path(".harness"), help="状态目录")
@@ -39,25 +47,28 @@ def options(argv=None):
     parser.add_argument("--env-file", type=Path, help="游戏启动时读取的 .env，可用 Windows DPAPI 格式")
     parser.add_argument("--lan-port", type=int, help="聊天栏显示的 Java 版局域网游戏端口")
     parser.add_argument("--lan-host", default="127.0.0.1", help="局域网游戏主机地址，默认是本机")
-    parser.add_argument("--mc-api-dir", type=Path, help="已安装依赖的 mc-agent-api 本地目录")
+    parser.add_argument("--mc-api-dir", type=Path, help="指定其他 mc-agent-api 安装目录，默认用项目的 .harness/mc-agent-api")
     parser.add_argument("--lan-auth", choices=["microsoft", "offline"], default="microsoft", help="Bot 的局域网认证方式")
     parser.add_argument("--lan-bot-name", help="局域网角色名。离线模式默认读取 MC_AGENT_USERNAME，未设置时用 HarnessBot")
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run", help="连接获授权的 Minecraft API")
     run.add_argument("--mode", choices=["rules", "hybrid"], default="rules", help="规划模式")
-    run.add_argument("--duration", type=int, help="场次时长，单位为秒。默认 8 小时，空背包验收默认 20 分钟")
+    run.add_argument("--duration", type=int,
+                     help="场次时长，单位为秒。默认 8 小时，空背包验收默认 20 分钟，练习用 0 取消时限")
     run.add_argument("--start-at", help="裁判公布的起点，ISO 8601 格式，包含时区")
     run.add_argument("--boundary", action="append", type=boundary, default=[], help="维度,中心X,中心Z,半径")
     run.add_argument("--conditional", action="append", default=[], help="本场适用的条件计分进度 ID")
+    run.add_argument("--unavailable-achievement", action="append", type=unavailable_achievement, default=[],
+                     help="记录已核实的第 8 步成就限制，格式为成就 ID=原因")
     run.add_argument("--practice", action="store_true", help="在获授权的私人测试世界练习")
     goals = run.add_mutually_exclusive_group()
     goals.add_argument("--goal-item", help="按背包实物确认的调试目标")
     goals.add_argument("--goal-advancement", choices=ROUTES, help="已实现路线的调试进度")
-    goals.add_argument("--goal-mob", choices=MOB_DROPS, help="接战并核对一只指定种类的怪物")
+    goals.add_argument("--goal-mob", choices=MOB_TARGETS, help="接战并核对一只指定种类的怪物")
     goals.add_argument("--from-empty", action="store_true", help="从空背包自主开采第一块粗铁并记录测试日志")
     sub.add_parser("demo", help="在离线模拟世界完成铁镐")
     mining = sub.add_parser("mine-iron", help="兼容旧脚本的空背包挖铁入口")
-    mining.add_argument("--duration", type=int, default=1200, help="测试时限，单位为秒")
+    mining.add_argument("--duration", type=int, default=1200, help="测试时限，单位为秒，0 为不限时")
     mining.add_argument("--mode", choices=["rules", "hybrid"], default="hybrid", help="规划模式，默认启用模型")
     mining.set_defaults(from_empty=True, practice=True, goal_item="raw_iron", goal_advancement=None, goal_mob=None,
                         start_at=None, boundary=(), conditional=())
@@ -125,9 +136,11 @@ async def run_live(args, journal):
     lan = args.lan_port is not None
     practice = args.practice or lan
     hybrid = args.mode == "hybrid" and goal_mob is None
+    if args.duration < 0:
+        raise ValueError("场次时长不能小于零")
+    if args.duration == 0 and not practice:
+        raise ValueError("仅练习模式支持用 --duration 0 取消时限")
     settings = load_settings(args.env_file, hybrid=hybrid, lan=lan)
-    if args.duration <= 0:
-        raise ValueError("场次时长须大于零")
     bounds = dict(args.boundary)
     if not practice and "overworld" not in bounds:
         raise ValueError("计分模式需要已公布的主世界边界，私人练习可用 --practice")
@@ -138,13 +151,7 @@ async def run_live(args, journal):
         raise ValueError("计分模式须提供 --start-at 裁判时间")
     if any(name not in SCORE_TABLE or not SCORE_TABLE[name]["条件"] for name in args.conditional):
         raise ValueError("条件进度须来自草案 v2 的条件计分表")
-    advisor = None
-    if hybrid:
-        token = settings["LLM_API_KEY"]
-        if not token:
-            raise ValueError("混合模式需要 LLM_API_KEY")
-        advisor = Advisor(settings["LLM_BASE_URL"] or "https://api.nju-aia.com/v1",
-                          token, settings["LLM_MODEL"] or "qwen3.6-35b-a3b", journal)
+    advisor = Advisor.from_settings(settings, journal) if hybrid else None
     try:
         if lan:
             target = f"lan://{args.lan_host}:{args.lan_port}"
@@ -159,18 +166,27 @@ async def run_live(args, journal):
         }
         if goal_mob:
             profile["击杀目标"] = goal_mob
+        unavailable = dict(getattr(args, "unavailable_achievement", ()))
+        if unavailable:
+            profile["不可完成成就"] = unavailable
         if lan:
             profile["认证"] = args.lan_auth
         if from_empty:
             profile["空背包挖铁"] = True
         start, finish = await journal.open_run(start, args.duration, profile)
-        async with game_connection(args, settings) as api:
-            result = await Runtime(api, Observer(api), Probe(api, bounds, cube_batch=4), journal, advisor=advisor,
-                                   goal=args.goal_item, advancement=args.goal_advancement, goal_mob=goal_mob,
-                                   conditional=args.conditional, from_empty=from_empty,
-                                   logger=None if journal.live_log is not None else print).run(start, finish)
-            print(f"{result}（场次 {journal.run_id}）" if journal.live_log is not None else result)
-            return result
+        while True:
+            async with game_connection(args, settings) as api:
+                runtime = Runtime(api, Observer(api), Probe(api, bounds, cube_batch=4), journal, advisor=advisor,
+                                  goal=args.goal_item, advancement=args.goal_advancement, goal_mob=goal_mob,
+                                  conditional=args.conditional, from_empty=from_empty,
+                                  unavailable_achievements=unavailable,
+                                  competition_route=not (args.goal_item or args.goal_advancement or goal_mob),
+                                  logger=None if journal.live_log is not None else print)
+                result = await runtime.run(start, finish)
+            if not runtime.reconnect_requested or time.time() >= finish:
+                print(f"{result}（场次 {journal.run_id}）" if journal.live_log is not None else result)
+                return result
+            await journal.event("自动重进", 原因=result)
     finally:
         if advisor:
             await advisor.close()

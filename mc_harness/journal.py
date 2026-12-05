@@ -9,7 +9,10 @@ from pathlib import Path
 
 from .console import print_live_event
 from .mine_exit import MINE_FLOOR_REPLACEMENT
-from .world import cell
+from .world import recorded_stand
+
+
+VEIN_ABANDONED = "矿脉放弃"
 
 
 def encode(value):
@@ -98,14 +101,48 @@ class Journal:
         await self._run(work)
 
     async def open_run(self, start, duration, profile):
+        finish = float("inf") if duration == 0 else start + duration
+
         def work(db):
             data = encode(profile)
             db.execute("INSERT OR IGNORE INTO runs VALUES (?,?,?,?)",
-                       (self.run_id, start, start + duration, data))
+                       (self.run_id, start, finish, data))
             row = db.execute("SELECT * FROM runs WHERE name=?", (self.run_id,)).fetchone()
             if row["profile"] != data:
                 raise ValueError("场次设置与检查点不一致，请使用原设置或新场次编号")
+            if duration == 0:
+                db.execute("UPDATE runs SET finish=? WHERE name=? AND finish<>?", (finish, self.run_id, finish))
+                return row["start"], finish
             return row["start"], row["finish"]
+        return await self._run(work)
+
+    async def run_configuration(self):
+        def work(db):
+            row = db.execute(
+                "SELECT start,finish,profile FROM runs WHERE name=?", (self.run_id,)).fetchone()
+            if row is None:
+                return None
+            activity = db.execute("""
+                SELECT MAX(at) FROM (
+                    SELECT MAX(at) AS at FROM events WHERE run=?
+                    UNION ALL SELECT MAX(at) FROM actions WHERE run=?
+                )
+            """, (self.run_id, self.run_id)).fetchone()[0]
+            return row["start"], row["finish"], json.loads(row["profile"]), activity or row["start"]
+        return await self._run(work)
+
+    async def empty_start_verified(self):
+        return await self._run(lambda db: db.execute(
+            "SELECT 1 FROM events WHERE run=? AND kind='空背包开局' LIMIT 1", (self.run_id,),
+        ).fetchone() is not None)
+
+    async def achievement_checkpoint(self):
+        def work(db):
+            row = db.execute(
+                "SELECT data FROM events WHERE run=? AND kind=? ORDER BY id DESC LIMIT 1",
+                (self.run_id, "成就路线检查点"),
+            ).fetchone()
+            return json.loads(row["data"])["state"] if row else None
         return await self._run(work)
 
     async def event(self, kind, **data):
@@ -135,6 +172,14 @@ class Journal:
             rows = db.execute("SELECT id,action FROM actions WHERE run=? AND result IS NULL ORDER BY id",
                               (self.run_id,))
             return [(row["id"], json.loads(row["action"])) for row in rows]
+        return await self._run(work)
+
+    async def latest_mining_supply(self):
+        def work(db):
+            row = db.execute("SELECT action FROM actions WHERE run=? ORDER BY id DESC LIMIT 1",
+                             (self.run_id,)).fetchone()
+            entry = json.loads(row["action"]) if row else {}
+            return entry if entry.get("mining_supply") else None
         return await self._run(work)
 
     async def confirmed_station_actions(self, names):
@@ -174,19 +219,30 @@ class Journal:
             return [json.loads(row["action"]) for row in rows][::-1]
         return await self._run(work)
 
-    async def workbench_trail_records(self):
+    async def abandon_vein(self, scope, item, points, pending):
+        data = {
+            "world": scope[1:], "item": item, "points": sorted(points),
+            "state": {"item": None, "points": [], "pending": {name: sorted(cells) for name, cells in pending.items()}},
+        }
+        await self._run(lambda db: db.execute("""
+            INSERT INTO events(run,at,kind,data)
+            VALUES (?, ?, ?, json_set(?, '$.after_action',
+                (SELECT COALESCE(MAX(id), 0) FROM actions WHERE run=?)))
+            """, (self.run_id, time.time(), VEIN_ABANDONED, encode(data), self.run_id)))
+        self.trace(VEIN_ABANDONED, 矿物=item, 点位数=len(points))
+
+    async def abandoned_veins(self, scope):
         def work(db):
             rows = db.execute("""
-                SELECT action, json_extract(result, '$.workbench_trail') AS trail
-                FROM actions WHERE run=? AND json_type(result, '$.workbench_trail')='object' ORDER BY id
-            """, (self.run_id,))
-            return [(json.loads(row["action"])["before"], json.loads(row["trail"])) for row in rows]
+                SELECT data FROM events WHERE run=? AND kind=? AND json_extract(data, '$.world')=? ORDER BY id
+                """, (self.run_id, VEIN_ABANDONED, encode(scope[1:])))
+            return [json.loads(row["data"]) for row in rows]
         return await self._run(work)
 
     async def confirmed_mining_actions(self, legacy_passage_summary):
         def work(db):
             rows = db.execute("""
-                SELECT action,result FROM actions WHERE run=? AND json_extract(result, '$.状态')='已确认'
+                SELECT id,action,result FROM actions WHERE run=? AND json_extract(result, '$.状态')='已确认'
                 AND (
                     json_extract(action, '$.action.purpose')='passage_entry'
                     OR (json_extract(action, '$.action.name')='move_to'
@@ -194,7 +250,8 @@ class Journal:
                         AND json_extract(action, '$.action.summary')=?)
                     OR json_extract(action, '$.action.name')='dig'
                     OR (json_extract(action, '$.action.name')='place'
-                        AND json_extract(action, '$.action.purpose')=?)
+                        AND (json_extract(action, '$.action.purpose')=?
+                            OR json_extract(action, '$.action.verify') IN ('mining_passage', 'mining_seal')))
                     OR (json_extract(action, '$.action.name') IN ('move_to', 'control')
                         AND json_extract(action, '$.action.verify')='move')
                     OR (json_extract(action, '$.action.name')='move_to'
@@ -206,6 +263,7 @@ class Journal:
             for row in rows:
                 entry = json.loads(row["action"])
                 outcome = json.loads(row["result"])
+                entry["id"] = row["id"]
                 if vein := outcome.get("矿脉"):
                     entry["vein"] = vein
                 if outcome.get("mine_walk"):
@@ -275,9 +333,9 @@ class Journal:
                 actions[name] += 1
                 if name == "move_to":
                     travel += json.loads(row["result"]).get("耗时") or 0
-                    origin = entry.get("before", {}).get("pos")
+                    origin = recorded_stand(entry.get("before", {}))
                     if origin and action.get("evidence"):
-                        key = tuple(sorted((cell(origin), tuple(action["evidence"]))))
+                        key = tuple(sorted((origin, tuple(action["evidence"]))))
                         visits[key] += 1
             navigation = {"到站次数": actions["move_to"], "移动耗时秒": round(travel, 2),
                           "挖掘次数": actions["dig"], "放置次数": actions["place"],

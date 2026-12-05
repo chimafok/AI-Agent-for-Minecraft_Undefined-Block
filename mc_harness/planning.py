@@ -8,7 +8,7 @@ from .safety import danger
 from .strategy import (
     FUELS, LABELS, RECIPES, ROUTES, SMELTS, WORKSTATIONS, Candidate, action_key, has_shield,
 )
-from .world import cell
+from .world import stand_cell
 
 
 CLOSING_SECONDS = 300
@@ -38,7 +38,7 @@ class LoopStep:
 
 
 def task_state(snap, bag):
-    return cell(snap.pos), tuple(sorted(bag.items()))
+    return stand_cell(snap), tuple(sorted(bag.items()))
 
 
 class HybridPlanner:
@@ -247,7 +247,7 @@ class HybridPlanner:
                 point = await self.strategy.probe.explore(snap, avoid=visited)
                 if point is None:
                     break
-                exit_route = await self.strategy.explore_action(snap, point, avoid=visited)
+                exit_route = await self.strategy.explore_action(snap, point, avoid=visited, dry_only=True)
                 visited.add(point)
                 if exit_route:
                     visited.update(map(tuple, exit_route.route["waypoints"]))

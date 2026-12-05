@@ -98,30 +98,49 @@ class NavigationTests(unittest.IsolatedAsyncioTestCase):
 
         api = SimpleNamespace(session=1, observe=observe)
         observer = Observer(api)
-        observer.publish({"dimension": "overworld", "pos": stand_position(start), "on_ground": True})
+        observer.publish({"dimension": "overworld", "pos": stand_position(start), "on_ground": True,
+                          "move_to_require_full_path": True, "move_to_path_corridor": True})
         snap = observer.latest
         probe = Probe(api)
         probe.enter(snap)
         strategy = Strategy(api, probe)
         strategy.enter(snap)
         action = await strategy.approach_over_water(snap, goal)
-        self.assertEqual((action.verify, action.evidence, action.args["jump"]), ("surface_move", goal, True))
+        self.assertEqual((action.name, action.verify, action.evidence), ("move_to", "surface_move", goal))
+        self.assertEqual(action.args["range"], 0)
+        self.assertIs(action.args["allow_partial"], False)
+        self.assertIs(action.args["require_full_path"], True)
+        self.assertEqual(action.args["path_corridor"]["min_y"], 62)
+        self.assertGreater(action.args["path_corridor"]["width"], 1)
         executor = Executor(api, observer, probe, SimpleNamespace(event=AsyncMock()), strategy)
         self.assertTrue(await executor.precheck(action, snap))
+        observer.publish({**snap.status, "move_to_require_full_path": False})
+        self.assertFalse(await executor.precheck(action, observer.latest))
 
-        strategy.continuous_approach = True
-        await strategy.approach_over_water(snap, goal)
-        observer.publish({"dimension": "overworld", "pos": (1.2, 62.6, 0.5), "in_water": True})
+        observer.publish({**snap.status, "pos": (1.2, 62.6, 0.5), "in_water": True, "on_ground": False})
         swimming = observer.latest
         crossing = await strategy.continue_surface_crossing(swimming)
-        self.assertEqual((crossing.name, crossing.verify, crossing.evidence), ("control", "surface_hold", goal))
-        self.assertFalse(crossing.args["wait"])
-        self.assertGreater(crossing.args["ms"], 900)
+        self.assertEqual((crossing.name, crossing.verify, crossing.evidence), ("move_to", "surface_move", goal))
         self.assertTrue(await executor.precheck(crossing, swimming))
-        probe.defer("surface_hold", goal)
-        fallback = await strategy.continue_surface_crossing(swimming)
-        self.assertEqual((fallback.name, fallback.verify, fallback.evidence), ("control", "surface_move", goal))
+        self.assertFalse(executor.left_planned_movement(crossing, swimming))
+        self.assertTrue(executor.left_planned_movement(
+            replace(crossing, verify="move", route={"kind": "pathfinder"}), swimming))
+        observer.publish({**swimming.status, "pos": (1.2, 62.6, 2.0)})
+        self.assertTrue(executor.left_planned_movement(crossing, observer.latest))
+        self.assertFalse(await executor.precheck(crossing, observer.latest))
 
+        before = {"pos": snap.pos, "server": snap.scope[1], "dimension": snap.scope[2], "death": snap.scope[3]}
+        observer.status_after = AsyncMock(return_value=swimming.status)
+        self.assertFalse(await executor.verify(crossing, before, {}, swimming))
+        observer.status_after.return_value = {"pos": stand_position(goal), "on_ground": False}
+        self.assertFalse(await executor.verify(crossing, before, {}, swimming))
+        observer.status_after.return_value = {"pos": stand_position(goal), "on_ground": True}
+        self.assertTrue(await executor.verify(crossing, before, {}, swimming))
+
+        blocks[2, 62, 1] = {"name": "water", "properties": {"level": 2}}
+        terrain = Terrain(probe, snap, renewed=True)
+        self.assertIsNone(await terrain.surface_lane(snap.pos, stand_position(goal), 62, drift=1.2))
+        blocks[2, 62, 1] = "water"
         for obstacle in ({"name": "water", "properties": {"level": 2}}, {"name": "bubble_column"}, {"name": "lava"}):
             blocks[2, 62, 0] = obstacle
             terrain = Terrain(probe, snap, renewed=True)
@@ -135,17 +154,19 @@ class NavigationTests(unittest.IsolatedAsyncioTestCase):
 
         blocks.pop((2, 63, 0))
         probe.invalidate()
-        near_shore = {"dimension": "overworld", "pos": (4.6, 62.7, 0.5), "in_water": True, "submerged": False}
+        near_shore = {**swimming.status, "pos": (4.6, 62.7, 0.5), "submerged": False}
         observer.publish({**near_shore, "oxygen": 12})
         climb = await strategy.continue_surface_crossing(observer.latest)
-        self.assertEqual((climb.verify, climb.evidence, climb.args["forward"]), ("surface_move", goal, True))
+        self.assertEqual((climb.name, climb.verify), ("control", "surface_air"))
         self.assertTrue(await executor.precheck(climb, observer.latest))
 
         observer.publish({**near_shore, "oxygen": 7})
         snap = observer.latest
         self.assertEqual(danger(snap, probe), "缺氧")
         climb = await strategy.recover(snap, {}, "缺氧")
-        self.assertEqual((climb.verify, climb.evidence, climb.emergency), ("surface_move", goal, True))
+        self.assertEqual((climb.name, climb.verify, climb.evidence, climb.emergency),
+                         ("move_to", "surface_move", goal, True))
+        self.assertEqual(climb.args["timeout"], 1200)
         self.assertTrue(await executor.precheck(climb, snap))
 
         strategy.surface_crossing = None
@@ -153,7 +174,132 @@ class NavigationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((air.verify, air.emergency), ("surface_air", True))
         self.assertTrue(await executor.precheck(air, snap))
 
-    async def test_surface_crossing_keeps_steering_until_the_bot_is_grounded(self):
+        executor.journal.finish_action = AsyncMock()
+        await executor.finish(1, crossing, "未完成", reason="path_not_found")
+        self.assertGreater(probe.defer_remaining("surface_move", goal), 25)
+        self.assertFalse(probe.deferred("move_to", goal))
+        self.assertFalse(probe.deferred("surface_move", start))
+
+    async def test_ordinary_move_to_can_swim_and_still_requires_a_dry_arrival(self):
+        start, bank = (0, 63, 0), (5, 63, 0)
+
+        async def observe(name, args):
+            x, y, _ = args["pos"]
+            return {"name": ("water" if 1 <= x <= 4 else "sand") if y == 62 else "air"}
+
+        api = SimpleNamespace(session=1, observe=observe)
+        observer = Observer(api)
+        observer.publish({"dimension": "overworld", "pos": stand_position(start), "on_ground": True,
+                          "move_to_require_full_path": True, "move_to_path_corridor": True, "move_to_allow_water": True})
+        snap = observer.latest
+        probe = Probe(api)
+        probe.enter(snap)
+        strategy = Strategy(api, probe)
+        strategy.enter(snap)
+        dry_only = await strategy.resource_route(snap, None, (bank,), "靠近站位", dry_only=True)
+        self.assertNotIn("allow_water", dry_only.args)
+        self.assertIsNone(strategy.surface_crossing)
+        crossing = await strategy.resource_route(snap, None, (bank,), "靠近站位")
+        self.assertEqual((crossing.name, crossing.verify, crossing.evidence), ("move_to", "move", bank))
+        self.assertTrue(crossing.args["allow_water"])
+        self.assertTrue(crossing.args["require_full_path"])
+        self.assertNotIn("path_corridor", crossing.args)
+        self.assertTrue((await strategy.explore_action(snap, bank)).args["allow_water"])
+        self.assertIsNone(strategy.surface_crossing)
+
+        executor = Executor(api, observer, probe, SimpleNamespace(event=AsyncMock()), strategy)
+        self.assertTrue(await executor.precheck(crossing, snap))
+        observer.publish({**snap.status, "pos": (1.5, 62.4, .5), "in_water": True, "submerged": True,
+                          "on_ground": False, "oxygen": 18})
+        swimming = observer.latest
+        self.assertFalse(executor.left_planned_movement(crossing, swimming))
+        self.assertTrue(executor.left_planned_movement(dry_only, swimming))
+        self.assertFalse(executor.threatened(crossing, swimming, observer.danger, in_flight=True))
+        observer.publish({**swimming.status, "oxygen": 12})
+        self.assertTrue(executor.threatened(crossing, observer.latest, observer.danger, in_flight=True))
+
+        before = {"pos": snap.pos, "server": snap.scope[1], "dimension": snap.scope[2], "death": snap.scope[3]}
+        observer.status_after = AsyncMock(return_value={**swimming.status, "pos": stand_position(bank)})
+        self.assertFalse(await executor.verify(crossing, before, {}, snap))
+        observer.status_after.return_value = {**snap.status, "pos": stand_position(bank)}
+        self.assertTrue(await executor.verify(crossing, before, {}, snap))
+
+    async def test_unplanned_water_reaches_a_checked_shore_before_resuming_the_task(self):
+        shore = (0, 63, 0)
+        water = {"name": "water", "properties": {"level": 0}}
+
+        async def observe(name, args):
+            if name != "get_block":
+                return {}
+            x, y, _ = args["pos"]
+            return water if y == 62 and x > 0 else {"name": "sand" if y == 62 else "air"}
+
+        api = SimpleNamespace(session=1, observe=observe)
+        observer = Observer(api)
+        dry = {"dimension": "overworld", "pos": stand_position(shore), "on_ground": True,
+               "move_to_require_full_path": True, "move_to_path_corridor": True}
+        observer.publish(dry)
+        probe = Probe(api)
+        probe.enter(observer.latest)
+        probe.remember_stand(observer.latest)
+        strategy = Strategy(api, probe, continuous_approach=True)
+        route = SimpleNamespace(candidates=AsyncMock(return_value=[]))
+
+        observer.publish({**dry, "pos": (2.5, 62.6, 0.5), "on_ground": False, "in_water": True})
+        swimming = observer.latest
+        [candidate] = await strategy.candidates(swimming, {}, set(), {}, achievement_route=route)
+        self.assertEqual((candidate.action.name, candidate.action.verify, candidate.action.evidence),
+                         ("move_to", "surface_move", shore))
+        self.assertTrue(await Executor(api, observer, probe, None, strategy).precheck(candidate.action, swimming))
+        route.candidates.assert_not_awaited()
+
+        observer.publish(dry)
+        await strategy.candidates(observer.latest, {}, set(), {}, achievement_route=route)
+        self.assertIsNone(strategy.surface_crossing)
+        route.candidates.assert_awaited_once()
+
+    async def test_deep_water_surfaces_even_when_the_oxygen_reading_is_unavailable(self):
+        observer = Observer(SimpleNamespace(session=1))
+        observer.publish({"dimension": "overworld", "pos": (-107.7, 59, -33.8),
+                          "in_water": True, "submerged": True, "oxygen": None})
+        snap = observer.latest
+        probe = Probe(observer.api)
+        probe.enter(snap)
+        strategy = Strategy(observer.api, probe)
+        strategy.find_nearby_shore = AsyncMock()
+        self.assertEqual(danger(snap, probe), "水下换气")
+        [candidate] = await strategy.candidates(snap, {}, set(), {})
+        self.assertEqual((candidate.action.name, candidate.action.verify), ("control", "surface_air"))
+        strategy.find_nearby_shore.assert_not_awaited()
+
+        executor = Executor(observer.api, observer, probe, None, strategy)
+        before = {"pos": snap.pos, "server": snap.scope[1], "dimension": snap.scope[2], "death": snap.scope[3],
+                  "submerged": True, "oxygen": None}
+        observer.status_after = AsyncMock(return_value=snap.status)
+        self.assertFalse(await executor.verify(candidate.action, before, {}, snap))
+        observer.status_after.return_value = {**snap.status, "pos": (-107.7, 60.5, -33.8)}
+        self.assertTrue(await executor.verify(candidate.action, before, {}, snap))
+
+    async def test_unplanned_water_waits_when_there_is_no_checked_shore(self):
+        async def observe(name, args):
+            return {"name": "water" if args["pos"][1] == 62 else "air"}
+
+        api = SimpleNamespace(session=1, observe=observe)
+        observer = Observer(api)
+        observer.publish({"dimension": "overworld", "pos": (0.5, 62.6, 0.5), "in_water": True,
+                          "move_to_require_full_path": True, "move_to_path_corridor": True})
+        probe = Probe(api)
+        probe.enter(observer.latest)
+        strategy = Strategy(api, probe)
+        route = SimpleNamespace(candidates=AsyncMock(return_value=[]))
+
+        options = await strategy.candidates(observer.latest, {}, set(), {}, achievement_route=route)
+        self.assertEqual(options, [])
+        self.assertIsNone(strategy.surface_crossing)
+        self.assertEqual(strategy.blocked_reason, "在水中，等待确认可上岸的路线")
+        route.candidates.assert_not_awaited()
+
+    async def test_surface_crossing_waits_until_the_bot_is_grounded(self):
         goal = (5, 63, 0)
 
         async def observe(name, args):
@@ -170,17 +316,17 @@ class NavigationTests(unittest.IsolatedAsyncioTestCase):
         probe.enter(snap)
         strategy = Strategy(api, probe, continuous_approach=True)
         strategy.enter(snap)
-        strategy.surface_crossing = SurfaceCrossing(None, goal, 62, None)
+        strategy.surface_crossing = SurfaceCrossing(None, goal, 62, (2.5, 62.6, 0.5))
 
         action = await strategy.continue_surface_crossing(snap)
 
         self.assertIsNone(action)
         self.assertIsNotNone(strategy.surface_crossing)
-        self.assertLessEqual(probe.defer_remaining("control", goal), 1)
+        self.assertLessEqual(probe.defer_remaining("surface_move", goal), 1)
         self.assertIsNone(await strategy.continue_surface_crossing(snap))
         self.assertIsNotNone(strategy.surface_crossing)
 
-    async def test_unready_landing_retries_without_a_long_control_cooldown(self):
+    async def test_airborne_shore_does_not_start_another_move(self):
         goal = (5, 63, 0)
 
         async def observe(name, args):
@@ -196,11 +342,11 @@ class NavigationTests(unittest.IsolatedAsyncioTestCase):
         probe.enter(snap)
         strategy = Strategy(api, probe, continuous_approach=True)
         strategy.enter(snap)
-        strategy.surface_crossing = SurfaceCrossing(None, goal, 62, None)
+        strategy.surface_crossing = SurfaceCrossing(None, goal, 62, (2.5, 62.6, 0.5))
         strategy.surface_precheck = AsyncMock(return_value=False)
 
         self.assertIsNone(await strategy.continue_surface_crossing(snap))
-        self.assertLessEqual(probe.defer_remaining("control", goal), 1)
+        strategy.surface_precheck.assert_not_awaited()
         self.assertIsNotNone(strategy.surface_crossing)
 
     def terrain_fixture(self, stands):
@@ -217,6 +363,53 @@ class NavigationTests(unittest.IsolatedAsyncioTestCase):
         probe.enter(observer.latest)
         return observer, probe, Strategy(api, probe, continuous_approach=True)
 
+    async def test_partial_walk_can_stop_on_a_reviewed_turn_before_a_new_stand(self):
+        home, turn, corner, fresh = (0, 64, 0), (1, 64, 0), (1, 64, 1), (2, 64, 1)
+        goal = (84, 64, 1)
+        observer, probe, strategy = self.terrain_fixture((home, turn, corner, fresh))
+        probe.walked.extend((turn, home))
+
+        action = await strategy.resource_route(observer.latest, goal, (goal,), "走近远处目标",
+                                               walk_span=7, partial=True)
+        self.assertEqual((action.evidence, action.route["goal"], action.route["complete"]), (turn, fresh, False))
+
+    async def test_surface_routes_delegate_to_move_to_and_can_retry_in_checked_segments(self):
+        home, turn, corner, stand = (0, 64, 0), (1, 64, 0), (1, 64, 1), (2, 64, 1)
+        target = (3, 64, 1)
+        observer, probe, strategy = self.terrain_fixture((home, turn, corner, stand))
+        observer.publish({**observer.latest.status, "move_to_require_full_path": True})
+        snap = observer.latest
+        check = AsyncMock(return_value=True)
+        entrance = (0, 64, -1)
+        strategy.mine_exit.entrance = entrance
+        strategy.mine_exit.record(move(home, "走过地表站位"), entrance)
+        self.assertIn(home, strategy.mine_exit.links)
+        self.assertNotIn(home, strategy.mine_exit.mine_stands)
+
+        direct = await strategy.resource_route(snap, target, (stand,), "靠近已确认的工作站位", check=check)
+        self.assertEqual((direct.name, direct.evidence, direct.route["kind"]), ("move_to", stand, "pathfinder"))
+        self.assertEqual(direct.destination, target)
+        self.assertTrue(direct.args["require_full_path"])
+        self.assertEqual(direct.route["waypoints"], [])
+        self.assertEqual(check.await_args.args[0].point, stand)
+        strategy.mine_exit.mine_stands.add(home)
+        in_mine = await strategy.resource_route(snap, target, (stand,), "靠近已确认的工作站位", check=check)
+        self.assertEqual(in_mine.route["kind"], "walk")
+        strategy.mine_exit.mine_stands.remove(home)
+        probe.defer("pathfinder_goal", target[::2])
+
+        action = await strategy.resource_route(snap, target, (stand,), "靠近已确认的工作站位", check=check)
+        self.assertEqual((action.evidence, action.route["goal"], action.route["kind"]), (turn, stand, "walk"))
+
+    async def test_surface_exploration_uses_move_to_for_an_observed_destination(self):
+        home, waypoint, stand = (0, 64, 0), (1, 64, 0), (2, 64, 0)
+        observer, _, strategy = self.terrain_fixture((home, waypoint, stand))
+        observer.publish({**observer.latest.status, "move_to_require_full_path": True})
+
+        action = await strategy.explore_action(observer.latest, stand)
+        self.assertEqual((action.name, action.evidence, action.route["kind"]), ("move_to", stand, "pathfinder"))
+        self.assertTrue(action.args["require_full_path"])
+
     async def test_continuous_walk_uses_the_planned_turn_before_the_dead_end(self):
         home, turn, target = (0, 64, 0), (1, 64, 0), (6, 64, 0)
         spur = ((2, 64, 0), (3, 64, 0))
@@ -231,16 +424,19 @@ class NavigationTests(unittest.IsolatedAsyncioTestCase):
         next_action = await strategy.move_toward(observer.latest, target, "走近资源")
         self.assertEqual(next_action.route["waypoints"], list(corridor[:2]))
 
-    async def test_wood_walk_combines_a_verified_turn_in_one_action(self):
+    async def test_wood_walk_stops_at_each_verified_turn(self):
         home = (0, 64, 0)
         steps = ((1, 64, 0), (1, 64, 1), (2, 64, 1))
         observer, probe, strategy = self.terrain_fixture((home, *steps))
         snap = observer.latest
         action = await strategy.resource_route(snap, steps[-1], (steps[-1],), "走近原木",
                                                wood=True, walk_span=6)
-        self.assertEqual((action.name, action.evidence, action.route["waypoints"]), ("move_to", steps[-1], list(steps)))
-        self.assertEqual(action.route["kind"], "pathfinder")
-        self.assertTrue(await Executor(strategy.api, observer, probe, None, strategy).precheck(action, snap))
+        self.assertEqual((action.name, action.evidence, action.route["waypoints"]), ("move_to", steps[0], [steps[0]]))
+        self.assertEqual(action.route["kind"], "walk")
+        executor = Executor(strategy.api, observer, probe, None, strategy)
+        self.assertTrue(await executor.precheck(action, snap))
+        observer.publish({**snap.status, "pos": stand_position(steps[1])})
+        self.assertTrue(executor.left_planned_movement(action, observer.latest))
 
     async def test_work_block_walk_stops_at_the_turn_and_rejects_an_off_route_sample(self):
         home, turn, target = (0, 64, 0), (0, 64, 1), (5, 64, 0)

@@ -11,6 +11,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 
+LOCAL_API_DIR = Path(__file__).resolve().parents[1] / ".harness" / "mc-agent-api"
+
+
 def bridge_config(api_dir, host, port, http_port, auth, username, password, profiles_dir):
     provider = {"type": "offline", "password": password, "allowedUsernames": [username]}
     if auth == "microsoft":
@@ -60,12 +63,10 @@ async def lan_bridge(args, username):
     node = shutil.which("node")
     if not node:
         raise ValueError("局域网模式需要 Node.js 20 或更新版本")
-    if args.mc_api_dir is None:
-        raise ValueError("局域网模式需要通过 --mc-api-dir 指定 mc-agent-api 目录")
-    api_dir = args.mc_api_dir.resolve()
+    api_dir = (args.mc_api_dir or LOCAL_API_DIR).resolve()
     entry = api_dir / "src" / "index.js"
     if not entry.is_file() or not (api_dir / "node_modules" / "mineflayer" / "package.json").is_file():
-        raise ValueError("未找到 mc-agent-api 入口或依赖，请检查目录并安装依赖")
+        raise ValueError(f"未找到 mc-agent-api 入口或依赖（{api_dir}），请安装依赖或用 --mc-api-dir 指定目录")
     if not re.fullmatch(r"[A-Za-z0-9_]{3,16}", username):
         raise ValueError("局域网 Bot 名称须为 3 至 16 个字母、数字或下划线")
     state_dir = args.state_dir.resolve()

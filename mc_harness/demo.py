@@ -25,6 +25,8 @@ class DemoWorld:
         self.online = False
         self.bag = Counter()
         self.held = None
+        self.offhand = None
+        self.armor = {}
         self.pos = [0.5, 64, 0.5]
         self.progress = {}
         self.fuel = Counter()
@@ -87,7 +89,9 @@ class DemoWorld:
                            health=20, food=20, busy=None, on_ground=True, in_water=False, yaw=0)
         if name == "inventory":
             return self.ok(items=self.items(self.bag), empty_slots=24,
-                           held={"name": self.held} if self.held else None, armor={})
+                           held={"name": self.held} if self.held else None,
+                           offhand={"name": self.offhand} if self.offhand else None,
+                           armor={slot: {"name": item} for slot, item in self.armor.items()})
         if name == "events":
             return self.ok(events=[], last_seq=0, has_more=False)
         if name == "advancements":
@@ -107,7 +111,21 @@ class DemoWorld:
             self.pos = [math.floor(params["x"]) + 0.5, params["y"], math.floor(params["z"]) + 0.5]
             return self.ok(pos=self.pos)
         if name == "equip":
-            self.held = params["item"]
+            item = params["item"]
+            slot = params.get("slot", "hand")
+            if slot == "off-hand":
+                if self.offhand:
+                    self.bag[self.offhand] += 1
+                self.bag[item] -= 1
+                self.offhand = item
+            elif slot != "hand":
+                slot = "chest" if slot == "torso" else slot
+                if slot in self.armor:
+                    self.bag[self.armor[slot]] += 1
+                self.bag[item] -= 1
+                self.armor[slot] = item
+            else:
+                self.held = item
             return self.ok(held={"name": self.held})
         if name == "place":
             item = params["item"]
@@ -145,7 +163,9 @@ class DemoWorld:
                 self.complete("upgrade_tools")
             if item == "iron_pickaxe":
                 self.complete("iron_tools")
-            if item in {"diamond_boots", "diamond_chestplate"}:
+            if item == "iron_boots":
+                self.complete("obtain_armor")
+            if item in {"diamond_helmet", "diamond_boots", "diamond_chestplate", "diamond_leggings"}:
                 self.complete("shiny_gear")
             if self.lose_craft_reply and item == "crafting_table":
                 self.lose_craft_reply = False

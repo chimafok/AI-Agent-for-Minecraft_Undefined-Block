@@ -11,7 +11,9 @@ from .inventory import count_items as count_items
 
 ARROW_PRESSURE_SECONDS = 4.5
 ARCHERS = {"skeleton", "stray", "bogged", "pillager", "parched"}
+HOSTILE_SCAN_TYPES = ["hostile", "ghast", "phantom", "hoglin", "magma_cube", "slime", "shulker", "shulker_bullet"]
 ARROW_FLIGHT_MAX_AGE = 0.70
+LOW_FLOOR_HEIGHTS = {"soul_sand": 0.875}
 RANGED_TIMING_MAX_AGE = 8.0
 
 
@@ -24,6 +26,35 @@ def position(value):
 
 def cell(pos):
     return tuple(map(math.floor, pos))
+
+
+def low_floor_landing(pos, stand, floor):
+    height = LOW_FLOOR_HEIGHTS.get(floor)
+    return (pos is not None and height is not None and cell(pos)[::2] == stand[::2]
+            and abs(pos[1] - (stand[1] - 1 + height)) <= 0.06)
+
+
+def status_cell(status, pos=None):
+    pos = position(status.get("pos")) if pos is None else pos
+    if pos is None:
+        return None
+    feet = cell(pos)
+    if status.get("on_ground") is True and (floor := status.get("low_floor")):
+        x, y, z = feet
+        stand = (x, y + 1, z)
+        if low_floor_landing(pos, stand, floor):
+            return stand
+    return feet
+
+
+def stand_cell(snap):
+    return status_cell(getattr(snap, "status", {}), snap.pos)
+
+
+def recorded_stand(before):
+    if stand := before.get("stand"):
+        return tuple(stand)
+    return status_cell(before)
 
 
 def stand_position(point):
@@ -89,6 +120,9 @@ class Snapshot:
     blazes: Mapping = field(default_factory=dict)
     ghast_flights: tuple = ()
     ghast_kill: tuple | None = None
+    defeated: Mapping = field(default_factory=dict)
+    hostile_scan_radius: float = 0
+    shulker_bullets: tuple = ()
 
     @property
     def ready(self):
@@ -110,6 +144,7 @@ class Observer:
         self.wake_events = asyncio.Event()
         self.combat_polling = False
         self.hostile_radius = 14
+        self.retreat_radius = 0
         self.ranged_watch = False
         self._published = asyncio.Event()
         self._inventory = None
@@ -120,14 +155,14 @@ class Observer:
         self.error = None
         self.cooldown_until = 0
         self._hostiles = (None, 0, ())
+        self._hostile_scan_radius = 0
         self._arrows = {}
         self._bows = {}
         self._blazes = {}
         self._ghast_flights = {}
         self._ghast_kill = None
+        self._defeated = {}
         self._arrow_hit = None
-        self._hurt_events = deque(maxlen=16)
-        self._health_drop = None
 
     @property
     def latest(self):
@@ -178,20 +213,6 @@ class Observer:
                 return
             await self._published.wait()
 
-    def damage_from(self, snap, since, target):
-        """True for attributed damage, None while waiting for the matching hurt event."""
-        events = [event for event in self._hurt_events if event[0] == snap.scope and event[1] > since]
-        if any(event[2] != target for event in events):
-            return False
-        drop = self._health_drop
-        if drop and drop[0] == snap.scope and drop[1] > since:
-            _, serial, observed, health = drop
-            if not any(event[1] > serial or (event[4] >= observed - 0.55 and
-                       isinstance(event[3], (int, float)) and abs(event[3] - health) <= 0.11)
-                       for event in events):
-                return None if self.clock() - observed < 0.55 else False
-        return bool(events)
-
     def publish(self, status, stamp=None):
         previous = self.latest
         now = self.clock()
@@ -201,12 +222,14 @@ class Observer:
             health, old_health = status.get("health"), previous.status.get("health")
             if isinstance(health, (int, float)) and isinstance(old_health, (int, float)) and health < old_health:
                 self.danger += 1
-                self._health_drop = scope, self.danger, now, health
         revision = previous.revision + 1 if previous else 1
         entity_scope, observed_at, hostiles = self._hostiles
         if entity_scope != scope or now - observed_at > 2:
             hostiles = ()
             observed_at = None
+        bullets = tuple(entity for entity in hostiles if entity.get("name") == "shulker_bullet")
+        if bullets:
+            hostiles = tuple(entity for entity in hostiles if entity.get("name") != "shulker_bullet")
         shot = self._arrow_hit
         arrow_hit = shot[2] if shot and shot[0] == scope and now < shot[1] else None
         self._arrows = {ident: flight for ident, flight in self._arrows.items()
@@ -223,6 +246,8 @@ class Observer:
                                if now - flight.at <= 0.22}
         if self._ghast_kill and now - self._ghast_kill[0] > 3:
             self._ghast_kill = None
+        self._defeated = {ident: (space, at, point) for ident, (space, at, point) in self._defeated.items()
+                          if space == scope and now - at <= 3}
         self.history.append(Snapshot(
             revision, now if stamp is None else stamp, scope,
             freshen(dict(status)), self.cursor, self.danger, self.deaths, hostiles, arrow_hit, observed_at,
@@ -230,6 +255,9 @@ class Observer:
             MappingProxyType(dict(self._bows)),
             MappingProxyType(dict(self._blazes)),
             tuple(self._ghast_flights.values()), self._ghast_kill,
+            MappingProxyType({ident: (at, point) for ident, (_, at, point) in self._defeated.items()}),
+            self._hostile_scan_radius if observed_at is not None else 0,
+            bullets,
         ))
         nearest = status.get("nearest_hostile") or {}
         shooters = ARCHERS | {"blaze", "ghast"}
@@ -254,6 +282,8 @@ class Observer:
             except GameError as exc:
                 status, error = {}, exc.code
             if session == self.api.session and self.api.token:
+                status = await self.check_low_floor(status)
+            if session == self.api.session and self.api.token:
                 self.error = error
                 self.publish(status, stamp)
             held = status.get("held_controls") or {}
@@ -267,11 +297,30 @@ class Observer:
                 pass
             self.wake_status.clear()
 
+    async def check_low_floor(self, status):
+        pos = position(status.get("pos"))
+        if (pos is None or status.get("on_ground") is not True or status.get("in_vehicle")
+                or status.get("in_water") or status.get("submerged") or status.get("in_lava")):
+            return status
+        x, y, z = cell(pos)
+        if not any(abs(pos[1] - y - height) <= 0.06 for height in LOW_FLOOR_HEIGHTS.values()):
+            return status
+        try:
+            async with asyncio.timeout(self.interval):
+                block = await self.api.observe("get_block", {"pos": [x, y, z]})
+        except (GameError, TimeoutError):
+            return status
+        name = block.get("name")
+        if low_floor_landing(pos, (x, y + 1, z), name):
+            return {**status, "low_floor": name}
+        return status
+
     async def refresh_hostiles(self, snap):
         stamp = self.clock()
+        radius = max(self.hostile_radius, self.retreat_radius)
         try:
-            # minecraft-data 1.21.11 calls ghasts "mob", though their category is hostile.
-            result = await self.api.observe("get_entities", {"radius": self.hostile_radius, "types": ["hostile", "ghast"]})
+            # Names supplement the minecraft-data hostile classification.
+            result = await self.api.observe("get_entities", {"radius": radius, "types": HOSTILE_SCAN_TYPES})
         except GameError:
             return
         latest = self.latest
@@ -280,6 +329,7 @@ class Observer:
                 and (latest.hostiles_at is None or latest.hostiles_at <= stamp)):
             self._hostiles = (snap.scope, stamp, tuple(
                 freshen(entity) for entity in result["entities"] if isinstance(entity, dict)))
+            self._hostile_scan_radius = radius
             self.publish(latest.status, latest.at)
 
     async def entity_loop(self):
@@ -287,7 +337,8 @@ class Observer:
             snap = self.latest
             if self.api.token and self.usable(snap):
                 await self.refresh_hostiles(snap)
-            await asyncio.sleep(min(self.interval, 0.18) if self.combat_polling else self.interval)
+            fast = self.combat_polling or (self.latest and self.latest.shulker_bullets)
+            await asyncio.sleep(min(self.interval, 0.18) if fast else self.interval)
 
     def track_arrow(self, event, snap):
         ident = event.get("id")
@@ -415,12 +466,11 @@ class Observer:
                     continue
                 if event.get("type") in {"hurt", "death"}:
                     self.danger += 1
-                if event.get("type") == "hurt" and self.usable(snap := self.latest) and snap.scope[0] == session:
+                if (event.get("type") == "hurt" and event.get("source") == "arrow"
+                        and self.usable(snap := self.latest) and snap.scope[0] == session):
                     source = event.get("source_entity") or {}
                     now = self.clock()
-                    self._hurt_events.append((snap.scope, self.danger, source.get("id"), event.get("health"), now))
-                    if event.get("source") == "arrow":
-                        self._arrow_hit = (snap.scope, now + ARROW_PRESSURE_SECONDS, (source.get("id"), snap.pos))
+                    self._arrow_hit = (snap.scope, now + ARROW_PRESSURE_SECONDS, (source.get("id"), snap.pos))
                 if event.get("type") == "death":
                     self.deaths += 1
                     self._arrow_hit = None
@@ -439,6 +489,12 @@ class Observer:
                     ranged_changed |= self.track_blaze(event, self.latest)
                 if event.get("type") in {"ghast_flight", "ghast_flight_gone", "ghast_reflection_kill"}:
                     ranged_changed |= self.track_ghast(event, self.latest)
+                if event.get("type") == "target_defeated":
+                    current = self.latest
+                    if (type(ident := event.get("id")) is int and (point := position(event.get("pos")))
+                            and (at := self.ranged_at(event, current)) is not None):
+                        self._defeated[ident] = current.scope, at, point
+                        ranged_changed = True
                 if event.get("type") == "death_loop":
                     self.cooldown_until = self.clock() + 300
                 self.cursor = seq

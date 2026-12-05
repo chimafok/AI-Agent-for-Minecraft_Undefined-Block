@@ -1,6 +1,9 @@
 from dataclasses import asdict, dataclass, field
 
 LEGACY_PASSAGE_SUMMARY = "进入已确认干燥的贯通矿道"
+FOOD_SUPPLY = "food_supply"
+INVENTORY_CLEANUP = "inventory_cleanup"
+PASSAGE_SHELL_CLEARANCE = "passage_shell_clearance"
 
 
 @dataclass(frozen=True)
@@ -19,9 +22,15 @@ class Action:
     projectile: int | None = None
     purpose: str = ""
     drop_entity: int | None = None
+    food_supply: bool = False
 
     def serialize(self):
         return asdict(self)
+
+    @property
+    def retreat_press(self):
+        return (self.name == "control" and self.emergency and self.target_entity is None
+                and self.verify in {"sprint", "evade", "burst"} and bool(self.evidence))
 
     @property
     def destination(self):

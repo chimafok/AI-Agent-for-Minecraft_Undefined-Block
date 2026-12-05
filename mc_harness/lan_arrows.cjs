@@ -1,6 +1,7 @@
 'use strict'
 
 const path = require('node:path')
+const { installMovementApi, usesWaterCorridor, withTravelLimits } = require('./lan_movement.cjs')
 const BOW_MOBS = new Set(['skeleton', 'stray', 'bogged', 'parched'])
 
 function limitLongMoves (bot, session) {
@@ -10,38 +11,18 @@ function limitLongMoves (bot, session) {
   const walk = async function (goal, ...args) {
     const origin = bot.entity?.position.floored()
     const movements = pathfinder.movements
-    if (session.busy?.name !== 'move_to' || !movements || !origin ||
+    if (session.busy?.name !== 'move_to' || !movements || !origin || usesWaterCorridor(bot) ||
         !(Math.hypot(goal.x - origin.x, goal.z - origin.z) > 24)) {
       return goto.call(this, goal, ...args)
     }
-    const water = bot.registry.blocksByName.water?.id
-    const saved = {
-      allowParkour: movements.allowParkour,
-      allowSprinting: movements.allowSprinting,
-      maxDropDown: movements.maxDropDown,
-      infiniteLiquidDropdownDistance: movements.infiniteLiquidDropdownDistance,
-      liquidCost: movements.liquidCost,
-      blocksToAvoid: movements.blocksToAvoid,
-    }
-    Object.assign(movements, {
-      allowParkour: false,
-      allowSprinting: false,
-      maxDropDown: 1,
-      infiniteLiquidDropdownDistance: false,
-      liquidCost: 100,
-      blocksToAvoid: new Set(water === undefined ? saved.blocksToAvoid : [...saved.blocksToAvoid, water]),
-    })
-    try {
-      return await goto.call(this, goal, ...args)
-    } finally {
-      Object.assign(movements, saved)
-    }
+    return withTravelLimits(bot, () => goto.call(this, goal, ...args))
   }
   walk.dryLongMove = true
   pathfinder.goto = walk
 }
 
 exports.create = (session, options) => {
+  installMovementApi(require(path.join(options.apiDir, 'src', 'session.js')))
   const direct = require(path.join(options.apiDir, 'src', 'readiness', 'direct.js')).create(session)
   return {
     ...direct,
@@ -53,6 +34,7 @@ exports.create = (session, options) => {
       const charging = new Set()
       const fireballs = new Map()
       const ghastImpacts = new Map()
+      const botHits = new Map()
       bot.once('spawn', () => {
         const blockAtCursor = bot.blockAtCursor
         if (typeof blockAtCursor !== 'function') return
@@ -134,14 +116,24 @@ exports.create = (session, options) => {
         observeReflection(packet.entityId, { x: packet.dx, y: packet.dy, z: packet.dz })
       })
       bot._client.on('damage_event', packet => {
-        if (session.bot !== bot || packet.sourceCauseId - 1 !== bot.entity?.id) return
+        if (session.bot !== bot) return
+        if (packet.sourceCauseId - 1 !== bot.entity?.id) {
+          botHits.delete(packet.entityId)
+          return
+        }
         const id = packet.sourceDirectId - 1
+        if (id === bot.entity.id) botHits.set(packet.entityId, Date.now())
         if (fireballs.get(id)?.shooter === packet.entityId) {
           ghastImpacts.set(packet.entityId, { id, at: Date.now() })
         }
       })
       bot.on('entityDead', entity => {
-        if (session.bot !== bot || entity.name !== 'ghast') return
+        if (session.bot !== bot || !direct.isReady()) return
+        if (Date.now() - botHits.get(entity.id) < 700) {
+          session.pushEvent('target_defeated', { id: entity.id, pos: entity.position.toArray() })
+        }
+        botHits.delete(entity.id)
+        if (entity.name !== 'ghast') return
         const impact = ghastImpacts.get(entity.id)
         if (impact && Date.now() - impact.at < 700) {
           session.pushEvent('ghast_reflection_kill', { id: entity.id, projectile: impact.id, pos: entity.position.toArray() })
@@ -168,12 +160,13 @@ exports.create = (session, options) => {
           const toBot = eye.minus(flight.point)
           const distance = toBot.norm()
           if (distance > 7 || toBot.dot(flight.heading) < -0.25) continue
-          const aim = ghast.position.offset(0, (ghast.height || 4) / 2, 0).minus(eye)
-          const dir = aim.unit()
+          const towardGhast = ghast.position.offset(0, (ghast.height || 4) / 2, 0).minus(eye)
+          const dir = towardGhast.unit()
           const center = flight.point.offset(0, (entity.height || 1) / 2, 0).minus(eye)
           const projection = center.dot(dir)
           const aligned = projection > 0 && center.minus(dir.scaled(projection)).norm() < 0.48
-          const onRay = aligned && projection < 3.35 && distance < 3.35
+          const onRay = distance < 3.35 && center.norm() < 3.35
+          const aim = aligned ? towardGhast : center
           flight.ray = onRay ? Date.now() : null
           session.pushEvent('ghast_flight', {
             id, shooter: flight.shooter, pos: flight.point.toArray(), direction: flight.heading.toArray(),
@@ -190,6 +183,7 @@ exports.create = (session, options) => {
           session.pushEvent('ghast_flight_gone', { id: entity.id })
         }
         drawing.delete(entity.id)
+        botHits.delete(entity.id)
         if (BOW_MOBS.has(entity.name)) session.pushEvent('bow_gone', { id: entity.id })
         if (entity.name === 'ghast') ghastImpacts.delete(entity.id)
         if (entity.name === 'blaze') {
@@ -203,6 +197,7 @@ exports.create = (session, options) => {
         charging.clear()
         fireballs.clear()
         ghastImpacts.clear()
+        botHits.clear()
       })
     }
   }
