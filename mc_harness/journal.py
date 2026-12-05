@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .console import print_live_event
 from .mine_exit import MINE_FLOOR_REPLACEMENT
-from .world import cell
+from .world import recorded_stand
 
 
 VEIN_ABANDONED = "矿脉放弃"
@@ -333,9 +333,9 @@ class Journal:
                 actions[name] += 1
                 if name == "move_to":
                     travel += json.loads(row["result"]).get("耗时") or 0
-                    origin = entry.get("before", {}).get("pos")
+                    origin = recorded_stand(entry.get("before", {}))
                     if origin and action.get("evidence"):
-                        key = tuple(sorted((cell(origin), tuple(action["evidence"]))))
+                        key = tuple(sorted((origin, tuple(action["evidence"]))))
                         visits[key] += 1
             navigation = {"到站次数": actions["move_to"], "移动耗时秒": round(travel, 2),
                           "挖掘次数": actions["dig"], "放置次数": actions["place"],

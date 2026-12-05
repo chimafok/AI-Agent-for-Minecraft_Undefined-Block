@@ -4,7 +4,7 @@ from .actions import Action
 from .inventory import stock
 from .minerals import MINERAL_TARGETS
 from .navigation import dry_air
-from .world import cell
+from .world import cell, stand_cell
 from .strategy import WOODS, action_key, interaction_stands
 from .probe import AIR, CARDINAL, ray_cells
 from .achievement_rules import (
@@ -127,7 +127,7 @@ async def sleep(route, snap, nearby, inv=None, bag=None, *, proactive=False):
         return None
     if (bed := next((name for name in sorted(BEDS) if bag[name]), None)):
         for dx, dz in CARDINAL:
-            point = add(cell(snap.pos), dx * 2, 0, dz * 2)
+            point = add(stand_cell(snap), dx * 2, 0, dz * 2)
             if await route.bed_site(snap, point):
                 return Action("place", {"pos": list(point), "item": bed}, "放床", "place", bed,
                               evidence=point, purpose="route_bed")
@@ -175,7 +175,7 @@ async def plant(route, snap, inv, bag, nearby, *, proactive=False):
             return await route.need(snap, inv, bag, "wooden_hoe")
         return None
     for name, point in await route.hits(snap, {"grass_block", "dirt"}, 4 if nearby else 8):
-        if point != add(cell(snap.pos), dy=-1) and (await route.probe.block(snap, add(point, dy=1))).get("name") in AIR:
+        if point != add(stand_cell(snap), dy=-1) and (await route.probe.block(snap, add(point, dy=1))).get("name") in AIR:
             if action := await route.interact(snap, point, name, hoe, "用锄头翻土", nearby=nearby):
                 return action
     return None
@@ -190,33 +190,53 @@ async def fish(route, snap, inv, bag, nearby, *, proactive=False):
     water = {point for _, point in await route.hits(snap, {"water"}, 8 if nearby else 16)}
     if not water:
         return None
-    if not (await route.probe.floor_check(snap, cell(snap.pos))).safe:
+    if not (await route.probe.floor_check(snap, stand_cell(snap))).safe:
         return None
-    for point in sorted(water, key=lambda point: fishing_target_rank(snap.pos, point, water)):
-        if not 3 <= math.dist(snap.pos, point) <= 10 or route.probe.deferred("use_item", point):
-            continue
-        if not dry_air(await route.probe.block(snap, add(point, dy=1))):
-            continue
-        aim = (point[0] + .5, point[1] + 1, point[2] + .5)
-        eye = (snap.pos[0], snap.pos[1] + 1.62, snap.pos[2])
-        for block_pos in ray_cells(eye, aim):
-            block = await route.probe.block(snap, block_pos)
-            if not dry_air(block) and block.get("name") != "water":
+
+    surface = {point for point in water if add(point, dy=1) not in water}
+    banks = {}
+    for point in surface:
+        for dx, dz in CARDINAL:
+            if add(point, dx, 0, dz) not in water:
+                for height in (1, 2):
+                    banks.setdefault(add(point, dx, height, dz), []).append(point)
+
+    async def cast_from(pos):
+        stand = cell(pos)
+        for edge in banks.get(stand, ()):
+            if dry_air(await route.probe.block(snap, add(edge, dy=1))):
                 break
         else:
-            if bag["fishing_rod"]:
-                return Action("use_item", {"item": "fishing_rod", "target": {"pos": list(aim)}, "timeout": 45000},
-                              "在岸边钓鱼", "route_fish", evidence=point)
-            if not nearby and bag["stick"] >= 3 and bag["string"] >= 2:
-                return await route.need(snap, inv, bag, "fishing_rod")
             return None
+        center = stand_position(stand)
+        eye = (pos[0], pos[1] + 1.62, pos[2])
+        for point in sorted(surface, key=lambda point: fishing_target_rank(pos, point, surface)):
+            aim = stand_position(add(point, dy=1))
+            if not 2 <= math.dist(center, aim) <= 10 or route.probe.deferred("use_item", point):
+                continue
+            if not dry_air(await route.probe.block(snap, add(point, dy=1))):
+                continue
+            for block_pos in ray_cells(eye, aim):
+                block = await route.probe.block(snap, block_pos)
+                if not dry_air(block) and block.get("name") != "water":
+                    break
+            else:
+                return point, aim
+        return None
+
+    if target := await cast_from(snap.pos):
+        point, aim = target
+        if bag["fishing_rod"]:
+            return Action("use_item", {"item": "fishing_rod", "target": {"pos": list(aim)}, "timeout": 45000},
+                          "在岸边钓鱼", "route_fish", evidence=point)
+        if not nearby and bag["stick"] >= 3 and bag["string"] >= 2:
+            return await route.need(snap, inv, bag, "fishing_rod")
     if proactive:
-        near = sorted(water, key=lambda point: math.dist(snap.pos, point))[:8]
-        stands = {add(point, dx * distance, 1, dz * distance)
-                  for point in near for dx, dz in CARDINAL for distance in (4, 5, 6)}
-        stands.difference_update(water)
-        stands.discard(cell(snap.pos))
-        return await route.strategy.resource_route(snap, None, sorted(stands), "靠近能抛竿的安全岸边")
+        async def can_cast(state, _terrain):
+            return await cast_from(stand_position(state.point)) is not None
+
+        return await route.strategy.resource_route(snap, None, banks, "走到紧邻水面的安全岸边",
+                                                  check=can_cast, dry_only=True)
 
 
 def fishing_target_rank(pos, point, water):
@@ -282,7 +302,7 @@ async def bucket_fish(route, snap, bag, inv=None, *, proactive=False):
                     return action
             return None
         for entity, point in await route.entities(snap, LIVE_FISH, 24):
-            if (await route.probe.floor_check(snap, cell(snap.pos))).safe:
+            if (await route.probe.floor_check(snap, stand_cell(snap))).safe:
                 if action := await entity_action(route, snap, entity, point, "water_bucket", "用水桶装鱼"):
                     return action
             if route.probe.deferred("interact", entity["id"]):
@@ -292,7 +312,7 @@ async def bucket_fish(route, snap, bag, inv=None, *, proactive=False):
             if action := await route.strategy.resource_route(snap, None, sorted(stands), "走到鱼旁的安全岸边"):
                 return action
         return None
-    if bag["water_bucket"] and (await route.probe.floor_check(snap, cell(snap.pos))).safe:
+    if bag["water_bucket"] and (await route.probe.floor_check(snap, stand_cell(snap))).safe:
         return await use_entity(route, snap, bag, "water_bucket", {"cod", "salmon", "pufferfish", "tropical_fish"})
     if route.state["stage"] >= 8 and bag["bucket"]:
         fish = await route.entities(snap, {"cod", "salmon", "pufferfish", "tropical_fish"}, 5)
@@ -370,7 +390,7 @@ async def anchor(route, snap, inv, bag, nearby):
                 return action
     if not hits and not nearby:
         if bag["respawn_anchor"] and bag["glowstone"] >= 4:
-            home = cell(snap.pos)
+            home = stand_cell(snap)
             for dx, dz in CARDINAL:
                 if action := await place(route, snap, add(home, dx * 2, 0, dz * 2), "respawn_anchor"):
                     return action
@@ -407,7 +427,7 @@ async def enchant(route, snap, inv, bag, *, proactive=False):
         if bag["diamond"] < 2 and not bag["enchanting_table"]:
             return await route.need(snap, inv, bag, "diamond", 2) if proactive else None
         if bag["enchanting_table"]:
-            home = cell(snap.pos)
+            home = stand_cell(snap)
             for dx, dz in CARDINAL:
                 if action := await place(route, snap, add(home, dx * 2, 0, dz * 2), "enchanting_table"):
                     return action
@@ -519,7 +539,7 @@ async def brew(route, snap, inv, bag):
         has_water = any(it.get("potion") == "water" for it in inv.get("items") or ())
         if has_water and all(bag[i] for i in ingredients):
             if bag["brewing_stand"]:
-                home = cell(snap.pos)
+                home = stand_cell(snap)
                 for dx, dz in CARDINAL:
                     if action := await place(route, snap, add(home, dx * 2, 0, dz * 2), "brewing_stand"):
                         return action

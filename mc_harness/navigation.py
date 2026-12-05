@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 
 from .probe import CARDINAL, PASSABLE, WATER, opening_cells, ray_cells, solid_wall, standing_support, walk_clearance, wet_block
 from .safety import unsafe_destination
-from .world import cell, position
+from .world import cell, position, status_cell
 
 HORIZONTAL_RANGE = 24
 VERTICAL_RANGE = 8
@@ -114,7 +114,8 @@ def follows_walk(origin, waypoints, point, *, airborne):
 
 def on_dry_shore(status, landing):
     pos = position(status.get("pos"))
-    return (pos is not None and cell(pos)[::2] == landing[::2] and pos[1] >= landing[1] - 0.06
+    return (pos is not None and cell(pos)[::2] == landing[::2]
+            and (pos[1] >= landing[1] - 0.06 or status_cell(status, pos) == landing)
             and status.get("on_ground") is True and not (status.get("in_water") or status.get("submerged")))
 
 

@@ -10,10 +10,25 @@ from itertools import chain, islice, product
 from .api import GameError
 from .minerals import MINE_ORES
 from .safety import ATTACK_ONLY, IMMEDIATE_THREAT_RADIUS, THROUGH_TERRAIN_THREATS, hostile_entities, nearby_archers
-from .world import ARROW_FLIGHT_MAX_AGE, cell, position, stand_position
+from .world import ARROW_FLIGHT_MAX_AGE, LOW_FLOOR_HEIGHTS, cell, position, stand_cell, stand_position
 
 AIR = {"air", "cave_air", "void_air"}
 CAVE_SOLID_BLOCKS = {"sculk", "sculk_catalyst", "moss_block"}
+NETHER_PICKAXE_BLOCKS = {
+    "netherrack", "crimson_nylium", "warped_nylium", "basalt", "smooth_basalt", "polished_basalt", "bone_block",
+    "blackstone", "gilded_blackstone", "polished_blackstone", "chiseled_polished_blackstone",
+    "polished_blackstone_bricks", "cracked_polished_blackstone_bricks",
+    "nether_bricks", "red_nether_bricks", "chiseled_nether_bricks", "cracked_nether_bricks",
+}
+NETHER_SOFT_BLOCKS = {
+    "soul_soil", "glowstone", "shroomlight", "nether_wart_block", "warped_wart_block",
+    "crimson_stem", "warped_stem", "stripped_crimson_stem", "stripped_warped_stem",
+    "crimson_hyphae", "warped_hyphae", "stripped_crimson_hyphae", "stripped_warped_hyphae",
+}
+NETHER_GROUND_COVER = {
+    "crimson_roots", "warped_roots", "nether_sprouts", "crimson_fungus", "warped_fungus",
+    "brown_mushroom", "red_mushroom",
+}
 REPLACEABLE_CAVE_COVER = {"vine", "glow_lichen"}
 NON_REPLACEABLE_CAVE_COVER = {
     "sculk_vein", "cave_vines", "cave_vines_plant", "weeping_vines", "weeping_vines_plant",
@@ -24,19 +39,16 @@ HAZARDS = {"lava", "fire", "soul_fire", "powder_snow", "magma_block", "campfire"
            "nether_portal", "end_portal"}
 FLOORS = {"stone", "cobblestone", "cobbled_deepslate", "deepslate", "grass_block", "dirt",
           "coarse_dirt", "rooted_dirt", "podzol", "sand", "red_sand", "gravel", "andesite",
-          "diorite", "granite", "tuff", "calcite", "obsidian", "netherrack", "bedrock",
-          "crimson_nylium", "warped_nylium",
+          "diorite", "granite", "tuff", "calcite", "obsidian", "bedrock",
           "terracotta", "snow_block", "end_stone", "dripstone_block", "clay", "sandstone",
-          "blackstone", "basalt", "smooth_basalt", "soul_soil", "nether_bricks", "red_nether_bricks",
           "stone_bricks", "mossy_stone_bricks", "cracked_stone_bricks", "end_portal_frame",
           "end_stone_bricks", "purpur_block", "purpur_pillar"}
-FLOORS.update(MINE_ORES, CAVE_SOLID_BLOCKS)
+FLOORS.update(MINE_ORES, CAVE_SOLID_BLOCKS, NETHER_PICKAXE_BLOCKS, NETHER_SOFT_BLOCKS)
 FALLING_BLOCKS = {"sand", "red_sand", "gravel"}
 ICE_FLOORS = {"ice", "packed_ice", "blue_ice"}
-PASSABLE = AIR | REPLACEABLE_CAVE_COVER | NON_REPLACEABLE_CAVE_COVER | {
+PASSABLE = AIR | REPLACEABLE_CAVE_COVER | NON_REPLACEABLE_CAVE_COVER | NETHER_GROUND_COVER | {
     "short_grass", "tall_grass", "short_dry_grass", "tall_dry_grass", "fern", "large_fern",
     "leaf_litter", "wildflowers", "bush", "firefly_bush", "pink_petals", "torch", "wall_torch",
-    "crimson_roots", "warped_roots", "nether_sprouts",
 }
 TORCHES = {"torch", "wall_torch"}
 TORCH_PATH_REACH = 7
@@ -129,6 +141,8 @@ def standing_support(block):
     name = block.get("name")
     if solid_placement_support(name):
         return True
+    if name in LOW_FLOOR_HEIGHTS:
+        return not wet_block(block)
     if name and name.endswith("_leaves"):
         props = block.get("properties") or {}
         distance = props.get("distance")
@@ -249,7 +263,7 @@ class Probe:
     def remember_stand(self, snap):
         if (snap.status.get("on_ground") and not snap.status.get("in_water")
                 and not snap.status.get("submerged")):
-            point = cell(snap.pos)
+            point = stand_cell(snap)
             self.visited_stands.add(point)
             if not self.walked or self.walked[-1] != point:
                 self.walked.append(point)
@@ -257,7 +271,7 @@ class Probe:
     def has_mining_light(self, snap):
         if not self.torches or snap.scope != self.scope:
             return False
-        home = cell(snap.pos)
+        home = stand_cell(snap)
         path = [home]
         distance = 0
         for point in reversed(self.walked):
@@ -291,7 +305,7 @@ class Probe:
         """Return matching terrain observations without sending another query."""
         if snap.scope != self.scope or self.api.session != snap.scope[0]:
             return []
-        origin = cell(snap.pos)
+        origin = stand_cell(snap)
         return [(block["name"], point) for (scope, point), (_, block) in self.cache.items()
                 if scope == snap.scope and block.get("name") in types
                 and max(abs(a - b) for a, b in zip(point, origin)) <= radius
@@ -307,7 +321,7 @@ class Probe:
                      and math.dist(target, pos) <= IMMEDIATE_THREAT_RADIUS)
 
     def shelter_key(self, snap):
-        return snap.scope, cell(snap.pos), self.block_revision
+        return snap.scope, stand_cell(snap), self.block_revision
 
     def current_shelter(self, snap):
         if not self.mining_shelter_enabled or not self.mining_shelter or not snap.pos:
@@ -315,7 +329,7 @@ class Probe:
         (scope, home, revision), at, routes = self.mining_shelter
         if (scope == snap.scope and revision == self.block_revision
                 and time.monotonic() - at < MINING_SHELTER_AGE
-                and math.dist(home, cell(snap.pos)) <= MINING_SHELTER_STAND_STEPS):
+                and math.dist(home, stand_cell(snap)) <= MINING_SHELTER_STAND_STEPS):
             return routes
         return None
 
@@ -324,7 +338,7 @@ class Probe:
         if not snap.pos or target is None:
             return {}
         destination = cell(target)
-        local = math.dist(cell(snap.pos), destination) <= MINING_SHELTER_STAND_STEPS + int(work)
+        local = math.dist(stand_cell(snap), destination) <= MINING_SHELTER_STAND_STEPS + int(work)
         routes = {} if snap.status.get("submerged") else (self.current_shelter(snap) or {})
         evidence = {}
         for ident, pos, _ in self.shelter_mobs(snap, target=target):
@@ -384,7 +398,7 @@ class Probe:
 
     async def read_mob_approach(self, snap, origin, name, *, removed=None):
         """Return a proven route, separation, or missing terrain evidence."""
-        home = cell(snap.pos)
+        home = stand_cell(snap)
         climbs = name in CLIMBING_MOBS
         flies = name in FLYING_MOBS
         swims = name in SWIMMING_MOBS
@@ -683,7 +697,7 @@ class Probe:
             if self.block_reads or observer.combat_polling or not observer.usable(snap) or snap.scope != self.scope:
                 await asyncio.sleep(0.1)
                 continue
-            origin = cell(snap.pos)
+            origin = stand_cell(snap)
             now = time.monotonic()
             if center_scope != (snap.scope, origin) or now >= retry_at:
                 if center_scope != (snap.scope, origin):
@@ -711,7 +725,7 @@ class Probe:
     def mineral_hits(self, snap, types):
         if snap.scope != self.scope or self.api.session != snap.scope[0]:
             return []
-        origin = cell(snap.pos)
+        origin = stand_cell(snap)
         hits = [(name, point) for point, name in chain(self.cube_ores.items(), self.cube_stones.items()) if name in types
                 and max(abs(a - b) for a, b in zip(point, origin)) <= SCAN_REACH
                 and self.inside(snap, point, 1)]
@@ -772,7 +786,7 @@ class Probe:
     async def visible(self, snap, types, *, extra=None, radius=None):
         if not types or snap.scope != self.scope or self.api.session != snap.scope[0]:
             return []
-        origin = cell(snap.pos)
+        origin = stand_cell(snap)
         args = {"types": sorted(types), "radius": 23 if radius is None else radius, "limit": 48, **(extra or {})}
         reach = SCAN_REACH if radius is None else radius
         key = origin, json.dumps(args, sort_keys=True)
@@ -809,7 +823,7 @@ class Probe:
     def recent_visible(self, snap, name):
         if snap.scope != self.scope or self.api.session != snap.scope[0]:
             return []
-        origin = cell(snap.pos)
+        origin = stand_cell(snap)
         now = time.monotonic()
         hits = {hit for (center, _), (stamp, entries) in self.visible_cache.items()
                 if center == origin and now - stamp < 1.5 for hit in entries if hit[0] == name
@@ -837,7 +851,7 @@ class Probe:
         return Hazard(tuple(point), names, safe, None in names)
 
     async def retreat_margin(self, snap, point, *, heading=None):
-        x, _, z = cell(snap.pos)
+        x, _, z = stand_cell(snap)
         a, b, c = point
         dx, dz = heading if heading is not None else ((a > x) - (a < x), (c > z) - (c < z))
         if not self.inside(snap, (a + dx, b, c + dz), 1):
@@ -857,7 +871,7 @@ class Probe:
     async def cornered(self, snap, threats):
         if not snap.status.get("on_ground") or snap.status.get("in_water") or snap.status.get("submerged"):
             return False
-        home = cell(snap.pos)
+        home = stand_cell(snap)
         x, y, z = home
 
         async def exit_blocked(point):
@@ -879,7 +893,7 @@ class Probe:
 
     async def place_check(self, snap, point, *, renewed=False, any_support=False, item=""):
         x, y, z = point
-        home = cell(snap.pos)
+        home = stand_cell(snap)
         if (x, z) == (home[0], home[2]) or not self.inside(snap, point, 1):
             return False
         neighbors = [(x, y - 1, z), (x, y + 1, z), *((x + dx, y, z + dz) for dx, dz in CARDINAL)]
@@ -902,7 +916,7 @@ class Probe:
         return solid_placement_support(supports[0].get("name"))
 
     async def pit_check(self, snap, delta):
-        home = cell(snap.pos)
+        home = stand_cell(snap)
         dx, dz = delta
         return tuple(await asyncio.gather(*(
             self.floor_check(snap, (home[0] + dx * step, home[1], home[2] + dz * step))
@@ -917,7 +931,7 @@ class Probe:
     async def sprint_args(self, snap, limit):
         if not self.can_sprint(snap):
             return None
-        home = cell(snap.pos)
+        home = stand_cell(snap)
         dx, dz = limit[0] - home[0], limit[2] - home[2]
         steps = abs(dx) + abs(dz)
         if limit[1] != home[1] or (dx and dz) or not SPRINT_MIN_STEPS <= steps <= SPRINT_MAX_STEPS:
@@ -939,7 +953,7 @@ class Probe:
     async def evade_args(self, snap, point, *, running=False):
         if snap.status.get("in_water") or snap.status.get("submerged"):
             return None
-        x, y, z = cell(snap.pos)
+        x, y, z = stand_cell(snap)
         a, b, c = point
         if not snap.status.get("on_ground") and (not running or b != y):
             return None
@@ -954,7 +968,7 @@ class Probe:
         across = 2 if dx else 0
         if velocity:
             # Forward momentum persists for a few ticks when sprinting around a corner.
-            drift = math.floor(snap.pos[across] + velocity[across] * 0.13) - cell(snap.pos)[across]
+            drift = math.floor(snap.pos[across] + velocity[across] * 0.13) - stand_cell(snap)[across]
             if drift:
                 sx, sz = (0, drift) if dx else (drift, 0)
                 swept = [(px + sx, py, pz + sz) for px, py, pz in lane]
@@ -999,7 +1013,7 @@ class Probe:
     def burst_args(self, snap, point):
         if snap.status.get("in_water") or snap.status.get("submerged"):
             return None
-        x, y, z = cell(snap.pos)
+        x, y, z = stand_cell(snap)
         dx, dz = point[0] - x, point[2] - z
         steps = abs(dx) + abs(dz)
         if point[1] != y or (dx and dz) or not 1 <= steps <= EVADE_MAX_STEPS:
@@ -1014,12 +1028,12 @@ class Probe:
                 "ms": 165 if steps == 1 else steps * 120, "wait": False}
 
     def waypoint_available(self, snap, point, *, retreat=False):
-        return (cell(snap.pos) != point
+        return (stand_cell(snap) != point
                 and (retreat or not (self.deferred("move_to", point) or self.deferred("avoid_return", point)
                                      or (self.stalled_at(snap) and point in self.stalled_waypoints))))
 
     def stalled_at(self, snap):
-        return self.stalled_origin == cell(snap.pos) and bool(self.stalled_waypoints)
+        return self.stalled_origin == stand_cell(snap) and bool(self.stalled_waypoints)
 
     def record_stalled_move(self, origin, point):
         origin = cell(origin)
@@ -1033,7 +1047,7 @@ class Probe:
         self.stalled_waypoints.clear()
 
     async def step_up_clearance(self, snap, point):
-        x, y, z = cell(snap.pos)
+        x, y, z = stand_cell(snap)
         if (point[1] != y + 1 or abs(point[0] - x) + abs(point[2] - z) != 1
                 or not snap.status.get("on_ground")):
             return False
@@ -1042,7 +1056,7 @@ class Probe:
 
     async def covered_mining_stand(self, snap, point):
         x, y, z = point
-        roof = await self.block(snap, (x, max(y, cell(snap.pos)[1]) + 2, z))
+        roof = await self.block(snap, (x, max(y, stand_cell(snap)[1]) + 2, z))
         return solid_ground(roof.get("name")) and not wet_block(roof)
 
     async def underground_cover(self, snap, point, *, renewed=False):
@@ -1062,7 +1076,7 @@ class Probe:
         return any(solid_ground(block.get("name")) and not wet_block(block) for block in blocks)
 
     async def enclosed_mining_step(self, snap, point, *, renewed=False):
-        home = cell(snap.pos)
+        home = stand_cell(snap)
         x, y, z = point
         dx, dz = x - home[0], z - home[2]
         if abs(dx) + abs(dz) != 1:
@@ -1076,7 +1090,7 @@ class Probe:
         return all(solid_ground(block.get("name")) and not wet_block(block) for block in shell)
 
     async def surface_step_open(self, snap):
-        x, y, z = cell(snap.pos)
+        x, y, z = stand_cell(snap)
         overhead = await self.block(snap, (x, y + 2, z))
         name = overhead.get("name") or ""
         return (name in PASSABLE or name.endswith("_leaves")) and not wet_block(overhead)
@@ -1084,7 +1098,7 @@ class Probe:
     async def surface_mining_step(self, snap, point):
         if snap.scope[2] != "overworld":
             return False
-        home_x, home_y, home_z = cell(snap.pos)
+        home_x, home_y, home_z = stand_cell(snap)
         x, y, z = point
         dx, dz = x - home_x, z - home_z
         if y != home_y - 1 or abs(dx) + abs(dz) != 1:
@@ -1105,7 +1119,7 @@ class Probe:
         return None
 
     async def canopy_descent(self, snap, *, obstruction=False, max_drop=3, directions=CARDINAL):
-        x, y, z = cell(snap.pos)
+        x, y, z = stand_cell(snap)
         support = await self.block(snap, (x, y - 1, z))
         if not (support.get("name") or "").endswith(("_leaves", "_log")):
             return None
@@ -1140,7 +1154,7 @@ class Probe:
         return min(candidates)[2] if candidates else None
 
     async def escape_step(self, snap, target):
-        home = cell(snap.pos)
+        home = stand_cell(snap)
         if not self.inside(snap, target, 1):
             return None
         dx, dz = target[0] - home[0], target[2] - home[2]
@@ -1159,7 +1173,7 @@ class Probe:
         return None
 
     async def explore(self, snap, *, avoid=(), directions=CARDINAL):
-        home = cell(snap.pos)
+        home = stand_cell(snap)
         lower = await self.canopy_descent(snap, directions=directions)
         if lower is not None and lower not in avoid and not self.edge_deferred(home, lower):
             return lower

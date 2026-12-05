@@ -13,7 +13,7 @@ from .probe import (
 )
 from .strategy import RECIPES, interaction_stands
 from .surface_search import find_surface_block, scout_surface, surface_dig
-from .world import cell, stand_position
+from .world import LOW_FLOOR_HEIGHTS, low_floor_landing, stand_cell, stand_position
 
 
 def _typed_scan_radii(start):
@@ -27,7 +27,6 @@ LIQUID_SCAN_RADIUS = 32
 LAVA_SCAN_RADII = _typed_scan_radii(LIQUID_SCAN_RADIUS)
 GRAVEL_SCAN_RADII = _typed_scan_radii(24)
 LAVA_SEARCH_LEVEL = -54
-LOW_FLOOR_HEIGHTS = {"soul_sand": 0.875}
 
 
 def site_point(base, axis, side, height):
@@ -44,7 +43,7 @@ def portal_layout(base, axis):
 
 
 async def sources(route, snap, name, *, nearby=False, radius=LIQUID_SCAN_RADIUS, **scan):
-    if name == "lava" and not await route.probe.underground_cover(snap, cell(snap.pos)):
+    if name == "lava" and not await route.probe.underground_cover(snap, stand_cell(snap)):
         return []
     hits = await route.hits(snap, {name}, 5 if nearby else radius, properties={"level": 0}, **scan)
     if name != "lava":
@@ -106,7 +105,7 @@ async def collect_water(route, snap, inv, bag, *, nearby=False, surface=False):
 
 
 async def approach_shore(route, snap, sources, label):
-    home = cell(snap.pos)
+    home = stand_cell(snap)
     liquid = set(sources)
     by_stand = {}
     for point in sources:
@@ -155,7 +154,7 @@ async def mine_obsidian(route, snap, inv, bag, *, opportunistic):
 
 async def pour_obsidian(route, snap, inv, bag, lava, terrain, *, opportunistic, keep_lava):
     placements = []
-    home = cell(snap.pos)
+    home = stand_cell(snap)
     candidates = dict.fromkeys(add(source, dx, dy, dz) for source in lava
                                for dy in (0, 1) for dx, dz in CARDINAL)
     for point in candidates:
@@ -221,7 +220,7 @@ async def liquids(route, snap, inv, bag, done, *, opportunistic, reserve=OBSIDIA
                                            "route_pour", expected="bucket", nearby=True):
             return action
     if not opportunistic and (trip := route.state.get("obsidian_water_trip")):
-        home = cell(snap.pos)
+        home = stand_cell(snap)
         entrance = route.strategy.mine_exit.entrance
         if bag["water_bucket"]:
             trip.pop("search", None)
@@ -275,7 +274,7 @@ async def liquids(route, snap, inv, bag, done, *, opportunistic, reserve=OBSIDIA
                 return action
             if lava_done and not opportunistic and route.in_mine(snap):
                 if action := await route.strategy.return_to_mine_entrance(snap, bag):
-                    route.state["obsidian_water_trip"] = {"stand": list(cell(snap.pos)), "surface": False}
+                    route.state["obsidian_water_trip"] = {"stand": list(stand_cell(snap)), "surface": False}
                     return action
         return None
 
@@ -302,10 +301,10 @@ async def observe_crossing(route, snap):
     if crossing["kind"] == "end_exit":
         return
     portals = route.state["portals"]
-    portals[dim] = {"pos": list(cell(snap.pos)), "valid": True}
+    portals[dim] = {"pos": list(stand_cell(snap)), "valid": True}
     if crossing["kind"] == "first_return":
         route.state["stage"] = 8
-        route.state["overworld_scout"] = list(cell(snap.pos))
+        route.state["overworld_scout"] = list(stand_cell(snap))
     elif crossing["kind"] == "nether_return":
         route.state["nether_returned"] = True
         route.state.pop("overworld_work", None)
@@ -329,13 +328,13 @@ async def gravel(route, snap, inv, bag):
     work = route.state.get("gravel_work")
     if work and work["dimension"] == dim:
         point = tuple(work["pos"])
-        if abs(point[1] - cell(snap.pos)[1]) <= VERTICAL_RANGE + 1:
+        if abs(point[1] - stand_cell(snap)[1]) <= VERTICAL_RANGE + 1:
             action = await route.dig(snap, bag, point, "gravel", "@gravel_drop", tier=0)
             if action and (action.name == "dig" or (action.route and action.route.get("complete"))):
                 return action
         route.state.pop("gravel_work")
     if bag["gravel"]:
-        home = cell(snap.pos)
+        home = stand_cell(snap)
         points = [add(home, dx, dy, dz) for dy in (0, -1, 1) for dx, dz in PLACEMENT_OFFSETS]
         sites = [point for point in points
                  if not return_cell_protected(route.strategy, point) and not route.probe.deferred("dig", point)]
@@ -367,7 +366,7 @@ async def gravel(route, snap, inv, bag):
 
 
 async def choose_portal_site(route, snap):
-    home = cell(snap.pos)
+    home = stand_cell(snap)
     for spacing in (2, 3, 4):
         for dx, dz in CARDINAL:
             base = add(home, dx * spacing, 0, dz * spacing)
@@ -399,7 +398,7 @@ async def place(route, snap, point, item, purpose="route_place", *, nearby=False
         return None
     label = "走到可安全放置的位置"
     if purpose == "route_portal_frame":
-        if cell(snap.pos)[::2] == point[::2] or not await route.strategy.work_block_reachable(snap, point):
+        if stand_cell(snap)[::2] == point[::2] or not await route.strategy.work_block_reachable(snap, point):
             stands = {add(point, dx, dy, dz) for dx, dz in PLACEMENT_OFFSETS for dy in (-3, -2, -1, 0, 1)}
 
             async def reachable(state, terrain):
@@ -454,7 +453,7 @@ async def build_portal(route, snap, inv, bag):
     if ramp and not solid_ground(blocks[ramp].get("name")):
         if not support:
             return await route.need(snap, inv, bag, "cobblestone")
-        if ramp == cell(snap.pos):
+        if ramp == stand_cell(snap):
             return await route.strategy.move_toward(snap, frame[0], "让出传送门踏步位置")
         return await place(route, snap, ramp, support, "route_portal_frame")
     for point in (*frame[:2], *corners, *frame[2:-2], brace, *frame[-2:]):
@@ -492,7 +491,7 @@ async def first_round_trip(route, snap, inv, bag, done, scores):
     if not route.state["portals"].get(dim, {}).get("valid") and route.in_mine(snap):
         if route.strategy.mine_exit.entrance is not None:
             return await route.strategy.return_to_mine_entrance(snap, bag, direct=True)
-        home = cell(snap.pos)
+        home = stand_cell(snap)
         return await route.strategy.climb_surface(snap, inv, bag, add(home, dy=16), stand_goal=True)
     if not bag["flint_and_steel"]:
         return await gravel(route, snap, inv, bag)
@@ -511,7 +510,7 @@ async def portal_travel(route, snap, destination, kind, *, point=None, names=POR
         if not record.get("valid"):
             return None
         point = tuple(record["pos"])
-    home = cell(snap.pos)
+    home = stand_cell(snap)
     hits = await route.hits(snap, names, 10)
     current_block = await route.probe.block(snap, home)
     nether_portal = names == PORTAL_TYPES
@@ -581,14 +580,8 @@ async def portal_travel(route, snap, destination, kind, *, point=None, names=POR
                                                partial=True, uphill=True)
 
 
-def low_floor_landing(pos, stand, floor):
-    height = LOW_FLOOR_HEIGHTS.get(floor)
-    return (pos is not None and height is not None and cell(pos)[::2] == stand[::2]
-            and abs(pos[1] - (stand[1] - 1 + height)) <= 0.06)
-
-
 async def portal_exit_floor(route, snap, stand, *, renewed=False):
-    home = cell(snap.pos)
+    home = stand_cell(snap)
     distance = abs(home[0] - stand[0]) + abs(home[2] - stand[2])
     if (distance != 1 or home[1] != stand[1] or not snap.status.get("on_ground")
             or not route.probe.inside(snap, stand, 1)):
@@ -603,11 +596,12 @@ async def portal_exit_floor(route, snap, stand, *, renewed=False):
 
 
 async def leave_portal(route, snap, label, *, allow_low_floor=True):
-    home = cell(snap.pos)
+    home = stand_cell(snap)
     for dx, dz in CARDINAL:
         for dy in (0, -1):
             stand = add(home, dx, dy, dz)
-            if (await route.probe.floor_check(snap, stand)).safe:
+            site = await route.probe.floor_check(snap, stand)
+            if site.safe and not (allow_low_floor and site.cells[0] in LOW_FLOOR_HEIGHTS):
                 if action := await route.strategy.move_toward(snap, stand, label):
                     return action
         if not allow_low_floor:
@@ -625,7 +619,7 @@ async def leave_portal(route, snap, label, *, allow_low_floor=True):
 
 
 async def portal_step_safe(route, snap, point, names, *, jump=False, renewed=False, stand=None):
-    home = stand if stand is not None else cell(snap.pos)
+    home = stand if stand is not None else stand_cell(snap)
     distance = abs(home[0] - point[0]) + abs(home[2] - point[2])
     if stand is None and names <= PORTAL_TYPES and distance == 1 and home[1] == point[1] - 1:
         floor = await route.probe.block(snap, home, renewed=renewed)
@@ -654,7 +648,7 @@ async def portal_step_safe(route, snap, point, names, *, jump=False, renewed=Fal
 
 async def dismantle(route, snap, inv, bag):
     record = route.state["portals"].get("nether") or {}
-    home = cell(snap.pos)
+    home = stand_cell(snap)
     if (await route.probe.block(snap, home, renewed=True)).get("name") in PORTAL_TYPES:
         return await leave_portal(route, snap, "先离开下界门再拆框")
     saved = route.state.get("salvage")
@@ -685,7 +679,7 @@ async def dismantle(route, snap, inv, bag):
         if len(remaining) < len(points):
             route.invalidate_nether_portal()
         for point in remaining:
-            if point == add(cell(snap.pos), dy=-1):
+            if point == add(stand_cell(snap), dy=-1):
                 continue
             if action := await route.dig(snap, bag, point, "obsidian", "obsidian",
                                         purpose="route_dismantle"):

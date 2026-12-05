@@ -9,7 +9,7 @@ from .achievement_rules import (ADVENTURE, ANCIENT, BLAZE, BREED_ANIMAL, BREW, B
                                 RESPAWN_ANCHOR, SLEEP, SPYGLASS_GHAST, WITHER_SKULL)
 from .inventory import FOOD_POINTS, FOOD_PRIORITY, stock
 from .strategy import RECIPES, SMELTS, action_key
-from .world import cell, stand_position
+from .world import stand_cell, stand_position
 
 CHESTS = {"chest", "trapped_chest"}
 DETECT_RADIUS = 12
@@ -164,7 +164,7 @@ async def visit_chest(route, snap, inv, bag, done, scores, armor_left, *,
     radius = DETECT_RADIUS if structure or search_bastion else ROUTE_RADIUS
     candidates = chest_candidates(route, snap, records, active, radius)
     if not candidates and search_bastion:
-        area = tuple(axis // BASTION_SCAN_CELL for axis in cell(snap.pos))
+        area = tuple(axis // BASTION_SCAN_CELL for axis in stand_cell(snap))
         if not route.probe.deferred("bastion_chest_scan", area):
             route.probe.defer("bastion_chest_scan", area, BASTION_SCAN_RETRY_SECONDS)
             for _, point in await route.hits(snap, CHESTS, DETECT_RADIUS):

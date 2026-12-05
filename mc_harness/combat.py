@@ -18,7 +18,7 @@ from .safety import (
     pursuit_reach,
 )
 from .strategy import DEFENSE_WEAPONS, action_key, retreat_edge, shield_action
-from .world import ARCHERS, cell, position, stand_position
+from .world import ARCHERS, position, stand_cell, stand_position
 
 MOB_TARGETS = ("zombie", "spider", "skeleton", "blaze", "wither_skeleton", "ghast", "enderman")
 RETREAT_MOVEMENT = {"sprint", "evade", "burst", "move", "surface_move"}
@@ -239,7 +239,7 @@ class Combat:
     def strike(self, snap, ident, limits, *, corner=False):
         return Action("attack", {"entity_id": ident, "chase": False, "feedback": True, "stop_on": [], **limits},
                       "死角原地反击" if corner else "原地攻击敌怪", "target_attack", emergency=corner,
-                      evidence=cell(snap.pos), target_entity=ident, purpose="retreat_counter" if corner else "")
+                      evidence=stand_cell(snap), target_entity=ident, purpose="retreat_counter" if corner else "")
 
     def incoming_shulker_bullet(self, snap):
         if (not snap.shulker_bullets or snap.pos is None or snap.hostiles_at is None
@@ -434,7 +434,7 @@ class Combat:
                     return replace(action, summary="横移躲避烈焰人火球")
 
     async def lateral_dodge(self, snap, impact, direction, ident, *, hold=None):
-        x, y, z = cell(snap.pos)
+        x, y, z = stand_cell(snap)
         ux, uz = direction
         px, _, pz = impact
         sx, _, sz = snap.pos
@@ -630,7 +630,7 @@ class Combat:
                 offhand = inventory.get("offhand") or snap.status.get("offhand") or {}
                 if offhand.get("name") != "shield" and count_items(inventory)["shield"]:
                     equip = Action("equip", {"item": "shield", "slot": "off-hand"}, "接战前把盾牌装备到副手",
-                                   "offhand", "shield", evidence=cell(snap.pos), target_entity=ident)
+                                   "offhand", "shield", evidence=stand_cell(snap), target_entity=ident)
                     if not self.probe.deferred(equip.name, action_key(equip)):
                         return equip
                 if (action.verify == "target_attack" and not self.guard_ready
@@ -644,7 +644,7 @@ class Combat:
 
     async def engage_ghast(self, snap, ident, target):
         if not self.active(snap):
-            if not (await self.probe.floor_check(snap, cell(snap.pos))).safe:
+            if not (await self.probe.floor_check(snap, stand_cell(snap))).safe:
                 return None
             self.target, self.target_name = ident, "ghast"
         flight = self.ghast_flight(snap, shooter=ident)
@@ -695,7 +695,7 @@ class Combat:
         return False
 
     async def engagement_step(self, snap, ident, target, kind):
-        origin = cell(snap.pos)
+        origin = stand_cell(snap)
         distance = self.target_distance(snap, ident, target)
         spacing = melee_spacing(kind)
         attack_only = kind in ATTACK_ONLY
@@ -764,7 +764,7 @@ class Combat:
         if self.target != ident:
             return
         if response.get("stop_reason") == "blocked_by_wall":
-            self.attack_stands.add(cell(snap.pos))
+            self.attack_stands.add(stand_cell(snap))
         hits = [hit for hit in response.get("hit_log", ()) if hit.get("entity_id") == self.target
                 and hit.get("dist", math.inf) < 3.2 and hit.get("occluded") is not True]
         if hits and (point := position(hits[-1].get("target_pos"))):

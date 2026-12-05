@@ -4,7 +4,7 @@ from .achievement_rules import add
 from .navigation import HORIZONTAL_RANGE, VERTICAL_RANGE, Terrain
 from .probe import CARDINAL
 from .strategy import interaction_stands
-from .world import cell, stand_position
+from .world import stand_cell, stand_position
 
 
 SURFACE_DIG = "route_surface_dig"
@@ -24,7 +24,7 @@ async def surface_dig(route, snap, point, block, item):
 
 async def find_surface_block(route, snap, types, radii, plan_block, *, search=None):
     """Prefer an immediate action or a route all the way to a usable stand."""
-    home = cell(snap.pos)
+    home = stand_cell(snap)
     floor = add(home, dy=-1)
     strategy = route.strategy
     mine_stands = strategy.mine_exit.mine_stands
@@ -89,7 +89,7 @@ async def find_surface_block(route, snap, types, radii, plan_block, *, search=No
 
 async def scout_surface(route, snap, inventory, bag, state):
     """Keep a safe heading or follow a checked route to an unvisited stand."""
-    home = cell(snap.pos)
+    home = stand_cell(snap)
     strategy = route.strategy
     mine_stands = strategy.mine_exit.mine_stands
     recent = set(route.probe.walked) | {home}

@@ -2,7 +2,7 @@ from collections import deque
 
 from .navigation import Terrain, adjacent_stands, protected_walk_cells
 from .probe import CARDINAL, FLOORS, opening_cells, wet_block
-from .world import cell
+from .world import cell, stand_cell
 
 MINE_DESCENT_STEPS = {"mine_descent", "passage_entry"}
 MINE_ENTRY_STEPS = MINE_DESCENT_STEPS | {"mine_approach"}
@@ -14,7 +14,7 @@ MINE_EXIT_FLOOR_REPAIR = "mine_exit_floor_repair"
 
 
 def at_mine_entrance(snap, entrance):
-    return (entrance is not None and snap.pos is not None and cell(snap.pos) == tuple(entrance)
+    return (entrance is not None and snap.pos is not None and stand_cell(snap) == tuple(entrance)
             and snap.status.get("on_ground") and not snap.status.get("in_water")
             and not snap.status.get("submerged"))
 
@@ -38,7 +38,7 @@ class MineExit:
             self.inside = False
             self.reset_direct_return()
         elif snap.pos is not None:
-            home = cell(snap.pos)
+            home = stand_cell(snap)
             if home != self.entrance and (home in self.mine_stands or home in passage_rooms):
                 self.inside = True
         return self.inside
@@ -81,7 +81,7 @@ class MineExit:
                 or not snap.status.get("on_ground") or snap.status.get("in_water")
                 or snap.status.get("submerged")):
             return None
-        origin = cell(snap.pos)
+        origin = stand_cell(snap)
         steps = self.walk_steps(origin, action)
         if not steps:
             return None

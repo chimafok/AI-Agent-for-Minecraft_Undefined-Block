@@ -1563,44 +1563,40 @@ class AchievementRouteTests(unittest.IsolatedAsyncioTestCase):
         self.world.set((x * 2, y, z * 2), "stone")
         self.assertFalse(await self.route.precheck(action, snap))
 
-    async def test_stage_six_requires_mining_lapis_before_obsidian(self):
+    async def test_stage_six_uses_lapis_inventory_before_obsidian(self):
         snap = self.snapshot()
         self.route.state["stage"] = 5
         inventory = {"armor": {slot: {"name": item} for slot, _, item in DIAMOND_ARMOR},
                      "offhand": {"name": "shield"}}
         bag = Counter(iron_pickaxe=1, diamond_pickaxe=2, diamond_sword=1, diamond=2, bucket=2,
                       lapis_lazuli=1)
-        lapis = Action("dig", {}, "采青金石", "break_block", "lapis_lazuli", block="deepslate_lapis_ore")
         obsidian = Action("dig", {}, "采黑曜石", "break_block", "obsidian", block="obsidian")
-        self.strategy.gather = AsyncMock(return_value=lapis)
+        self.strategy.gather = AsyncMock()
         with patch("mc_harness.achievement_route.liquids", new=AsyncMock(return_value=obsidian)) as liquids_plan:
             choices = await self.route.candidates(snap, inventory, bag, {LAVA_BUCKET}, {}, 600)
-            self.assertEqual(choices[0][1], lapis)
+            self.assertEqual(choices[0][1], obsidian)
             self.assertEqual(self.route.state["stage"], 6)
-            self.strategy.gather.assert_awaited_once_with(snap, inventory, bag, "lapis_lazuli", pick_up=False)
+            self.strategy.gather.assert_not_awaited()
+            self.strategy.need.assert_not_awaited()
+            liquids_plan.assert_awaited_once()
+
+            liquids_plan.reset_mock()
+            bag["lapis_lazuli"] = 0
+            pickup = Action("move_to", {}, "拾取青金石", "gain", "lapis_lazuli")
+            self.strategy.need.side_effect = None
+            self.strategy.need.return_value = pickup
+            choices = await self.route.candidates(snap, inventory, bag, {LAVA_BUCKET}, {}, 600)
+            self.assertEqual(choices[0][1], pickup)
+            self.strategy.need.assert_awaited_once_with(snap, inventory, bag, "lapis_lazuli", 1)
             liquids_plan.assert_not_awaited()
 
             retreat = Action("move_to", {}, "沿已走過的礦道找礦", "move", evidence=(0, 65, 0))
-            self.strategy.gather.return_value = None
+            self.strategy.need.return_value = None
             self.route.scout = AsyncMock(return_value=retreat)
             choices = await self.route.candidates(snap, inventory, bag, {LAVA_BUCKET}, {}, 600)
             self.assertEqual(choices[0][1], retreat)
             self.route.scout.assert_awaited_once_with(snap, surface=True, inventory=inventory, bag=bag)
-
-            await self.route.note_confirmed(Action("move_to", {}, "拾取青金石", "gain", "lapis_lazuli"))
-            self.assertNotIn("lapis_mined_for_obsidian", self.route.state)
-            await self.route.note_confirmed(lapis)
-            self.assertTrue((await self.journal.achievement_checkpoint())["lapis_mined_for_obsidian"])
-
-            bag["lapis_lazuli"] = 0
-            await self.route.candidates(snap, inventory, bag, {LAVA_BUCKET}, {}, 600)
-            self.strategy.need.assert_awaited_once_with(snap, inventory, bag, "lapis_lazuli", 1)
             liquids_plan.assert_not_awaited()
-
-            bag["lapis_lazuli"] = 1
-            choices = await self.route.candidates(snap, inventory, bag, {LAVA_BUCKET}, {}, 600)
-            self.assertEqual(choices[0][1], obsidian)
-            liquids_plan.assert_awaited_once()
 
     async def test_stage_six_waits_for_fourteen_obsidian_before_starting_portal(self):
         snap = self.snapshot()
@@ -1874,12 +1870,29 @@ class AchievementRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await executor.precheck(action, snap))
 
     async def test_fishing_aims_at_the_surface_with_water_in_front_of_the_target(self):
-        snap = self.snapshot()
+        snap = self.snapshot(pos=(3.7, 64, .5))
         self.world.set((4, 63, 0), "water", level=0)
         self.world.set((5, 63, 0), "water", level=0)
         action = await fish(self.route, snap, {}, Counter(fishing_rod=1), False)
         self.assertEqual(action.evidence, (5, 63, 0))
         self.assertEqual(action.args["target"], {"pos": [5.5, 64, .5]})
+
+    async def test_fishing_walks_to_the_dry_block_next_to_water_before_casting(self):
+        inland = self.snapshot(move_to_require_full_path=True, move_to_allow_water=True)
+        for x in (4, 5):
+            self.world.set((x, 62, 0), "water", level=0)
+            self.world.set((x, 63, 0), "air")
+        bag = Counter(fishing_rod=1)
+
+        self.assertIsNone(await fish(self.route, inland, {}, bag, False))
+        action = await fish(self.route, inland, {}, bag, False, proactive=True)
+        self.assertEqual((action.name, action.route["goal"]), ("move_to", (3, 64, 0)))
+        self.assertNotIn("allow_water", action.args)
+
+        bank = self.snapshot(pos=stand_position(action.route["goal"]))
+        action = await fish(self.route, bank, {}, bag, False)
+        self.assertEqual((action.name, action.evidence), ("use_item", (5, 62, 0)))
+        self.assertEqual(action.args["target"], {"pos": [5.5, 63, .5]})
 
     async def test_lodestone_confirms_server_advancement_without_inventory_delta(self):
         snap = self.snapshot()

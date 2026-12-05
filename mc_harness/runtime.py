@@ -20,7 +20,7 @@ from .safety import (
 )
 from .mine_exit import MINE_EXIT_FLOOR_REPAIR, MINE_SUPPLY_RETURN, at_mine_entrance
 from .strategy import DIAMOND_GOALS, LABELS, RECIPES, ROUTES, STAIR_BLOCKS, Strategy, action_key, retreat_edge
-from .world import cell
+from .world import stand_cell
 
 SCORE_TABLE = json.loads(Path(__file__).with_name("score_v2.json").read_text(encoding="utf-8"))
 AUTH_ERRORS = {"invalid_credentials", "no_profile", "auth_error"}
@@ -226,7 +226,7 @@ class Runtime:
                     and held.expires - time.monotonic() > 0.15):
                 end = held.action.evidence
                 dx, dy, dz = retreat_edge(held.origin, end)[1]
-                x, y, z = cell(snap.pos)
+                x, y, z = stand_cell(snap)
                 ahead = (end[0] - x) * dx + (end[2] - z) * dz
                 if (not dy and y == end[1] and abs(dx) + abs(dz) == 1 and 0 <= ahead <= 5
                         and (x - end[0]) * dz == (z - end[2]) * dx
@@ -286,6 +286,29 @@ class Runtime:
         if not observer.usable(latest) or latest.scope != snap.scope or latest.status.get("busy") is not None:
             return None, ()
         return latest, combat.threats(latest)
+
+    async def wait_for_equipped_weapon(self, snap, weapon, serial, deadline):
+        observer, combat = self.observer, self.combat
+        equipped_at = observer.clock()
+
+        def ready_or_unsafe(latest):
+            status = latest.status
+            held = (status.get("held") or {}).get("name")
+            if latest.at >= equipped_at and (held == weapon or "held" not in status):
+                return True
+            return (immediate_danger(latest, self.probe, combat)
+                    or combat.must_retreat(latest, combat.threats(latest), weapon=weapon))
+
+        was_polling = observer.combat_polling
+        observer.poll_combat(True)
+        observer.wake_status.set()
+        try:
+            async with asyncio.timeout(min(0.3, deadline - time.monotonic())):
+                await observer.wait_until_unsafe(snap.scope, serial, ready_or_unsafe)
+        except TimeoutError:
+            pass
+        finally:
+            observer.poll_combat(was_polling)
 
     async def perform_bow_defense(self, shot, snap, inventory, deadline):
         combat, executor = self.combat, self.executor
@@ -371,6 +394,8 @@ class Runtime:
             tasks.append(asyncio.create_task(self.probe.scan_cube(observer)))
         outcome = "时间到"
         inventory = {}
+        food_supply_in_progress = False
+        prepared_weapon_scope = None
         noticed_diamonds = set()
         boots_diamonds_needed = RECIPES["diamond_boots"][1]["diamond"] if self.goal == "diamond_boots" else 0
         last_diamond_count = None
@@ -381,7 +406,7 @@ class Runtime:
             if self.route:
                 async def advise_overworld(snap, options, bag, needed, work):
                     prompt = (f"主世界第 8 步卡住。未完成：{', '.join(sorted(needed))}。"
-                              f"当前位置：{cell(snap.pos)}，白天：{snap.status.get('is_day')}。"
+                              f"当前位置：{stand_cell(snap)}，白天：{snap.status.get('is_day')}。"
                               f"已查位置：{work['visited'][-12:]}。卡住原因：{work['blocked_reason']}。"
                               f"上一动作结果：{work.get('last_result')}。本轮已尝试：{work['round']['attempted'][-8:]}。"
                               "选择下一次安全侦察的方向。")
@@ -397,7 +422,7 @@ class Runtime:
             if self.probe.cube_batch and not self.goal_mob:
                 await self.journal.event("矿物扫描", 接口="get_block", 范围="25×25×25",
                                          模式="按需", 每批上限=self.probe.cube_batch)
-            while time.monotonic() < deadline:
+            while time.monotonic() < deadline or food_supply_in_progress:
                 for task in tasks:
                     if task.done():
                         task.result()
@@ -473,6 +498,32 @@ class Runtime:
                     if current is None:
                         continue
                     serial = observer.danger
+                    if time.monotonic() >= deadline:
+                        if (not food_supply_in_progress or combat.retreating
+                                or danger(current, self.probe, threats=threats)
+                                or combat.incoming_shulker_bullet(current)):
+                            break
+                        if not executor.can_start_supply(current):
+                            await self.report_wait("等待继续补给", current)
+                            await asyncio.sleep(0.15)
+                            continue
+                        self.strategy.food_reserves = {}
+                        supply = await self.plan_while_safe(
+                            current, serial, self.strategy.supplies(
+                                current, inventory, bag, achievement_route=self.route, search=not mine_return))
+                        if supply is None:
+                            if not self.strategy.waiting_for_food:
+                                break
+                            await self.report_wait(self.strategy.blocked_reason or "等待补给完成", current)
+                            await asyncio.sleep(0.15)
+                            continue
+                        if self.route:
+                            await self.route.save()
+                        await self.report_decision("补给", supply, "规则")
+                        result = await executor.perform(supply, current, inventory, deadline, expected_danger=serial)
+                        if result != "success":
+                            await asyncio.sleep(0.2)
+                        continue
                     combat.update_equipment(current, inventory)
                     planned_attack = None
                     must_retreat = combat.must_retreat(current, threats)
@@ -594,17 +645,19 @@ class Runtime:
                                 await asyncio.sleep(0.05)
                             continue
                         emergency = RANGED_DANGER
-                    if emergency in HOSTILE_REASONS and must_retreat:
+                    if emergency in HOSTILE_REASONS and must_retreat and current.scope != prepared_weapon_scope:
                         weapon = combat.prepare_weapon(current, threats, bag)
                         if weapon:
                             await self.report_decision("接战准备", weapon, "规则")
                             result = await executor.perform(weapon, current, inventory, deadline)
                             if result == "success":
-                                await observer.status_after(current.scope, observer.clock())
+                                prepared_weapon_scope = current.scope
+                                await self.wait_for_equipped_weapon(current, weapon.item, serial, deadline)
                                 continue
                             if result not in {"failed", "blocked"}:
                                 await asyncio.sleep(0.04)
                                 continue
+                    prepared_weapon_scope = None
                     if emergency:
                         if planner:
                             planner.recent_steps.clear()
@@ -615,7 +668,7 @@ class Runtime:
                             observer.poll_combat(True)
                             combat.start_retreat(threats)
                             if emergency in HOSTILE_REASONS:
-                                self.probe.defer("avoid_return", cell(current.pos), 35)
+                                self.probe.defer("avoid_return", stand_cell(current), 35)
                             action = await combat.retreat_action(current, inventory, emergency)
                         if action and not self.probe.deferred(action.name, action_key(action)):
                             if executor.can_keep_moving(action):
@@ -722,6 +775,7 @@ class Runtime:
                                     current, serial, self.strategy.supplies(current, inventory, bag, search=False)))):
                             action = supply
                         if action:
+                            food_supply_in_progress = action.food_supply
                             objective = "补给" if action.food_supply else "返回矿洞入口"
                             await self.report_decision(objective, action, "规则")
                             result = await executor.perform(action, current, inventory, deadline, expected_danger=serial)
@@ -773,7 +827,7 @@ class Runtime:
                             await self.journal.event("目标入包", 物品=self.goal, 数量=quantity)
                         break
                     if remaining <= 0:
-                        break
+                        continue
                     if planner:
                         await planner.refresh(current, self.completed, remaining, bag)
                         if planner.loop and executor.held_movement:
@@ -781,23 +835,25 @@ class Runtime:
                             continue
                     compare_advancements = (planner is not None and not (self.route or self.goal or self.advancement)
                                             and self.progress_scope == current.scope)
+                    timed_planning = stage_eight or (self.route and self.route.state["stage"] == 9)
                     work = self.strategy.candidates(
                         current, inventory, self.completed, self.points, goal=self.goal,
                         advancement=self.advancement, elapsed=time.time() - start, remaining=remaining,
                         compare_mining_targets=self.goal is not None and self.advisor is not None,
                         preferred_advancement=planner.preferred_advancement if planner else None,
                         compare_advancements=compare_advancements, shared_iron=planner.shared_iron if planner else 0,
-                        achievement_route=self.route, allow_supplies=executor.can_start_supply(current))
+                        achievement_route=self.route, allow_supplies=executor.can_start_supply(current),
+                        task_deadline=deadline if timed_planning else None)
                     try:
-                        if stage_eight or (self.route and self.route.state["stage"] == 9):
-                            work = asyncio.wait_for(work, max(0, deadline - time.monotonic()))
                         candidates = await self.plan_while_safe(current, serial, work)
                     except TimeoutError:
                         if time.monotonic() >= deadline:
-                            break
+                            continue
                         raise
                     if candidates is None:
                         continue
+                    food_supply_in_progress = (candidates[0].action.food_supply if candidates
+                                               else self.strategy.waiting_for_food)
                     if self.route:
                         await self.route.save()
                     if planner and (candidates or not stage_eight):
@@ -833,7 +889,7 @@ class Runtime:
                     departure = selected.action
                     mining = departure.name == "dig" and departure.block in STAIR_BLOCKS
                     crafting = departure.name == "craft"
-                    if (not departure.emergency
+                    if (time.monotonic() < deadline and not departure.emergency
                             and departure.purpose not in {"recover_station", "workstation_approach",
                                                           MINE_SUPPLY_RETURN}
                             and (mining or crafting or departure.verify in {"move", "sprint", "evade"})
@@ -849,7 +905,7 @@ class Runtime:
                         continue
                     await self.report_decision(selected.objective, selected.action, source)
                     action_deadline = deadline
-                    if stage_eight and self.route.state["stage"] == 8:
+                    if stage_eight and self.route.state["stage"] == 8 and not selected.action.food_supply:
                         window = self.route.state.get("overworld_work", {}).get("round")
                         if window and selected.action.verify != "route_wake":
                             action_deadline = min(deadline, time.monotonic() + window["until"] - time.time())

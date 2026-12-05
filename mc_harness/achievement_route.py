@@ -41,7 +41,6 @@ from .achievement_portals import (
     first_round_trip,
     lava_bucket_surfaces,
     liquids,
-    low_floor_landing,
     observe_crossing,
     portal_exit_floor,
     portal_step_safe,
@@ -49,12 +48,11 @@ from .achievement_portals import (
     sources,
 )
 from .inventory import FOOD_POINTS
-from .minerals import MINERAL_TARGETS
 from .navigation import Terrain, dry_air
 from .probe import AIR, CARDINAL, FALLING_BLOCKS, HAZARDS, WATER, ray_cells, solid_ground, thin_snow, wet_block
 from .strategy import STAIR_ROCK, Candidate, MiningPassage, action_key, has_shield, interaction_stands
 from .surface_search import SURFACE_DIG
-from .world import cell, position, stand_position
+from .world import cell, low_floor_landing, position, stand_cell, stand_position
 
 OVERWORLD_ROUND_SECONDS = 90
 OVERWORLD_RECHECK_SECONDS = 10
@@ -207,11 +205,6 @@ class AchievementRoute:
             await self.save()
 
     async def note_confirmed(self, action):
-        if (self.state.get("stage") == 6 and not self.state.get("lapis_mined_for_obsidian")
-                and action.name == "dig" and action.item == "lapis_lazuli"
-                and action.block in MINERAL_TARGETS["lapis_lazuli"][0]):
-            self.state["lapis_mined_for_obsidian"] = True
-            await self.save()
         if (action.verify == "route_pour" and action.args.get("item") == "water_bucket"
                 and list(action.evidence) == self.state.get("water_placement")):
             self.state["water_poured_at"] = time.time()
@@ -256,7 +249,7 @@ class AchievementRoute:
                 return False
         if action.purpose == SURFACE_DIG:
             above = await self.dig_site(snap, point, action.block, renewed=True)
-            if (point == add(cell(snap.pos), dy=-1) or above is None
+            if (point == add(stand_cell(snap), dy=-1) or above is None
                     or (action.block != "snow" and above.get("name") == "snow")
                     or not await self.strategy.work_block_reachable(snap, point, renewed=True)):
                 return False
@@ -277,7 +270,7 @@ class AchievementRoute:
             if action.args.get("item") == "bucket" and name in {"water", "lava"}:
                 if str((block.get("properties") or {}).get("level")) != "0":
                     return False
-                if name == "lava" and (not await self.probe.underground_cover(snap, cell(snap.pos))
+                if name == "lava" and (not await self.probe.underground_cover(snap, stand_cell(snap))
                                        or not await self.probe.underground_cover(snap, point, renewed=True)):
                     return False
                 if name == "lava":
@@ -302,7 +295,7 @@ class AchievementRoute:
                     and await self.strategy.work_block_reachable(snap, point, renewed=True)
                     and snap.status.get("health", 0) >= 12)
         if action.verify == "route_fish":
-            return (await self.probe.floor_check(snap, cell(snap.pos))).safe
+            return (await self.probe.floor_check(snap, stand_cell(snap))).safe
         return None
 
     async def verify(self, action, before, receipt, snap, observer, observed_after):
@@ -387,7 +380,7 @@ class AchievementRoute:
     async def underground_lava(self, snap, bag, done):
         if not bag["bucket"] or LAVA_BUCKET in done or self.state.get("lava_banked"):
             return None
-        if not await self.probe.underground_cover(snap, cell(snap.pos)):
+        if not await self.probe.underground_cover(snap, stand_cell(snap)):
             self.state.pop("underground_lava_sources", None)
             return None
         if "underground_lava_sources" not in self.state:
@@ -407,7 +400,7 @@ class AchievementRoute:
         return None
 
     async def search_mine_for_lava(self, snap, inv, bag, done):
-        home = cell(snap.pos)
+        home = stand_cell(snap)
         if not await self.probe.underground_cover(snap, home):
             entrance = self.strategy.mine_exit.entrance
             if entrance and home != entrance:
@@ -438,7 +431,7 @@ class AchievementRoute:
         return None
 
     async def scout(self, snap, toward=None, *, surface=False, inventory=None, bag=None, direction=None, avoid=()):
-        home = cell(snap.pos)
+        home = stand_cell(snap)
         # Walk in the observed bearing in verified segments, using local detours when needed.
         if toward:
             tx, tz = toward
@@ -534,13 +527,11 @@ class AchievementRoute:
                 stage = self.state["stage"]
                 if stage < 6:
                     return choices
-            if not self.state.get("lapis_mined_for_obsidian"):
-                action = await self.strategy.gather(snap, inv, bag, "lapis_lazuli", pick_up=False)
+            if not bag["lapis_lazuli"]:
+                action = await self.need(snap, inv, bag, "lapis_lazuli")
                 if not action and not self.strategy.waiting_for_furnace:
                     action = await self.scout(snap, surface=True, inventory=inv, bag=bag)
-                return self.choice("第 6 步 先开采青金石", action)
-            if not bag["lapis_lazuli"]:
-                return self.choice("第 6 步 收集青金石", await self.need(snap, inv, bag, "lapis_lazuli"))
+                return self.choice("第 6 步 收集青金石", action)
             if not any(bag[item] for item in ("bucket", "water_bucket", "lava_bucket")):
                 return self.choice("第 6 步 补齐取水工具", await self.need(snap, inv, bag, "bucket"))
             if side := await liquids(self, snap, inv, bag, done, opportunistic=False):
@@ -587,7 +578,7 @@ class AchievementRoute:
         if not action and self.mob:
             return []
         if not action and not self.strategy.waiting_for_furnace:
-            action = (await self.strategy.retreat_in_mine(snap) if cell(snap.pos) in self.strategy.passage_rooms else None)
+            action = (await self.strategy.retreat_in_mine(snap) if stand_cell(snap) in self.strategy.passage_rooms else None)
             action = action or await self.strategy.change_mining_stand(snap) or await self.scout(snap)
         return self.choice(f"第 {self.state['stage']} 步 装备主线", action)
 
@@ -660,7 +651,7 @@ class AchievementRoute:
         if abs(abs(dx) - abs(dz)) < .5:
             return False
         head = add(point, 1 if dx > 0 else -1, 0, 0) if abs(dx) > abs(dz) else add(point, 0, 0, 1 if dz > 0 else -1)
-        if cell(snap.pos) in {point, head}:
+        if stand_cell(snap) in {point, head}:
             return False
         for part in (point, head):
             if not self.probe.inside(snap, part):
@@ -804,7 +795,7 @@ class AchievementRoute:
         return above
 
     async def dig(self, snap, bag, point, block, item, *, nearby=False, tier=4, purpose="", renewed=False):
-        if point == add(cell(snap.pos), dy=-1):
+        if point == add(stand_cell(snap), dy=-1):
             return None
         if await self.dig_site(snap, point, block, purpose=purpose, renewed=renewed) is None:
             return None
@@ -856,7 +847,7 @@ class AchievementRoute:
         if final and (not needed or work["rounds"] >= OVERWORLD_STALLED_ROUNDS):
             return []
         now = time.time()
-        home = list(cell(snap.pos))
+        home = list(stand_cell(snap))
         if home not in work["visited"]:
             work["visited"].append(home)
         if not needed:

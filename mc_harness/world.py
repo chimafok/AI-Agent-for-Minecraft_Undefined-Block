@@ -13,6 +13,7 @@ ARROW_PRESSURE_SECONDS = 4.5
 ARCHERS = {"skeleton", "stray", "bogged", "pillager", "parched"}
 HOSTILE_SCAN_TYPES = ["hostile", "ghast", "phantom", "hoglin", "magma_cube", "slime", "shulker", "shulker_bullet"]
 ARROW_FLIGHT_MAX_AGE = 0.70
+LOW_FLOOR_HEIGHTS = {"soul_sand": 0.875}
 RANGED_TIMING_MAX_AGE = 8.0
 
 
@@ -25,6 +26,35 @@ def position(value):
 
 def cell(pos):
     return tuple(map(math.floor, pos))
+
+
+def low_floor_landing(pos, stand, floor):
+    height = LOW_FLOOR_HEIGHTS.get(floor)
+    return (pos is not None and height is not None and cell(pos)[::2] == stand[::2]
+            and abs(pos[1] - (stand[1] - 1 + height)) <= 0.06)
+
+
+def status_cell(status, pos=None):
+    pos = position(status.get("pos")) if pos is None else pos
+    if pos is None:
+        return None
+    feet = cell(pos)
+    if status.get("on_ground") is True and (floor := status.get("low_floor")):
+        x, y, z = feet
+        stand = (x, y + 1, z)
+        if low_floor_landing(pos, stand, floor):
+            return stand
+    return feet
+
+
+def stand_cell(snap):
+    return status_cell(getattr(snap, "status", {}), snap.pos)
+
+
+def recorded_stand(before):
+    if stand := before.get("stand"):
+        return tuple(stand)
+    return status_cell(before)
 
 
 def stand_position(point):
@@ -252,6 +282,8 @@ class Observer:
             except GameError as exc:
                 status, error = {}, exc.code
             if session == self.api.session and self.api.token:
+                status = await self.check_low_floor(status)
+            if session == self.api.session and self.api.token:
                 self.error = error
                 self.publish(status, stamp)
             held = status.get("held_controls") or {}
@@ -264,6 +296,24 @@ class Observer:
             except TimeoutError:
                 pass
             self.wake_status.clear()
+
+    async def check_low_floor(self, status):
+        pos = position(status.get("pos"))
+        if (pos is None or status.get("on_ground") is not True or status.get("in_vehicle")
+                or status.get("in_water") or status.get("submerged") or status.get("in_lava")):
+            return status
+        x, y, z = cell(pos)
+        if not any(abs(pos[1] - y - height) <= 0.06 for height in LOW_FLOOR_HEIGHTS.values()):
+            return status
+        try:
+            async with asyncio.timeout(self.interval):
+                block = await self.api.observe("get_block", {"pos": [x, y, z]})
+        except (GameError, TimeoutError):
+            return status
+        name = block.get("name")
+        if low_floor_landing(pos, (x, y + 1, z), name):
+            return {**status, "low_floor": name}
+        return status
 
     async def refresh_hostiles(self, snap):
         stamp = self.clock()

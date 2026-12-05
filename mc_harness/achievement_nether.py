@@ -10,7 +10,7 @@ from .achievement_rules import (ANCIENT, BASTION, BLAZE, DIAMOND_ARMOR, FORTRESS
 from .actions import Action
 from .probe import CARDINAL, TYPED_SCAN_MAX_RADIUS
 from .strategy import MiningPassage, action_key
-from .world import cell
+from .world import cell, stand_cell
 
 TEMPLATE = NETHERITE_TEMPLATE
 BASTION_BLOCKS = {"polished_blackstone_bricks", "cracked_polished_blackstone_bricks",
@@ -95,7 +95,7 @@ def remember_structure_sites(route, snap, structures, work):
 
 async def advance_structure_passage(route, snap, inv, bag, work, *, toward=None):
     strategy = route.strategy
-    home = cell(snap.pos)
+    home = stand_cell(snap)
     x, y, z = home
     if y != STRUCTURE_SEARCH_Y:
         distances = strategy.mine_exit.distances(home)
@@ -219,7 +219,7 @@ async def explore_nether(route, snap, inv, bag, done, scores, remaining):
         return []
 
     route.state["nether_entered"] = True
-    home = cell(snap.pos)
+    home = stand_cell(snap)
     if can_return(inv, bag, done):
         # Bring available blocks for copying the acquired template in the Overworld.
         required = max(0, len(missing_armor(inv, bag)) - bag[TEMPLATE])

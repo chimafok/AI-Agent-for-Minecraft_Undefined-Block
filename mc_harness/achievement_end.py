@@ -3,7 +3,7 @@ import math
 import time
 from itertools import product
 from .actions import Action
-from .world import cell
+from .world import cell, stand_cell
 from .achievement_rules import CITY_BLOCKS, ELYTRA, END_CITY, ENTER_END, STRONGHOLD, add
 from .achievement_portals import portal_travel
 
@@ -67,7 +67,7 @@ async def stronghold(route, snap, inv, bag, done, scores):
     if time.time() - state.setdefault("stronghold_started", time.time()) > 1200:
         state["stage"] = 13
         return None
-    if (route.strategy.mine_exit.entrance and cell(snap.pos) in route.strategy.passage_rooms
+    if (route.strategy.mine_exit.entrance and stand_cell(snap) in route.strategy.passage_rooms
             and not state.get("last_frame_scan")):
         return await route.strategy.return_to_mine_entrance(snap, bag)
     surveyed = state.get("last_frame_scan")
@@ -84,7 +84,7 @@ async def stronghold(route, snap, inv, bag, done, scores):
             if not await route.strategy.work_block_reachable(snap, point):
                 return (await route.strategy.move_toward(snap, point, "走向末地门房间", detour=True, work_block=True)
                         or await route.strategy.plan_mining_approach(snap, inv, bag, [point]))
-            state["stronghold_entry"] = list(cell(snap.pos))
+            state["stronghold_entry"] = list(stand_cell(snap))
             if STRONGHOLD in scores and STRONGHOLD not in done:
                 # A reachable frame can still be outside the structure boundary.
                 if action := await route.strategy.move_toward(snap, point, "实际进入要塞", detour=True):
@@ -122,7 +122,7 @@ async def stronghold(route, snap, inv, bag, done, scores):
                              (snap.pos[0] - origin[0]) * direction[1] -
                              (snap.pos[2] - origin[2]) * direction[0]) >= 20))
     if throw and bag["ender_eye"] > 12 and snap.status.get("on_ground") and not snap.status.get("in_water"):
-        if route.strategy.mine_exit.entrance and cell(snap.pos) in route.strategy.passage_rooms:
+        if route.strategy.mine_exit.entrance and stand_cell(snap) in route.strategy.passage_rooms:
             return await route.strategy.return_to_mine_entrance(snap, bag)
         return Action("use_item", {"item": "ender_eye"}, "投掷末影之眼并记录方位", "route_eye", "ender_eye")
     valid = [eye for eye in eyes if eye["bearing"] is not None]

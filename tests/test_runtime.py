@@ -215,48 +215,66 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_equips_a_carried_weapon_before_engaging_a_lone_hostile(self):
         class EncounterWorld(DemoWorld):
-            def __init__(self):
+            def __init__(self, weapon_status_lag):
                 super().__init__()
                 self.blocks.clear()
                 self.held = "diamond_pickaxe"
                 self.bag.update(diamond_pickaxe=1, diamond_sword=1)
-                self.attacked = asyncio.Event()
-                self.mob = {"id": 7, "name": "zombie", "pos": [3.55, 64, 0.5], "dist": 3.05}
+                self.weapon_status_lag = weapon_status_lag
+                self.weapon_status_reads = 0
+                self.reacted = asyncio.Event()
+                self.mob = {"id": 7, "name": "spider", "pos": [3.55, 64, 0.5], "dist": 3.05}
 
             async def __call__(self, request):
                 if request.url.path.endswith("/status"):
+                    held = self.held
+                    if held == "diamond_sword":
+                        self.weapon_status_reads += 1
+                        if self.weapon_status_lag is None or self.weapon_status_reads <= self.weapon_status_lag:
+                            held = "diamond_pickaxe"
                     return self.ok(ready=self.online, alive=self.online, dimension="overworld", pos=self.pos,
-                                   health=20, food=20, on_ground=True, held={"name": self.held},
+                                   health=20, food=20, on_ground=True, held={"name": held},
                                    nearest_hostile=self.mob)
                 if request.url.path.endswith("/get_entities"):
                     return self.ok(entities=[self.mob])
                 if request.url.path.endswith("/attack"):
                     params = json.loads(request.content)
                     self.calls.append(("attack", params))
-                    self.attacked.set()
+                    self.reacted.set()
                     return self.ok(hits=1, hit_log=[{"entity_id": self.mob["id"], "dist": 3.05,
                                                      "target_pos": self.mob["pos"]}])
                 return await super().__call__(request)
 
-        world = EncounterWorld()
-        with tempfile.TemporaryDirectory() as directory:
-            journal = Journal(Path(directory) / "game.sqlite3", "encounter", live_log=lambda *_: None)
-            await journal.initialize()
-            start, finish = await journal.open_run(time.time(), 15, {})
-            async with GameClient("http://demo/api/v1", "demo", "demo", transport=httpx.MockTransport(world)) as api:
-                runtime = Runtime(api, Observer(api, interval=0.025), Probe(api), journal,
-                                  competition_route=True, logger=None)
-                task = asyncio.create_task(runtime.run(start, finish))
-                try:
-                    await asyncio.wait_for(world.attacked.wait(), 6)
-                finally:
-                    task.cancel()
-                    await asyncio.gather(task, return_exceptions=True)
+        for lag in (0, 4, None):
+            with self.subTest(weapon_status_lag=lag), tempfile.TemporaryDirectory() as directory:
+                world = EncounterWorld(lag)
+                journal = Journal(Path(directory) / "game.sqlite3", "encounter", live_log=lambda *_: None)
+                await journal.initialize()
+                start, finish = await journal.open_run(time.time(), 15, {})
+                async with GameClient("http://demo/api/v1", "demo", "demo", transport=httpx.MockTransport(world)) as api:
+                    runtime = Runtime(api, Observer(api, interval=0.025), Probe(api), journal,
+                                      competition_route=True, logger=None)
 
-        combat = [(name, args) for name, args in world.calls if name in {"equip", "attack", "move_to"}]
-        self.assertEqual([name for name, _ in combat], ["equip", "attack"])
-        self.assertEqual(combat[0][1], {"item": "diamond_sword", "slot": "hand"})
-        self.assertEqual(combat[1][1]["entity_id"], 7)
+                    def signal_retreat(*_):
+                        world.reacted.set()
+
+                    with patch.object(runtime.combat, "retreat_action", side_effect=signal_retreat) as retreat:
+                        task = asyncio.create_task(runtime.run(start, finish))
+                        try:
+                            await asyncio.wait_for(world.reacted.wait(), 6)
+                        finally:
+                            task.cancel()
+                            await asyncio.gather(task, return_exceptions=True)
+
+                    combat = [(name, args) for name, args in world.calls if name in {"equip", "attack", "move_to"}]
+                    self.assertEqual(combat[0], ("equip", {"item": "diamond_sword", "slot": "hand"}))
+                    if lag is None:
+                        self.assertEqual(len(combat), 1)
+                        retreat.assert_awaited_once()
+                    else:
+                        self.assertEqual([name for name, _ in combat], ["equip", "attack"])
+                        self.assertEqual(combat[1][1]["entity_id"], 7)
+                        retreat.assert_not_awaited()
 
     async def test_retreat_checks_mining_shelter_before_starting(self):
         class MineWorld(DemoWorld):
@@ -1579,6 +1597,79 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(strategy.mining_passage)
         self.assertTrue(strategy.passage_walk_allowed(landing, home))
         self.assertIn(older, strategy.passage_air)
+
+    async def test_nether_passage_reuses_solid_walls_and_clears_obstructions(self):
+        home, landing, roots = (0, 64, 0), (1, 63, 0), (1, 64, -1)
+        headspace = (1, 64, 0)
+        blocks = {
+            home: "air", (0, 65, 0): "air", headspace: "soul_sand", (1, 65, 0): "air",
+            (1, 63, 1): "warped_wart_block", (1, 64, 1): "nether_wart_block",
+            (1, 62, 0): "shroomlight", landing: "warped_nylium", roots: "warped_roots",
+        }
+
+        async def observe(name, args):
+            self.assertEqual(name, "get_block")
+            return {"name": blocks.get(tuple(args["pos"]), "netherrack")}
+
+        api = SimpleNamespace(session=1, observe=observe)
+        observer = Observer(api)
+        observer.publish({"pos": stand_position(home), "dimension": "nether", "on_ground": True})
+        snap = observer.latest
+        probe = Probe(api)
+        probe.enter(snap)
+        strategy = Strategy(api, probe, enclosed_mining=True)
+        step = MiningPassage(home, landing)
+        bag = Counter(cobblestone=1, diamond_pickaxe=1)
+
+        for expected, point, updated in (("dig", roots, "air"), ("place", roots, "cobblestone"),
+                                         ("dig", headspace, "air"), ("dig", landing, "air"),
+                                         ("move_to", landing, "air")):
+            action = await strategy.continue_mining_passage(snap, {}, bag, step=step)
+            self.assertIsNotNone(action)
+            self.assertEqual((action.name, action.evidence), (expected, point))
+            strategy.record_passage_action(action, snap.pos)
+            if action.name == "place":
+                bag[action.item] -= 1
+            blocks[point] = updated
+            probe.invalidate(point)
+
+    async def test_walk_reaches_soul_sand_and_continues_from_the_same_stand(self):
+        start, sand, next_stand = (0, 64, 0), (1, 64, 0), (2, 64, 0)
+        floors = {(0, 63, 0): "netherrack", (1, 63, 0): "soul_sand", (2, 63, 0): "netherrack"}
+
+        async def observe(name, args):
+            self.assertEqual(name, "get_block")
+            return {"name": floors.get(tuple(args["pos"]), "air")}
+
+        api = SimpleNamespace(session=1, observe=observe)
+        observer = Observer(api)
+        status = {"dimension": "nether", "on_ground": True, "ready": True, "alive": True}
+        observer.publish({**status, "pos": stand_position(start)})
+        snap = observer.latest
+        probe = Probe(api)
+        probe.enter(snap)
+        strategy = Strategy(api, probe)
+        executor = Executor(api, observer, probe, None, strategy)
+
+        action = await strategy.resource_route(snap, None, {sand}, "走过灵魂沙")
+        self.assertIsNotNone(action)
+        self.assertEqual((action.name, action.evidence), ("move_to", sand))
+        self.assertTrue(await executor.precheck(action, snap))
+        landing_status = {**status, "pos": (1.5, 63.9, 0.5)}
+        observer.publish({**landing_status, "on_ground": False})
+        self.assertFalse(executor.left_planned_movement(action, observer.latest))
+        self.assertFalse(await executor.verify(action, {"pos": snap.pos}, {}, snap, observer.latest.at))
+
+        observer.publish(await observer.check_low_floor(landing_status))
+        landed = observer.latest
+        self.assertEqual(landed.pos, (1.5, 63.9, 0.5))
+        self.assertFalse(executor.left_planned_movement(action, landed))
+        self.assertTrue(await executor.verify(action, {"pos": snap.pos}, {}, snap, landed.at))
+
+        onward = await strategy.resource_route(landed, None, {next_stand}, "继续走向下一个站位")
+        self.assertIsNotNone(onward)
+        self.assertEqual((onward.route["origin"], onward.evidence), (sand, next_stand))
+        self.assertTrue(await executor.precheck(onward, landed))
 
     async def test_confirmed_excavation_is_protected_before_entry_and_after_resume(self):
         home, landing, opening = (0, 64, 0), (1, 64, 0), (1, 64, 1)
@@ -5904,6 +5995,70 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((candidate.action.evidence, candidate.action.food_supply), (climb.evidence, True))
         strategy.climb_surface.assert_awaited_once_with(snap, {}, Counter(), (0, 41, 0), stand_goal=True)
         strategy.hunt.assert_not_awaited()
+
+    async def test_food_supply_continues_past_round_and_match_deadlines(self):
+        class FoodWorld(DemoWorld):
+            def __init__(self):
+                super().__init__()
+                self.food = 11
+                self.held = "iron_pickaxe"
+                self.bag[self.held] = 1
+                self.attack_started = None
+
+            async def __call__(self, request):
+                name = request.url.path.split("/api/v1/")[-1]
+                if name == "status":
+                    return self.ok(ready=self.online, alive=self.online, dimension="overworld", pos=self.pos,
+                                   health=20, food=self.food, busy=None, on_ground=True, in_water=False,
+                                   held_controls=None, blocking=False, using_item=None,
+                                   held={"name": self.held} if self.held else None)
+                if name == "attack":
+                    self.attack_started = time.time()
+                    await asyncio.sleep(max(0, self.finish - time.time()) + 0.02)
+                    self.bag["cooked_beef"] += 1
+                    self.calls.append((name, json.loads(request.content)))
+                    return self.ok(killed=True)
+                if name == "use_item":
+                    args = json.loads(request.content)
+                    self.calls.append((name, args))
+                    self.bag[args["item"]] -= 1
+                    self.food = 20
+                    self.held = None
+                    return self.ok(used={"name": args["item"], "count": 1})
+                return await super().__call__(request)
+
+        for stage in (8, 9):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as directory:
+                world = FoodWorld()
+                journal = Journal(Path(directory) / "game.sqlite3", "food-deadlines")
+                await journal.initialize()
+                state = {"server": None, "stage": stage, "portals": {}, "eyes": []}
+                if stage == 8:
+                    state["overworld_work"] = {"round": {"until": time.time() - 1}}
+                await journal.event("成就路线检查点", state=state)
+                async with GameClient("http://demo/api/v1", "demo", "demo", transport=httpx.MockTransport(world)) as api:
+                    runtime = Runtime(api, Observer(api, interval=0.02), Probe(api), journal,
+                                      competition_route=True, logger=None)
+
+                    async def hunt(_):
+                        if world.attack_started is not None:
+                            return None
+                        if stage == 9:
+                            await asyncio.sleep(max(0, world.finish - time.time()) + 0.02)
+                        return Action("attack", {"entity_id": 7}, "补充食物", "combat", "beef", target_entity=7)
+
+                    start, world.finish = await journal.open_run(time.time(), 1, {})
+                    with patch.object(runtime.strategy, "hunt", side_effect=hunt):
+                        self.assertEqual(await asyncio.wait_for(runtime.run(start, world.finish), 5), "时间到")
+
+                if stage == 8:
+                    self.assertLess(world.attack_started, world.finish)
+                else:
+                    self.assertGreaterEqual(world.attack_started, world.finish)
+                actions = [name for name, _ in world.calls if name in {"attack", "use_item", "equip", "auth/logout"}]
+                self.assertEqual(actions, ["attack", "use_item", "equip", "auth/logout"])
+                self.assertEqual(world.food, 20)
+                self.assertEqual(world.held, "iron_pickaxe")
 
     async def test_food_supply_waits_for_controls_and_rechecks_health_at_dispatch(self):
         api = SimpleNamespace(session=1, act=AsyncMock())
